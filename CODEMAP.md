@@ -1,0 +1,125 @@
+# squeeze CODEMAP — read this first after compaction
+
+Re-entry order: **this file → STATUS.md (audit) → README.md (milestone log)** →
+the specific source file(s) whole. Landscape/research: `../REPORT.md`,
+`../deep-opt-research/REPORT.md`, `../model-lab-digest.md`, `UNLOCKS-EVAL.md`.
+
+## Commands (exact)
+
+```sh
+cd /home/sk/inference-research/engine
+cargo test --release                                  # 38 pass + 2 ignored GPU tests
+cargo test --release gpu_matches_cpu_logits -- --ignored --nocapture   # GPU parity (needs GPU+models)
+cargo build --release                                 # target-cpu=native via .cargo/config.toml
+./target/release/squeeze inspect <model.gguf>         # arch/tensors/tokenizer, parse ms
+./target/release/squeeze run <model.gguf> 32 "prompt" # CPU greedy (stderr: loaded/prefill/decode/peak_rss)
+SQUEEZE_CUDA=1 ./target/release/squeeze run <model.gguf> 32 "prompt"   # GPU path
+./target/release/squeeze serve <model.gguf> --port 18099 --ctx 4096 [--cuda]
+python3 bench/bench.py <model.gguf> 4                 # squeeze vs llama-bench table
+SQUEEZE_THREADS=1..16 | SQUEEZE_NO_SPEC=1 | SQUEEZE_DEBUG_LOGITS=1 | SQUEEZE_DEBUG_SPEC=1 | SQUEEZE_DEBUG_PROMPT=1
+SQUEEZE_MMA_CFG=64x128(default)|128x64|128x128|64x64 | SQUEEZE_NO_MMA=1 (scalar tiled GEMM fallback)
+```
+
+Models on disk: `../models/qwen2.5-0.5b-instruct-q4_k_m.gguf` (469 MB),
+`../models/qwen3-1.7b-q4_k_m.gguf` (1.1 GB, unsloth). llama.cpp reference:
+`../vendor-ref/llama.cpp/build/bin/{llama-cli,llama-bench}` (CPU-only build).
+Python oracle venv (persistent, survives /tmp wipes): `../tokvenv/bin/python`
+(tokenizers 0.22.2 + gguf + jinja2); HF tokenizer json: `../qwen-tokenizer.json`.
+
+## File map (src/)
+
+| File | Owns | Key entry points |
+|---|---|---|
+| `lib.rs` | module list | — |
+| `main.rs` | CLI dispatch; CPU `run` + CUDA `run_generate_cuda` | `real_main`, `run_generate`, `inspect`, `dequant` (dumps full row), `config`, `tokenize` |
+| `gguf.rs` | mmap GGUF v2/v3 parser | `Model::open`, `type_block(ty)->(elems,bytes,name)`, `get_str/get_u64/get_bool`, `string_array`, `i32_array`, `tensor_bytes` |
+| `quant.rs` | CPU dequant + matvec/matmat + Workspace | `dequant_row`, `matvec` (parallel via pool), `matvec_scalar`, `matmat`, `matmat_inner`, `Workspace{scratch,aq,ascales,deq,aq_all,ascales_all,tile_i8,tile_scales}`, `f16_to_f32`, `f32_to_f16_bits`, `quantize_q8_0_block`, `unpack_row_i8`, `unpack_q6k_row` |
+| `arch/qwen2.rs` | CPU dense forward (qwen2/qwen3/llama) | `Qwen2::new`, `forward_token`, `forward_prompt` (last logits), `forward_prompt_inner(all)`, `forward_prompt_all`, `rmsnorm_into`, `qk_norm_inplace`, `softmax` |
+| `arch/cuda_qwen2.rs` | CUDA dense forward | `CudaQwen2::new` (uploads weights, NVRTC-compiles `cuda_kernels.cu`), `forward_token` (dtoh logits), `forward_prompt_cuda[_all]`, helpers `gemv` (dp4a dispatch incl. Q4_K)/`gemm_batched` (MMA 64x128 default, env-selectable)/`bias[_batched]/rmsnorm/qknorm/add_inplace` |
+| `arch/cuda_kernels.cu` | SM86 kernels (self-contained, no std headers) | `gemv_kernel` (scalar dequant), `gemv_int8_kernel` (dp4a q8/q5/q4), `gemv_q6k_int8_kernel` + `gemv_q4k_int8_kernel` (word-trick unpack), `quantize_q8[_batched]_kernel`, `rmsnorm[_batched]_kernel`, `rope[_batched]_kernel`, `attn[_batched]_kernel_q8` (online softmax, direct) + `attn_kernel_q8s128` (shared-staged, decode only), `silu_mul_kernel`, `copy_dequant_kernel`, `copy_rows_dequant_kernel`, `qknorm_kernel`, `gemm_tiled_kernel` (scalar FMA fallback), `gemm_mma_impl<BM,BN,WM,WN>` + wrappers (bf16 `mma.sync` m16n8k16) |
+| `arch/mod.rs` | arch registry docs | add module per arch family |
+| `config.rs` | ArchConfig from `{arch}.*` metadata | `ArchConfig::from_model`, `head_dim()`, `is_swa/layer_window/rope_base_for`, `resolve_swa_pattern` (GGUF pattern > HF qwen2/3 default i>=28) |
+| `tokenizer.rs` | BPE (gpt2/qwen2/llama3 pre-types) + SPM (`llama` GGUF) | `Tokenizer::from_model` (borrowed slices into mmap), `encode`/`encode_spm`/`spm_bpe`, `decode`/`decode_spm`/`decode_seq`, `pretokenize`, `qwen2_pretokenize`, `llama3_pretokenize` |
+| `sample.rs` | Sampler (greedy/temp/top-k/top-p/repeat-penalty, xorshift RNG) | `Sampler::new(temp,top_k,top_p,seed,repeat_penalty)`, `sample`, `sample_penalized`, `argmax` |
+| `json.rs` | minimal JSON parse/stringify/escape | `parse`, `stringify`, `escape` |
+| `chat.rs` | mini-Jinja chat-template renderer | `render`, `build_context`, `Message`, `Val` |
+| `spec.rs` | prompt-lookup drafting + JSON-span guard | `prompt_lookup_draft(seq,pending,max)`, `in_json_span` |
+| `pool.rs` | persistent worker pool + affinity | `pool()`, `Pool::submit`, `thread_count()`, `preferred_cpus()`, `Job::{MatVec,MatMat}` |
+| `server.rs` | HTTP OpenAI server | `Decoder` trait, `generate` (prefix reuse + spec), `run(path,port,ctx,cuda)` |
+| `bench/bench.py` | squeeze vs llama-bench harness | — |
+
+## Data-layout invariants (get these wrong = garbage output)
+
+- **GGUF dims are ggml order**: `dims[0]` = contiguous cols (input dim),
+  `dims[1]` = rows. Matvec: `rows=dims[1], cols=dims[0]`, row-major bytes.
+- **CPU KV**: Q8_0 codes `[layer][pos][kv_dim]` i8 + per-32 f16 scales
+  `[layer][pos][kv_dim/32]`. **CUDA KV**: same layout, f32 scales (separate
+  backend state; never mix). Server keeps `history` (logical ids) and
+  `history_kv_len` (ids actually in KV) — capped prefix reuse depends on it.
+- **SWA**: per-layer pattern resolved in `config.rs` (GGUF pattern array >
+  HF qwen2/3 default layers>=28; window by key presence). Attention clamps
+  start to `pos+1-window` (HF mask `kv > q-window`); KV storage stays full-cap
+  (no ring buffer). SWA layers may use `{arch}.rope.freq_base_swa`.
+- **Quant scales are per-32-block** for q8_0/q5_0/q4_0 (d per block, not per
+  row); Q6_K scales per-16 + block d; Q4_K scales/mins per-32-group of 256.
+- **Q5_0/Q5_1 high bit**: element *i* ↔ qh bit *i* (quantize/gguf-py layout).
+  ggml's scalar `dequantize_row_q5_0` reads bit *j+12* for element *j+16* —
+  inconsistent with its own quantize; do not copy it (we fixed ours).
+- **Qwen3+**: per-head QK-norm (`attn_q_norm`/`attn_k_norm`, f32 [head_dim])
+  after QKV bias, before RoPE. SWA handled per invariant above.
+
+## Gotcha ledger (paid for already — don't re-learn)
+
+1. `CudaSlice::clone()` = **deep device copy**; kernel outputs written to
+   clones are discarded. Pass `&slice` references only.
+2. cudarc 0.19.10 build script rejects CUDA 13.5 → pin `cuda-13040` feature
+   (dynamic loading makes it work on the 13.5 toolkit).
+3. NVRTC include path: kernels.cu must be self-contained (typedefs, no
+   `<cstdint>` — host headers aren't on NVRTC's search path here).
+4. Matvec chunk byte-offset scales by **256 elements/chunk** (not chunk index).
+5. `SQUEEZE_THREADS=4` default is measured-best here (1t 14.4 / 4t ~23-40 /
+   12t 34 tok/s CPU decode); decode≠prefill optimal thread counts (archive:
+   decode 4, prefill 12) — pool is fixed-size, prefill-pool split is future work.
+6. Verify ISA in the binary (`objdump | grep vpdpbusd`), not in config files.
+7. `/tmp` wipes on reboot — persistent artifacts live under
+   `~/inference-research/` (tokvenv, vendor-ref, models). `perf` needs the
+   unstripped+debug build: `CARGO_TARGET_DIR=/tmp/opencode/tgt-dbg CARGO_PROFILE_RELEASE_STRIP=false CARGO_PROFILE_RELEASE_DEBUG=true`.
+8. **Q6_K blocks are 210 B — not 4-byte aligned** for odd block256: never cast
+   weight pointers to `uint32_t*` there (misaligned-address fault). Assemble
+   words from bytes. Q4_K (144 B) and Q5_K staging word loads are aligned.
+9. Shared-memory tiles with stride 32 silently serialise (all banks == cc):
+   pad strides (33 floats in scalar tiled GEMM; 17 bf16-pairs in MMA tiles).
+10. Block-reduce helpers that reuse one shared slot must `__syncthreads()` at
+    entry — back-to-back max→sum reduces race on the shared slot otherwise.
+12. Q8 KV scales are per-32 over the FLATTENED kv row. For head_dim%32!=0 a
+    head spans partial scale blocks — attention must index scales by
+    absolute element idx/32 (CPU `kv_dot`/`kv_accum` fast-path only when
+    hd%32==0; CUDA staged kernel is hd=128-template only). Found via tiny
+    llama (hd=16) test; hd=64/128 models unaffected.
+11. Measured tensor ceilings on this RTX 2050 (register-bound microbench):
+    FMA 6.13, MMA FP16 = MMA BF16 = 12.86 TFLOPS (half-rate locked). The
+    gpu-unlock trial (when authorised) is judged against doubling BF16/FP16.
+    `mma.sync` m16n8k16 fragment mapping in `cuda_kernels.cu` was verified
+    empirically (standalone test vs CPU matmul, 0/128 mismatches).
+
+## Backend selection
+
+- CLI `run`: CPU default; `SQUEEZE_CUDA=1` → CUDA (token-by-token prompt via
+  batched prefill, decode via forward_token).
+- Server: `--cuda` flag or `SQUEEZE_CUDA=1`; env `SQUEEZE_NO_SPEC=1` disables
+  prompt-lookup; speculation only at temperature 0.
+- CPU threads: `SQUEEZE_THREADS` (default 4, P-core pinned workers cpu 0/2/4/6
+  derived from sched_getaffinity + sysfs, never hardcoded).
+
+## Performance snapshot (2026-12-24 session 2, this box)
+
+| Path | Qwen2.5-0.5B Q4_K_M | Qwen3-1.7B Q4_K_M |
+|---|---|---|
+| CPU decode | ~42 tok/s | ~12 tok/s |
+| CPU prefill (batched) | 57 tok/s (721 tok) | — |
+| CUDA decode (short ctx) | ~186 tok/s | ~81 tok/s |
+| CUDA decode @2161 tok ctx | 43.8 tok/s | 35.7 tok/s (staged attn) |
+| CUDA prefill (MMA bf16, 541 tok) | ~2218 tok/s | ~749 tok/s |
+| CUDA prefill (2161 tok, 1.7B) | — | 307 tok/s (attn quadratic) |
+| llama.cpp CPU (ref) | tg128 ~37-46, pp512 ~257 tok/s | — |
+| llama.cpp GPU (archive R13) | Qwen3-1.7B all-GPU tg 88.6, pp 4721 tok/s | roofline target |

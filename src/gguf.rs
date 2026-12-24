@@ -1,0 +1,347 @@
+//! GGUF v2/v3 reader over an mmap. Zero-copy: strings/tensor bytes are slices
+//! (or ranges) into the mapping; the only allocations are the metadata key
+//! set and tensor directory parsed once at startup.
+//! Spec: ggml-org/ggml docs/gguf.md (v3), ggml_type table from ggml.h/ggml-common.h.
+
+use memmap2::Mmap;
+use std::fmt;
+use std::ops::Range;
+
+pub type Result<T> = std::result::Result<T, Error>;
+
+#[derive(Debug)]
+pub enum Error {
+    Io(std::io::Error),
+    BadMagic,
+    UnsupportedVersion(u32),
+    Truncated(&'static str),
+    BadValueType(u32),
+    BadTensorType(u32),
+    Misaligned,
+    Overflow(&'static str),
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Error::Io(e) => write!(f, "io: {e}"),
+            Error::BadMagic => write!(f, "bad magic (not GGUF)"),
+            Error::UnsupportedVersion(v) => write!(f, "unsupported GGUF version {v}"),
+            Error::Truncated(what) => write!(f, "truncated while reading {what}"),
+            Error::BadValueType(t) => write!(f, "unknown metadata value type {t}"),
+            Error::BadTensorType(t) => write!(f, "unknown tensor type {t}"),
+            Error::Misaligned => write!(f, "tensor offset not alignment-multiple"),
+            Error::Overflow(what) => write!(f, "overflow computing {what}"),
+        }
+    }
+}
+impl std::error::Error for Error {}
+impl From<std::io::Error> for Error {
+    fn from(e: std::io::Error) -> Self { Error::Io(e) }
+}
+
+// Metadata value type codes (gguf_metadata_value_type).
+pub const MT_U8: u32 = 0;
+pub const MT_I8: u32 = 1;
+pub const MT_U16: u32 = 2;
+pub const MT_I16: u32 = 3;
+pub const MT_U32: u32 = 4;
+pub const MT_I32: u32 = 5;
+pub const MT_F32: u32 = 6;
+pub const MT_BOOL: u32 = 7;
+pub const MT_STR: u32 = 8;
+pub const MT_ARRAY: u32 = 9;
+pub const MT_U64: u32 = 10;
+pub const MT_I64: u32 = 11;
+pub const MT_F64: u32 = 12;
+
+#[derive(Debug, Clone)]
+pub enum MetaValue {
+    U8(u8), I8(i8), U16(u16), I16(i16), U32(u32), I32(i32),
+    F32(f32), Bool(bool), U64(u64), I64(i64), F64(f64),
+    /// Byte range of the string payload in the mmap (no copy).
+    Str(Range<usize>),
+    /// elem_type + element count + byte range of the elements payload.
+    /// Elements are decoded on demand (see Model::string_array).
+    Array { elem_type: u32, len: u64, range: Range<usize> },
+}
+
+impl MetaValue {
+    pub fn as_u64(&self) -> Option<u64> {
+        match *self {
+            MetaValue::U8(v) => Some(v as u64), MetaValue::I8(v) => Some(v as u64),
+            MetaValue::U16(v) => Some(v as u64), MetaValue::I16(v) => Some(v as u64),
+            MetaValue::U32(v) => Some(v as u64), MetaValue::I32(v) => Some(v as u64),
+            MetaValue::U64(v) => Some(v),
+            _ => None,
+        }
+    }
+    pub fn as_f64(&self) -> Option<f64> {
+        match *self {
+            MetaValue::F32(v) => Some(v as f64), MetaValue::F64(v) => Some(v),
+            _ => self.as_u64().map(|v| v as f64),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct TensorInfo {
+    pub name: String,
+    pub dims: [u64; 4],
+    pub n_dims: u8,
+    pub ty: u32,
+    /// Absolute file offset of tensor data (data_start + rel offset).
+    pub offset: u64,
+    pub size_bytes: u64,
+}
+
+impl TensorInfo {
+    pub fn numel(&self) -> u64 {
+        self.dims[..self.n_dims as usize].iter().product()
+    }
+    pub fn type_name(&self) -> &'static str {
+        type_name(self.ty).unwrap_or("?")
+    }
+}
+
+/// (elements per block, bytes per block, name) per ggml_type.
+/// Source: ggml-common.h block structs (QK_K=256, QK*0=32) + ggml.h enum.
+pub fn type_block(ty: u32) -> Option<(u32, u32, &'static str)> {
+    Some(match ty {
+        0 => (1, 4, "f32"), 1 => (1, 2, "f16"), 2 => (32, 18, "q4_0"),
+        3 => (32, 20, "q4_1"), 6 => (32, 22, "q5_0"), 7 => (32, 24, "q5_1"),
+        8 => (32, 34, "q8_0"), 9 => (32, 36, "q8_1"),
+        10 => (256, 84, "q2_k"), 11 => (256, 110, "q3_k"), 12 => (256, 144, "q4_k"),
+        13 => (256, 176, "q5_k"), 14 => (256, 210, "q6_k"), 15 => (256, 292, "q8_k"),
+        16 => (256, 66, "iq2_xxs"), 17 => (256, 74, "iq2_xs"), 18 => (256, 98, "iq3_xxs"),
+        19 => (256, 82, "iq1_s"), 20 => (32, 18, "iq4_nl"), 21 => (256, 110, "iq3_s"),
+        22 => (256, 82, "iq2_s"), 23 => (256, 136, "iq4_xs"),
+        24 => (1, 1, "i8"), 25 => (1, 2, "i16"), 26 => (1, 4, "i32"),
+        27 => (1, 8, "i64"), 28 => (1, 8, "f64"), 29 => (256, 38, "iq1_m"),
+        30 => (1, 2, "bf16"), 39 => (32, 17, "mxfp4"), 40 => (64, 36, "nvfp4"),
+        41 => (128, 18, "q1_0"), 42 => (64, 18, "q2_0"), 43 => (1, 1, "f8_e4m3"),
+        _ => return None,
+    })
+}
+pub fn type_name(ty: u32) -> Option<&'static str> {
+    type_block(ty).map(|t| t.2)
+}
+
+struct Cursor<'a> {
+    b: &'a [u8],
+    pos: usize,
+}
+impl<'a> Cursor<'a> {
+    fn take(&mut self, n: usize, what: &'static str) -> Result<&'a [u8]> {
+        let end = self.pos.checked_add(n).ok_or(Error::Overflow(what))?;
+        if end > self.b.len() { return Err(Error::Truncated(what)); }
+        let s = &self.b[self.pos..end];
+        self.pos = end;
+        Ok(s)
+    }
+    fn u8(&mut self) -> Result<u8> { Ok(self.take(1, "u8")?[0]) }
+    fn u16(&mut self) -> Result<u16> { Ok(u16::from_le_bytes(self.take(2, "u16")?.try_into().unwrap())) }
+    fn u32(&mut self) -> Result<u32> { Ok(u32::from_le_bytes(self.take(4, "u32")?.try_into().unwrap())) }
+    fn u64(&mut self) -> Result<u64> { Ok(u64::from_le_bytes(self.take(8, "u64")?.try_into().unwrap())) }
+    fn i64(&mut self) -> Result<i64> { Ok(self.u64()? as i64) }
+    fn f32(&mut self) -> Result<f32> { Ok(f32::from_bits(self.u32()?)) }
+    fn f64(&mut self) -> Result<f64> { Ok(f64::from_bits(self.u64()?)) }
+    fn count(&mut self, v3: bool) -> Result<u64> { if v3 { self.u64() } else { Ok(self.u32()? as u64) } }
+    fn string(&mut self, v3: bool) -> Result<Range<usize>> {
+        let len = self.count(v3)? as usize;
+        let start = self.pos;
+        self.take(len, "string")?;
+        Ok(start..start + len)
+    }
+}
+
+fn skip_value(cur: &mut Cursor, ty: u32, v3: bool, depth: u32) -> Result<MetaValue> {
+    if depth > 8 { return Err(Error::Overflow("nested metadata")); }
+    Ok(match ty {
+        MT_U8 => MetaValue::U8(cur.u8()?),
+        MT_I8 => MetaValue::I8(cur.u8()? as i8),
+        MT_U16 => MetaValue::U16(cur.u16()?),
+        MT_I16 => MetaValue::I16(cur.u16()? as i16),
+        MT_U32 => MetaValue::U32(cur.u32()?),
+        MT_I32 => MetaValue::I32(cur.u32()? as i32),
+        MT_F32 => MetaValue::F32(cur.f32()?),
+        MT_BOOL => MetaValue::Bool(cur.u8()? != 0),
+        MT_STR => MetaValue::Str(cur.string(v3)?),
+        MT_U64 => MetaValue::U64(cur.u64()?),
+        MT_I64 => MetaValue::I64(cur.i64()?),
+        MT_F64 => MetaValue::F64(cur.f64()?),
+        MT_ARRAY => {
+            let elem = cur.u32()?;
+            let len = cur.count(v3)?;
+            let start = cur.pos;
+            if elem == MT_ARRAY {
+                for _ in 0..len { skip_value(cur, elem, v3, depth + 1)?; }
+            } else {
+                // Fast skip for fixed-size / string elements without decoding.
+                for _ in 0..len { skip_value(cur, elem, v3, depth + 1)?; }
+            }
+            MetaValue::Array { elem_type: elem, len, range: start..cur.pos }
+        }
+        t => return Err(Error::BadValueType(t)),
+    })
+}
+
+pub struct Model {
+    map: Mmap,
+    pub version: u32,
+    pub alignment: u32,
+    pub data_start: u64,
+    meta: Vec<(String, MetaValue)>,
+    tensors: Vec<TensorInfo>,
+}
+
+impl Model {
+    pub fn open(path: &std::path::Path) -> Result<Self> {
+        let file = std::fs::File::open(path)?;
+        // SAFETY: file is a regular model file opened read-only; we never write through the map.
+        let map = unsafe { memmap2::Mmap::map(&file)? };
+        Self::parse(map)
+    }
+
+    pub fn parse(map: Mmap) -> Result<Self> {
+        let bytes: &[u8] = &map;
+        if bytes.len() < 24 || &bytes[0..4] != b"GGUF" { return Err(Error::BadMagic); }
+        let mut cur = Cursor { b: bytes, pos: 4 };
+        let version = cur.u32()?;
+        if version != 2 && version != 3 { return Err(Error::UnsupportedVersion(version)); }
+        let v3 = version == 3;
+        let tensor_count = cur.count(v3)?;
+        let kv_count = cur.count(v3)?;
+
+        let mut alignment: u32 = 32;
+        let mut meta: Vec<(String, MetaValue)> = Vec::with_capacity(kv_count.min(1 << 16) as usize);
+        for _ in 0..kv_count {
+            let kr = cur.string(v3)?;
+            let key = String::from_utf8_lossy(&bytes[kr]).into_owned();
+            let ty = cur.u32()?;
+            let val = skip_value(&mut cur, ty, v3, 0)?;
+            if key == "general.alignment" {
+                if let Some(a) = val.as_u64() { alignment = a as u32; }
+            }
+            meta.push((key, val));
+        }
+
+        let mut tensors: Vec<TensorInfo> = Vec::with_capacity(tensor_count.min(1 << 16) as usize);
+        for _ in 0..tensor_count {
+            let nr = cur.string(v3)?;
+            let name = String::from_utf8_lossy(&bytes[nr]).into_owned();
+            let nd = cur.u32()?;
+            if nd > 4 { return Err(Error::Overflow("tensor dims")); }
+            let mut dims = [0u64; 4];
+            for d in dims[..nd as usize].iter_mut() { *d = cur.u64()?; }
+            let ty = cur.u32()?;
+            let rel = if v3 { cur.u64()? } else { cur.u32()? as u64 };
+            tensors.push(TensorInfo { name, dims, n_dims: nd as u8, ty, offset: rel, size_bytes: 0 });
+        }
+
+        let align = alignment as u64;
+        if align == 0 || !align.is_power_of_two() { return Err(Error::Misaligned); }
+        let data_start = cur.pos as u64;
+        let data_start = data_start.div_ceil(align) * align;
+
+        for t in &mut tensors {
+            if t.offset % align != 0 { return Err(Error::Misaligned); }
+            let (per_block, block_bytes, _) = type_block(t.ty).ok_or(Error::BadTensorType(t.ty))?;
+            let total: u64 = t.dims[..t.n_dims as usize].iter().product();
+            let rows = total.checked_div(per_block as u64).ok_or(Error::Overflow("tensor rows"))?;
+            if t.n_dims > 0 && total % per_block as u64 != 0 { return Err(Error::Overflow("tensor not block-divisible")); }
+            t.size_bytes = rows.checked_mul(block_bytes as u64).ok_or(Error::Overflow("tensor bytes"))?;
+            t.offset += data_start;
+            if t.offset.checked_add(t.size_bytes).ok_or(Error::Overflow("tensor end"))? > bytes.len() as u64 {
+                return Err(Error::Truncated("tensor data"));
+            }
+        }
+        Ok(Model { map, version, alignment, data_start, meta, tensors })
+    }
+
+    pub fn bytes(&self) -> &[u8] { &self.map }
+    pub fn tensors(&self) -> &[TensorInfo] { &self.tensors }
+    pub fn tensor(&self, name: &str) -> Option<&TensorInfo> {
+        self.tensors.iter().find(|t| t.name == name)
+    }
+    pub fn tensor_bytes<'a>(&'a self, t: &TensorInfo) -> &'a [u8] {
+        &self.map[t.offset as usize..(t.offset + t.size_bytes) as usize]
+    }
+    pub fn meta(&self, key: &str) -> Option<&MetaValue> {
+        self.meta.iter().find(|(k, _)| k == key).map(|(_, v)| v)
+    }
+    pub fn get_str(&self, key: &str) -> Option<&str> {
+        match self.meta(key)? {
+            MetaValue::Str(r) => std::str::from_utf8(&self.map[r.clone()]).ok(),
+            _ => None,
+        }
+    }
+    pub fn get_u64(&self, key: &str) -> Option<u64> { self.meta(key)?.as_u64() }
+    pub fn get_f64(&self, key: &str) -> Option<f64> { self.meta(key)?.as_f64() }
+    pub fn get_bool(&self, key: &str) -> Option<bool> {
+        match self.meta(key)? { MetaValue::Bool(b) => Some(*b), v => v.as_u64().map(|x| x != 0) }
+    }
+
+    /// Decode an i32-array metadata entry (e.g. tokenizer.ggml.token_type).
+    pub fn i32_array(&self, key: &str) -> Option<Vec<i32>> {
+        let (elem, len, range) = match self.meta(key)? {
+            MetaValue::Array { elem_type, len, range } => (*elem_type, *len, range.clone()),
+            _ => return None,
+        };
+        if elem != MT_I32 { return None; }
+        let mut out = Vec::with_capacity(len as usize);
+        for i in 0..len as usize {
+            let s = range.start + i * 4;
+            out.push(i32::from_le_bytes(self.map[s..s + 4].try_into().ok()?));
+        }
+        Some(out)
+    }
+
+    /// Decode an f32-array metadata entry (e.g. tokenizer.ggml.scores, SPM).
+    pub fn f32_array(&self, key: &str) -> Option<Vec<f32>> {
+        let (elem, len, range) = match self.meta(key)? {
+            MetaValue::Array { elem_type, len, range } => (*elem_type, *len, range.clone()),
+            _ => return None,
+        };
+        if elem != MT_F32 { return None; }
+        let mut out = Vec::with_capacity(len as usize);
+        for i in 0..len as usize {
+            let s = range.start + i * 4;
+            out.push(f32::from_le_bytes(self.map[s..s + 4].try_into().ok()?));
+        }
+        Some(out)
+    }
+
+    /// Decode a string-array metadata entry (e.g. tokenizer.ggml.tokens)
+    /// as borrowed slices into the mmap. One Vec allocation total.
+    pub fn string_array<'a>(&'a self, key: &str) -> Option<Vec<&'a [u8]>> {
+        let (elem, len, range) = match self.meta(key)? {
+            MetaValue::Array { elem_type, len, range } => (*elem_type, *len, range.clone()),
+            _ => return None,
+        };
+        if elem != MT_STR { return None; }
+        let v3 = self.version == 3;
+        let mut cur = Cursor { b: &self.map, pos: range.start };
+        let mut out = Vec::with_capacity(len as usize);
+        for _ in 0..len {
+            let r = cur.string(v3).ok()?;
+            out.push(&self.map[r]);
+        }
+        debug_assert_eq!(cur.pos, range.end);
+        Some(out)
+    }
+
+    pub fn total_tensor_bytes(&self) -> u64 { self.tensors.iter().map(|t| t.size_bytes).sum() }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn block_table_spot_checks() {
+        assert_eq!(type_block(0), Some((1, 4, "f32")));
+        assert_eq!(type_block(8), Some((32, 34, "q8_0")));
+        assert_eq!(type_block(12), Some((256, 144, "q4_k")));
+        assert_eq!(type_block(999), None);
+    }
+}

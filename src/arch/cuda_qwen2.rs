@@ -1,0 +1,633 @@
+//! CUDA (SM86) qwen2 forward: same equations as arch::qwen2 CPU path.
+//! Weights uploaded once at construction; activations/KV resident on GPU;
+//! one host sync per token (logits dtoh) — CUDA graphs later (ZINC lesson:
+//! stream discipline from day 1, no per-op syncs inside the step).
+
+use crate::config::ArchConfig;
+use crate::gguf::Model;
+use cudarc::driver::{CudaContext, CudaFunction, CudaSlice, CudaStream, LaunchConfig, PushKernelArg};
+use std::collections::HashMap;
+use std::sync::Arc;
+
+type Res<T> = Result<T, String>;
+const SRC: &str = include_str!("cuda_kernels.cu");
+const BLOCK: u32 = 256;
+
+#[derive(Clone, Copy)]
+struct LayerIdx {
+    attn_norm: usize, attn_q: usize, attn_q_b: Option<usize>,
+    attn_q_norm: Option<usize>, attn_k_norm: Option<usize>,
+    attn_k: usize, attn_k_b: Option<usize>, attn_v: usize, attn_v_b: Option<usize>,
+    attn_out: usize, ffn_norm: usize, ffn_gate: usize, ffn_up: usize, ffn_down: usize,
+}
+
+pub struct CudaQwen2 {
+    cfg: ArchConfig,
+    layers: Vec<LayerIdx>,
+    tok_embd: usize,
+    output_norm: usize,
+    output: usize,
+    output_bias: Option<usize>,
+    vocab: usize,
+    tensors_dev: Vec<CudaSlice<u8>>,
+    ty_cache: Vec<u32>,
+    fns: HashMap<&'static str, CudaFunction>,
+    _module: Arc<cudarc::driver::CudaModule>,
+    stream: Arc<CudaStream>,
+    kv_cap: usize,
+    // GPU buffers
+    x: CudaSlice<f32>, h: CudaSlice<f32>, tmp: CudaSlice<f32>,
+    q: CudaSlice<f32>, k: CudaSlice<f32>, v: CudaSlice<f32>, attn: CudaSlice<f32>,
+    gate: CudaSlice<f32>, up: CudaSlice<f32>, mid: CudaSlice<f32>,
+    logits: CudaSlice<f32>,
+    act_codes: CudaSlice<i8>,
+    act_scales: CudaSlice<f32>,
+    // GPU Q8_0 KV: [layer][pos][kv_dim] i8 codes + f32 scales [layer][pos][kv_dim/32]
+    kv_k_codes: CudaSlice<i8>, kv_k_scales: CudaSlice<f32>,
+    kv_v_codes: CudaSlice<i8>, kv_v_scales: CudaSlice<f32>,
+}
+
+macro_rules! launch {
+    ($self:ident, $name:expr, $grid:expr, $block:expr, $shared:expr, [$($arg:expr),* $(,)?]) => {{
+        let f = $self.fns.get($name).expect("kernel");
+        let mut b = $self.stream.launch_builder(f);
+        $(b.arg($arg);)*
+        unsafe { b.launch(LaunchConfig {
+            grid_dim: $grid, block_dim: ($block, 1, 1), shared_mem_bytes: $shared,
+        }) }.map_err(|e| e.to_string())?;
+    }};
+}
+
+impl CudaQwen2 {
+    pub fn new(m: &Model, cfg: ArchConfig, kv_cap: usize) -> Res<Self> {
+        if cfg.arch != "qwen2" && cfg.arch != "qwen3" && cfg.arch != "llama" {
+            return Err(format!("cuda qwen2 module: unsupported arch {}", cfg.arch));
+        }
+        let ctx = CudaContext::new(0).map_err(|e| e.to_string())?;
+        let stream = ctx.default_stream();
+        let cuda_home = std::env::var("CUDA_HOME").unwrap_or_else(|_| "/opt/cuda".into());
+        let opts = cudarc::nvrtc::CompileOptions {
+            arch: Some("sm_86"),
+            include_paths: vec![format!("{cuda_home}/include")],
+            ..Default::default()
+        };
+        let ptx = cudarc::nvrtc::compile_ptx_with_opts(SRC, opts).map_err(|e| e.to_string())?;
+        let module = ctx.load_module(ptx).map_err(|e| e.to_string())?;
+        let mut fns = HashMap::new();
+        for name in ["gemv_kernel", "copy_dequant_kernel", "rmsnorm_kernel", "add_bias_kernel",
+                     "add_inplace_kernel", "silu_mul_kernel", "copy_f32_kernel", "rope_kernel",
+                     "attn_kernel_q8", "attn_batched_kernel_q8", "attn_kernel_q8s128", "quantize_q8_batched_kernel", "quantize_q8_kernel", "gemv_int8_kernel", "gemv_q6k_int8_kernel",
+                     "rmsnorm_batched_kernel", "gemm_tiled_kernel", "gemm_mma_kernel", "gemm_mma_128x64", "gemm_mma_64x128", "gemm_mma_128x128", "add_bias_batched_kernel", "qknorm_kernel", "gemv_q4k_int8_kernel",
+                     "rope_batched_kernel", "copy_rows_dequant_kernel"] {
+            let f = module.load_function(name).map_err(|e| e.to_string())?;
+            fns.insert(name, f);
+        }
+        // upload all weights once
+        let mut tensors_dev = Vec::with_capacity(m.tensors().len());
+        for t in m.tensors() {
+            tensors_dev.push(stream.clone_htod(m.tensor_bytes(t)).map_err(|e| e.to_string())?);
+        }
+        let idx = |name: &str| -> Res<usize> {
+            m.tensors().iter().position(|t| t.name == name)
+                .ok_or_else(|| format!("missing tensor {name}"))
+        };
+        let idx_opt = |name: &str| m.tensors().iter().position(|t| t.name == name);
+        let tok_embd = idx("token_embd.weight")?;
+        let vocab = m.tensors()[tok_embd].dims[1] as usize;
+        let output = idx_opt("output.weight").unwrap_or(tok_embd);
+        let mut layers = Vec::with_capacity(cfg.block_count as usize);
+        for i in 0..cfg.block_count {
+            let p = |s: &str| format!("blk.{i}.{s}");
+            layers.push(LayerIdx {
+                attn_norm: idx(&p("attn_norm.weight"))?,
+                attn_q: idx(&p("attn_q.weight"))?, attn_q_b: idx_opt(&p("attn_q.bias")),
+                attn_q_norm: idx_opt(&p("attn_q_norm.weight")), attn_k_norm: idx_opt(&p("attn_k_norm.weight")),
+                attn_k: idx(&p("attn_k.weight"))?, attn_k_b: idx_opt(&p("attn_k.bias")),
+                attn_v: idx(&p("attn_v.weight"))?, attn_v_b: idx_opt(&p("attn_v.bias")),
+                attn_out: idx(&p("attn_output.weight"))?,
+                ffn_norm: idx(&p("ffn_norm.weight"))?,
+                ffn_gate: idx(&p("ffn_gate.weight"))?,
+                ffn_up: idx(&p("ffn_up.weight"))?,
+                ffn_down: idx(&p("ffn_down.weight"))?,
+            });
+        }
+        let embd = cfg.embedding_length as usize;
+        let ff = cfg.feed_forward_length as usize;
+        let kv_dim = (cfg.head_count_kv * cfg.head_dim()) as usize;
+        let nl = cfg.block_count as usize;
+        let alloc_stream = stream.clone();
+        let alloc = |n: usize| alloc_stream.alloc_zeros::<f32>(n).map_err(|e| e.to_string());
+        Ok(CudaQwen2 {
+            cfg, layers, tok_embd, vocab,
+            output_norm: idx("output_norm.weight")?,
+            output, output_bias: idx_opt("output.bias"),
+            tensors_dev, ty_cache: m.tensors().iter().map(|t| t.ty).collect(),
+            fns, _module: module, stream, kv_cap,
+            x: alloc(embd)?, h: alloc(embd)?, tmp: alloc(embd)?,
+            q: alloc(embd)?, k: alloc(kv_dim)?, v: alloc(kv_dim)?, attn: alloc(embd)?,
+            gate: alloc(ff)?, up: alloc(ff)?, mid: alloc(ff)?,
+            logits: alloc(vocab)?,
+            act_codes: alloc_stream.alloc_zeros::<i8>(8192).map_err(|e| e.to_string())?,
+            act_scales: alloc(256)?,
+            kv_k_codes: alloc_stream.alloc_zeros::<i8>(nl * kv_cap * kv_dim).map_err(|e| e.to_string())?,
+            kv_k_scales: alloc(nl * kv_cap * (kv_dim / 32))?,
+            kv_v_codes: alloc_stream.alloc_zeros::<i8>(nl * kv_cap * kv_dim).map_err(|e| e.to_string())?,
+            kv_v_scales: alloc(nl * kv_cap * (kv_dim / 32))?,
+        })
+    }
+
+    pub fn vocab(&self) -> usize { self.vocab }
+    pub fn config(&self) -> &ArchConfig { &self.cfg }
+
+    fn gemv(&self, ti: usize, x: &CudaSlice<f32>, y: &CudaSlice<f32>, rows: usize, cols: usize)
+        -> Res<()>
+    {
+        let ty = self.ty_of(ti) as i32;
+        let row_bytes = self.row_bytes(ti, cols) as i32;
+        let (rows_i, cols_i) = (rows as i32, cols as i32);
+        if ty == 14 && cols % 256 == 0 && cols <= 8192 {
+            launch!(self, "quantize_q8_kernel", ((cols / 32) as u32, 1, 1), 32, 0,
+                    [x, &self.act_codes, &self.act_scales, &cols_i]);
+            launch!(self, "gemv_q6k_int8_kernel", (rows as u32, 1, 1), 32, 0,
+                    [&self.tensors_dev[ti], &self.act_codes, &self.act_scales, y,
+                     &rows_i, &cols_i, &row_bytes]);
+            return Ok(());
+        }
+        if matches!(ty, 8 | 6 | 2) && cols % 32 == 0 && cols <= 8192 {
+            launch!(self, "quantize_q8_kernel", ((cols / 32) as u32, 1, 1), 32, 0,
+                    [x, &self.act_codes, &self.act_scales, &cols_i]);
+            launch!(self, "gemv_int8_kernel", (rows as u32, 1, 1), 32, 0,
+                    [&self.tensors_dev[ti], &self.act_codes, &self.act_scales, y,
+                     &rows_i, &cols_i, &ty, &row_bytes]);
+            return Ok(());
+        }
+        if ty == 12 && cols % 256 == 0 && cols <= 8192 {
+            launch!(self, "quantize_q8_kernel", ((cols / 32) as u32, 1, 1), 32, 0,
+                    [x, &self.act_codes, &self.act_scales, &cols_i]);
+            launch!(self, "gemv_q4k_int8_kernel", (rows as u32, 1, 1), 32, 0,
+                    [&self.tensors_dev[ti], &self.act_codes, &self.act_scales, y,
+                     &rows_i, &cols_i, &row_bytes]);
+            return Ok(());
+        }
+        launch!(self, "gemv_kernel", (rows as u32, 1, 1), BLOCK, 0,
+                [&self.tensors_dev[ti], x, y, &rows_i, &cols_i, &ty, &row_bytes]);
+        Ok(())
+    }
+    fn ty_of(&self, ti: usize) -> u32 {
+        // stored during construction via tensor metadata cache below
+        self.ty_cache[ti]
+    }
+    fn row_bytes(&self, ti: usize, cols: usize) -> usize {
+        let (per, bb, _) = crate::gguf::type_block(self.ty_of(ti)).unwrap();
+        cols / per as usize * bb as usize
+    }
+    fn bias(&self, ti: Option<usize>, dst: &CudaSlice<f32>, n: usize) -> Res<()> {
+        let Some(ti) = ti else { return Ok(()) };
+        let ty = self.ty_of(ti) as i32;
+        let ni = n as i32;
+        let grid = ((n as u32) + BLOCK - 1) / BLOCK;
+        launch!(self, "add_bias_kernel", (grid, 1, 1), BLOCK, 0,
+                [dst, &self.tensors_dev[ti], &ty, &ni]);
+        Ok(())
+    }
+    fn qknorm(&self, ti: Option<usize>, v: &CudaSlice<f32>, heads: usize, hd: usize,
+              stride: usize, t_count: usize) -> Res<()> {
+        let Some(ti) = ti else { return Ok(()) };
+        let ty = self.ty_of(ti) as i32;
+        let (hd_i, stride_i, eps) = (hd as i32, stride as i32, self.cfg.norm_rms_eps as f32);
+        launch!(self, "qknorm_kernel", (heads as u32, t_count as u32, 1), 128, 0,
+                [v, &self.tensors_dev[ti], &ty, &hd_i, &stride_i, &eps]);
+        Ok(())
+    }
+    fn rmsnorm(&self, src: &CudaSlice<f32>, ti: usize, dst: &CudaSlice<f32>, n: usize) -> Res<()> {
+        let ty = self.ty_of(ti) as i32;
+        let ni = n as i32;
+        let eps = self.cfg.norm_rms_eps as f32;
+        launch!(self, "rmsnorm_kernel", (1, 1, 1), BLOCK, 0,
+                [src, &self.tensors_dev[ti], &ty, dst, &ni, &eps]);
+        Ok(())
+    }
+    fn gemm_batched(&self, ti: usize, x: &CudaSlice<f32>, y: &CudaSlice<f32>,
+                    rows: usize, cols: usize, t_count: usize) -> Res<()> {
+        if cols % 32 != 0 { return Err("gemm_batched: cols%32!=0".into()); }
+        let ty = self.ty_of(ti) as i32;
+        let row_bytes = self.row_bytes(ti, cols) as i32;
+        let (rows_i, cols_i, t_i) = (rows as i32, cols as i32, t_count as i32);
+        if cols % 32 == 0 && std::env::var_os("SQUEEZE_NO_MMA").is_none() {
+            let (name, bm, bn): (&str, u32, u32) = match std::env::var("SQUEEZE_MMA_CFG").ok().as_deref() {
+                Some("128x64") => ("gemm_mma_128x64", 128, 64),
+                Some("64x128") => ("gemm_mma_64x128", 64, 128),
+                Some("128x128") => ("gemm_mma_128x128", 128, 128),
+                Some("64x64") => ("gemm_mma_kernel", 64, 64),
+                _ => ("gemm_mma_64x128", 64, 128),
+            };
+            let grid = (((rows as u32) + bm - 1) / bm, ((t_count as u32) + bn - 1) / bn, 1);
+            launch!(self, name, grid, BLOCK, 0,
+                    [&self.tensors_dev[ti], x, y, &rows_i, &cols_i, &ty, &row_bytes, &t_i]);
+            return Ok(());
+        }
+        let grid = (((rows as u32) + 31) / 32, ((t_count as u32) + 31) / 32, 1);
+        launch!(self, "gemm_tiled_kernel", grid, BLOCK, 0,
+                [&self.tensors_dev[ti], x, y, &rows_i, &cols_i, &ty, &row_bytes, &t_i]);
+        Ok(())
+    }
+    fn bias_batched(&self, ti: Option<usize>, dst: &CudaSlice<f32>, n_per_row: usize, t_count: usize) -> Res<()> {
+        let Some(ti) = ti else { return Ok(()) };
+        let ty = self.ty_of(ti) as i32;
+        let ni = n_per_row as i32;
+        let total_i = (n_per_row * t_count) as i32;
+        let grid = (((n_per_row * t_count) as u32) + BLOCK - 1) / BLOCK;
+        launch!(self, "add_bias_batched_kernel", (grid, 1, 1), BLOCK, 0,
+                [dst, &self.tensors_dev[ti], &ty, &ni, &total_i]);
+        Ok(())
+    }
+    fn add_inplace(&self, x: &CudaSlice<f32>, y: &CudaSlice<f32>, n: usize) -> Res<()> {
+        let ni = n as i32;
+        let grid = ((n as u32) + BLOCK - 1) / BLOCK;
+        launch!(self, "add_inplace_kernel", (grid, 1, 1), BLOCK, 0, [x, y, &ni]);
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub fn test_rmsnorm(&self, x: &[f32], w: &[f32]) -> Result<Vec<f32>, String> {
+        let xs = self.stream.clone_htod(x).map_err(|e| e.to_string())?;
+        let ws = self.stream.clone_htod(w).map_err(|e| e.to_string())?;
+        let out = self.stream.alloc_zeros::<f32>(x.len()).map_err(|e| e.to_string())?;
+        let ty: i32 = 0;
+        let ni = x.len() as i32;
+        let eps: f32 = 1e-6;
+        let f = self.fns.get("rmsnorm_kernel").unwrap();
+        let mut b = self.stream.launch_builder(f);
+        b.arg(&xs); b.arg(&ws); b.arg(&ty); b.arg(&out); b.arg(&ni); b.arg(&eps);
+        unsafe { b.launch(LaunchConfig { grid_dim: (1, 1, 1), block_dim: (BLOCK, 1, 1), shared_mem_bytes: 0 }) }
+            .map_err(|e| e.to_string())?;
+        self.stream.clone_dtoh(&out).map_err(|e| e.to_string())
+    }
+
+    pub fn forward_token(&mut self, token_id: u32, pos: usize) -> Res<Vec<f32>> {
+        if pos >= self.kv_cap { return Err("kv cap exceeded".into()); }
+        let embd = self.cfg.embedding_length as usize;
+        let ff = self.cfg.feed_forward_length as usize;
+        let hd = self.cfg.head_dim() as usize;
+        let kv_dim = (self.cfg.head_count_kv * self.cfg.head_dim()) as usize;
+        let heads = self.cfg.head_count as usize;
+        let kv_heads = self.cfg.head_count_kv as usize;
+        let group = (heads / kv_heads.max(1)) as i32;
+        let eps = self.cfg.norm_rms_eps as f32;
+        let _ = eps;
+        // embedding
+        {
+            let ty = self.ty_of(self.tok_embd) as i32;
+            let rb = self.row_bytes(self.tok_embd, embd);
+            let cols_i = embd as i32;
+            let grid = ((embd as u32) + BLOCK - 1) / BLOCK;
+            let row = self.tensors_dev[self.tok_embd].slice(
+                token_id as usize * rb..(token_id as usize + 1) * rb);
+            launch!(self, "copy_dequant_kernel", (grid, 1, 1), BLOCK, 0,
+                    [&row, &mut self.x, &ty, &cols_i]);
+            if std::env::var_os("SQUEEZE_DEBUG_LOGITS").is_some() {
+                let xh: Vec<f32> = self.stream.clone_dtoh(&self.x).map_err(|e| e.to_string())?;
+                let ms: f32 = xh.iter().map(|v| v * v).sum::<f32>() / xh.len() as f32;
+                eprintln!("emb tok={token_id} x[0..4]={:?} x[32..36]={:?} x[100..104]={:?} ms={ms}", &xh[..4], &xh[32..36], &xh[100..104]);
+            }
+        }
+        for li in 0..self.layers.len() {
+            // need owned layer copy (Copy)
+            let (l_attn_norm, l_q, l_qb, l_k, l_kb, l_v, l_vb, l_out, l_fn, l_gate, l_up, l_down, l_qn, l_kn) = {
+                let l = self.layers[li];
+                (l.attn_norm, l.attn_q, l.attn_q_b, l.attn_k, l.attn_k_b, l.attn_v, l.attn_v_b,
+                 l.attn_out, l.ffn_norm, l.ffn_gate, l.ffn_up, l.ffn_down, l.attn_q_norm, l.attn_k_norm)
+            };
+            self.rmsnorm(&self.x, l_attn_norm, &self.h, embd)?;
+            self.gemv(l_q, &self.h, &self.q, embd, embd)?;
+            if li == 0 && std::env::var_os("SQUEEZE_DEBUG_LOGITS").is_some() {
+                let hh: Vec<f32> = self.stream.clone_dtoh(&self.h).map_err(|e| e.to_string())?;
+                let qq: Vec<f32> = self.stream.clone_dtoh(&self.q).map_err(|e| e.to_string())?;
+                eprintln!("L0 h[0..4]={:?} q[0..4]={:?}", &hh[..4], &qq[..4]);
+            }
+            self.bias(l_qb, &self.q, embd)?;
+            self.gemv(l_k, &self.h, &self.k, kv_dim, embd)?;
+            self.bias(l_kb, &self.k, kv_dim)?;
+            self.gemv(l_v, &self.h, &self.v, kv_dim, embd)?;
+            self.bias(l_vb, &self.v, kv_dim)?;
+            self.qknorm(l_qn, &self.q, heads, hd, embd, 1)?;
+            self.qknorm(l_kn, &self.k, kv_heads, hd, kv_dim, 1)?;
+            // rope q,k
+            {
+                let log_base = (self.cfg.rope_base_for(li) as f32).ln();
+                let (h_i, pos_i, hd_i, lb) = (heads as i32, pos as i32, hd as i32, log_base);
+                let pairs = (heads * hd / 2) as u32;
+                launch!(self, "rope_kernel", ((pairs + BLOCK - 1) / BLOCK, 1, 1), BLOCK, 0,
+                        [&mut self.q, &h_i, &hd_i, &pos_i, &lb]);
+                let (kh_i, pairs_k) = (kv_heads as i32, (kv_heads * hd / 2) as u32);
+                launch!(self, "rope_kernel", ((pairs_k + BLOCK - 1) / BLOCK, 1, 1), BLOCK, 0,
+                        [&mut self.k, &kh_i, &hd_i, &pos_i, &lb]);
+            }
+            // kv store (Q8_0 quantize)
+            {
+                let off = (li * self.kv_cap + pos) * kv_dim;
+                let soff = (li * self.kv_cap + pos) * (kv_dim / 32);
+                let ni = kv_dim as i32;
+                let nps = (kv_dim / 32) as u32;
+                let mut kd = self.kv_k_codes.slice_mut(off..off + kv_dim);
+                let mut ks = self.kv_k_scales.slice_mut(soff..soff + kv_dim / 32);
+                launch!(self, "quantize_q8_kernel", (nps, 1, 1), 32, 0, [&self.k, &mut kd, &mut ks, &ni]);
+                let mut vd = self.kv_v_codes.slice_mut(off..off + kv_dim);
+                let mut vs = self.kv_v_scales.slice_mut(soff..soff + kv_dim / 32);
+                launch!(self, "quantize_q8_kernel", (nps, 1, 1), 32, 0, [&self.v, &mut vd, &mut vs, &ni]);
+            }
+            // attention: grid (heads), KV pointers sliced to this layer
+            {
+                let (pos_i, hd_i, kvd_i, cap_i) = (pos as i32, hd as i32, kv_dim as i32, self.kv_cap as i32);
+                let scale = (hd as f32).sqrt().recip();
+                let loff = li * self.kv_cap * kv_dim;
+                let soff = li * self.kv_cap * (kv_dim / 32);
+                let kk = self.kv_k_codes.slice(loff..loff + self.kv_cap * kv_dim);
+                let ks = self.kv_k_scales.slice(soff..soff + self.kv_cap * (kv_dim / 32));
+                let vv = self.kv_v_codes.slice(loff..loff + self.kv_cap * kv_dim);
+                let vs = self.kv_v_scales.slice(soff..soff + self.kv_cap * (kv_dim / 32));
+                let aname = if hd == 128 { "attn_kernel_q8s128" } else { "attn_kernel_q8" };
+                let swin = self.cfg.layer_window(li).map(|w| w as i32).unwrap_or(0);
+                launch!(self, aname, (heads as u32, 1, 1), 128, 0,
+                        [&self.q, &kk, &ks, &vv, &vs, &mut self.attn,
+                         &pos_i, &hd_i, &group, &kvd_i, &cap_i, &scale, &swin]);
+            }
+            self.gemv(l_out, &self.attn, &self.tmp, embd, embd)?;
+            self.add_inplace(&self.x, &self.tmp, embd)?;
+            self.rmsnorm(&self.x, l_fn, &self.h, embd)?;
+            self.gemv(l_gate, &self.h, &self.gate, ff, embd)?;
+            self.gemv(l_up, &self.h, &self.up, ff, embd)?;
+            {
+                let ni = ff as i32;
+                let grid = ((ff as u32) + BLOCK - 1) / BLOCK;
+                launch!(self, "silu_mul_kernel", (grid, 1, 1), BLOCK, 0,
+                        [&self.gate, &self.up, &mut self.mid, &ni]);
+            }
+            self.gemv(l_down, &self.mid, &self.tmp, embd, ff)?;
+            self.add_inplace(&self.x, &self.tmp, embd)?;
+            if li < 3 && std::env::var_os("SQUEEZE_DEBUG_LOGITS").is_some() {
+                let xx: Vec<f32> = self.stream.clone_dtoh(&self.x).map_err(|e| e.to_string())?;
+                eprintln!("GPU L{li} x[0..4]={:?}", &xx[..4]);
+            }
+        }
+        self.rmsnorm(&self.x, self.output_norm, &self.h, embd)?;
+        self.gemv(self.output, &self.h, &self.logits, self.vocab, embd)?;
+        self.bias(self.output_bias, &self.logits, self.vocab)?;
+        self.stream.clone_dtoh(&self.logits).map_err(|e| e.to_string())
+    }
+
+    /// Batched prefill over all prompt tokens; returns last-token logits.
+    pub fn forward_prompt_cuda(&mut self, ids: &[u32], start_pos: usize) -> Res<Vec<f32>> {
+        self.forward_prompt_cuda_inner(ids, start_pos, false)
+    }
+    pub fn forward_prompt_cuda_all(&mut self, ids: &[u32], start_pos: usize) -> Res<Vec<f32>> {
+        self.forward_prompt_cuda_inner(ids, start_pos, true)
+    }
+    fn forward_prompt_cuda_inner(&mut self, ids: &[u32], start_pos: usize, all_logits: bool) -> Res<Vec<f32>> {
+        let t_count = ids.len();
+        if t_count == 0 { return Err("empty prompt".into()); }
+        if start_pos + t_count > self.kv_cap { return Err("kv cap exceeded".into()); }
+        let embd = self.cfg.embedding_length as usize;
+        let ff = self.cfg.feed_forward_length as usize;
+        let hd = self.cfg.head_dim() as usize;
+        let kv_dim = (self.cfg.head_count_kv * self.cfg.head_dim()) as usize;
+        let heads = self.cfg.head_count as usize;
+        let kv_heads = self.cfg.head_count_kv as usize;
+        let group = (heads / kv_heads.max(1)) as i32;
+        let eps = self.cfg.norm_rms_eps as f32;
+        let alloc = |n: usize| self.stream.alloc_zeros::<f32>(n).map_err(|e| e.to_string());
+        let mut xbuf = alloc(t_count * embd)?;
+        let mut hbuf = alloc(t_count * embd)?;
+        let mut qbuf = alloc(t_count * embd)?;
+        let mut kbuf = alloc(t_count * kv_dim)?;
+        let vbuf = alloc(t_count * kv_dim)?;
+        let mut abuf = alloc(t_count * embd)?;
+        let gbuf = alloc(t_count * ff)?;
+        let ubuf = alloc(t_count * ff)?;
+        let mut mbuf = alloc(t_count * ff)?;
+        // embedding rows
+        {
+            let ty = self.ty_of(self.tok_embd) as i32;
+            let rb = self.row_bytes(self.tok_embd, embd) as i32;
+            let ids_i32: Vec<i32> = ids.iter().map(|&i| i as i32).collect();
+            let ids_dev = self.stream.clone_htod(&ids_i32[..]).map_err(|e| e.to_string())?;
+            let total = (t_count * embd) as u32;
+            let grid = (total + BLOCK - 1) / BLOCK;
+            let (t_i, cols_i) = (t_count as i32, embd as i32);
+            launch!(self, "copy_rows_dequant_kernel", (grid, 1, 1), BLOCK, 0,
+                    [&self.tensors_dev[self.tok_embd], &ids_dev, &mut xbuf, &ty, &rb, &t_i, &cols_i]);
+        }
+        for li in 0..self.layers.len() {
+            let l = self.layers[li];
+            let log_base = (self.cfg.rope_base_for(li) as f32).ln();
+            // rmsnorm batched x -> h
+            {
+                let ty = self.ty_of(l.attn_norm) as i32;
+                let ni = embd as i32;
+                let stride = embd as i32;
+                launch!(self, "rmsnorm_batched_kernel", (t_count as u32, 1, 1), BLOCK, 0,
+                        [&xbuf, &self.tensors_dev[l.attn_norm], &ty, &mut hbuf, &ni, &eps, &stride]);
+            }
+            self.gemm_batched(l.attn_q, &hbuf, &qbuf, embd, embd, t_count)?;
+            self.bias_batched(l.attn_q_b, &qbuf, embd, t_count)?;
+            self.gemm_batched(l.attn_k, &hbuf, &kbuf, kv_dim, embd, t_count)?;
+            self.bias_batched(l.attn_k_b, &kbuf, kv_dim, t_count)?;
+            self.gemm_batched(l.attn_v, &hbuf, &vbuf, kv_dim, embd, t_count)?;
+            self.bias_batched(l.attn_v_b, &vbuf, kv_dim, t_count)?;
+            self.qknorm(l.attn_q_norm, &qbuf, heads, hd, embd, t_count)?;
+            self.qknorm(l.attn_k_norm, &kbuf, kv_heads, hd, kv_dim, t_count)?;
+            // rope batched q,k
+            {
+                let (h_i, hd_i, pos_i, stride_q) = (heads as i32, hd as i32, start_pos as i32, embd as i32);
+                let pairs = (t_count * heads * hd / 2) as u32;
+                let pairs_i = pairs as i32;
+                launch!(self, "rope_batched_kernel", ((pairs + BLOCK - 1) / BLOCK, 1, 1), BLOCK, 0,
+                        [&mut qbuf, &h_i, &hd_i, &pos_i, &log_base, &stride_q, &pairs_i]);
+                let (kh_i, stride_k) = (kv_heads as i32, kv_dim as i32);
+                let pairs_k = (t_count * kv_heads * hd / 2) as u32;
+                let pairs_k_i = pairs_k as i32;
+                launch!(self, "rope_batched_kernel", ((pairs_k + BLOCK - 1) / BLOCK, 1, 1), BLOCK, 0,
+                        [&mut kbuf, &kh_i, &hd_i, &pos_i, &log_base, &stride_k, &pairs_k_i]);
+            }
+            // kv store batched (Q8_0 quantize)
+            {
+                let loff = li * self.kv_cap * kv_dim + start_pos * kv_dim;
+                let soff = li * self.kv_cap * (kv_dim / 32) + start_pos * (kv_dim / 32);
+                let (t_i, kvd_i) = (t_count as i32, kv_dim as i32);
+                let grid = (t_count * (kv_dim / 32)) as u32;
+                let mut kd = self.kv_k_codes.slice_mut(loff..loff + t_count * kv_dim);
+                let mut ks = self.kv_k_scales.slice_mut(soff..soff + t_count * (kv_dim / 32));
+                launch!(self, "quantize_q8_batched_kernel", (grid, 1, 1), 32, 0,
+                        [&kbuf, &mut kd, &mut ks, &t_i, &kvd_i]);
+                let mut vd = self.kv_v_codes.slice_mut(loff..loff + t_count * kv_dim);
+                let mut vs = self.kv_v_scales.slice_mut(soff..soff + t_count * (kv_dim / 32));
+                launch!(self, "quantize_q8_batched_kernel", (grid, 1, 1), 32, 0,
+                        [&vbuf, &mut vd, &mut vs, &t_i, &kvd_i]);
+            }
+            // attention batched: grid (heads, t_count)
+            {
+                let loff = li * self.kv_cap * kv_dim;
+                let soff = li * self.kv_cap * (kv_dim / 32);
+                let kk = self.kv_k_codes.slice(loff..loff + self.kv_cap * kv_dim);
+                let ks = self.kv_k_scales.slice(soff..soff + self.kv_cap * (kv_dim / 32));
+                let vv = self.kv_v_codes.slice(loff..loff + self.kv_cap * kv_dim);
+                let vs = self.kv_v_scales.slice(soff..soff + self.kv_cap * (kv_dim / 32));
+                let (pos_i, hd_i, kvd_i, cap_i, embd_i) =
+                    (start_pos as i32, hd as i32, kv_dim as i32, self.kv_cap as i32, embd as i32);
+                let scale = (hd as f32).sqrt().recip();
+                // Batched (prefill) attention: direct kernel measured faster at large T
+                // (staged variant re-loads KV tiles per (head,token) block).
+                let aname = "attn_batched_kernel_q8";
+                let swin = self.cfg.layer_window(li).map(|w| w as i32).unwrap_or(0);
+                launch!(self, aname, (heads as u32, t_count as u32, 1), 128, 0,
+                        [&qbuf, &kk, &ks, &vv, &vs, &mut abuf, &pos_i, &hd_i, &group, &kvd_i, &cap_i, &scale, &embd_i, &swin]);
+            }
+            self.gemm_batched(l.attn_out, &abuf, &hbuf, embd, embd, t_count)?;
+            self.add_inplace(&xbuf, &hbuf, t_count * embd)?;
+            // ffn
+            {
+                let ty = self.ty_of(l.ffn_norm) as i32;
+                let ni = embd as i32;
+                let stride = embd as i32;
+                launch!(self, "rmsnorm_batched_kernel", (t_count as u32, 1, 1), BLOCK, 0,
+                        [&xbuf, &self.tensors_dev[l.ffn_norm], &ty, &mut hbuf, &ni, &eps, &stride]);
+            }
+            self.gemm_batched(l.ffn_gate, &hbuf, &gbuf, ff, embd, t_count)?;
+            self.gemm_batched(l.ffn_up, &hbuf, &ubuf, ff, embd, t_count)?;
+            {
+                let ni = (t_count * ff) as i32;
+                let grid = (((t_count * ff) as u32) + BLOCK - 1) / BLOCK;
+                launch!(self, "silu_mul_kernel", (grid, 1, 1), BLOCK, 0,
+                        [&gbuf, &ubuf, &mut mbuf, &ni]);
+            }
+            self.gemm_batched(l.ffn_down, &mbuf, &hbuf, embd, ff, t_count)?;
+            self.add_inplace(&xbuf, &hbuf, t_count * embd)?;
+        }
+        // final norm (all rows into h)
+        {
+            let ty = self.ty_of(self.output_norm) as i32;
+            let ni = embd as i32;
+            let stride = embd as i32;
+            launch!(self, "rmsnorm_batched_kernel", (t_count as u32, 1, 1), BLOCK, 0,
+                    [&xbuf, &self.tensors_dev[self.output_norm], &ty, &mut hbuf, &ni, &eps, &stride]);
+        }
+        if all_logits {
+            let all = self.stream.alloc_zeros::<f32>(t_count * self.vocab)
+                .map_err(|e| e.to_string())?;
+            self.gemm_batched(self.output, &hbuf, &all, self.vocab, embd, t_count)?;
+            self.bias_batched(self.output_bias, &all, self.vocab, t_count)?;
+            return self.stream.clone_dtoh(&all).map_err(|e| e.to_string());
+        }
+        {
+            let last = (t_count - 1) * embd;
+            let src = hbuf.slice(last..last + embd);
+            let ni = embd as i32;
+            let grid = ((embd as u32) + BLOCK - 1) / BLOCK;
+            launch!(self, "copy_f32_kernel", (grid, 1, 1), BLOCK, 0, [&src, &mut self.h, &ni]);
+        }
+        self.gemv(self.output, &self.h, &self.logits, self.vocab, embd)?;
+        self.bias(self.output_bias, &self.logits, self.vocab)?;
+        self.stream.clone_dtoh(&self.logits).map_err(|e| e.to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    #[ignore = "needs GPU + model file: run with --ignored"]
+    fn gpu_matches_cpu_logits() {
+        let path = "/home/sk/inference-research/models/qwen2.5-0.5b-instruct-q4_k_m.gguf";
+        let m = crate::gguf::Model::open(std::path::Path::new(path)).unwrap();
+        let cfg = crate::config::ArchConfig::from_model(&m).unwrap();
+        let cfg2 = cfg.clone();
+        let mut cpu = crate::arch::qwen2::Qwen2::new(&m, cfg, 64).unwrap();
+        let mut gpu = CudaQwen2::new(&m, cfg2, 64).unwrap();
+        for (pos, tok) in [785u32, 2701].iter().enumerate() {
+            let lc = cpu.forward_token(*tok, pos).unwrap().to_vec();
+            let lg = gpu.forward_token(*tok, pos).unwrap();
+            let ac = crate::sample::argmax(&lc);
+            let ag = crate::sample::argmax(&lg);
+            eprintln!("pos{pos} tok{tok} cpu_top={ac} gpu_top={ag} cpu_logit[ac]={} gpu_logit[ac]={} gpu_logit[ag]={}",
+                lc[ac as usize], lg[ac as usize], lg[ag as usize]);
+            assert_eq!(ac, ag, "pos {pos} cpu {ac} gpu {ag}");
+        }
+        // batched prefill comparison on a fresh pair of models
+        let cfg3 = crate::config::ArchConfig::from_model(&m).unwrap();
+        let cfg4 = cfg3.clone();
+        let mut cpu2 = crate::arch::qwen2::Qwen2::new(&m, cfg3, 64).unwrap();
+        let mut gpu2 = CudaQwen2::new(&m, cfg4, 64).unwrap();
+        let ids = [785u32, 6722, 315, 9625, 374];
+        let lc = cpu2.forward_prompt(&ids, 0).unwrap().to_vec();
+        let lg = gpu2.forward_prompt_cuda(&ids, 0).unwrap();
+        let ac = crate::sample::argmax(&lc);
+        let ag = crate::sample::argmax(&lg);
+        let maxdiff = lc.iter().zip(&lg).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        eprintln!("prompt cpu_top={ac} gpu_top={ag} maxdiff={maxdiff} cpu_logit[ac]={} gpu_logit[ac]={}",
+            lc[ac as usize], lg[ac as usize]);
+        assert_eq!(ac, ag, "prompt argmax cpu {ac} gpu {ag}");
+    }
+    #[test]
+    #[ignore = "needs GPU: run with --ignored"]
+    fn rmsnorm_gpu() {
+        let ctx = CudaContext::new(0).unwrap();
+        let stream = ctx.default_stream();
+        let opts = cudarc::nvrtc::CompileOptions { arch: Some("sm_86"), ..Default::default() };
+        let ptx = cudarc::nvrtc::compile_ptx_with_opts(SRC, opts).unwrap();
+        let module = ctx.load_module(ptx).unwrap();
+        let f = module.load_function("rmsnorm_kernel").unwrap();
+        let x = [1.0f32, 2.0, 3.0, 4.0];
+        let w = [1.0f32, 1.0, 1.0, 1.0];
+        let xs = stream.clone_htod(&x[..]).unwrap();
+        let ws = stream.clone_htod(&w[..]).unwrap();
+        let out = stream.alloc_zeros::<f32>(4).unwrap();
+        let ty: i32 = 0;
+        let ni: i32 = 4;
+        let eps: f32 = 1e-6;
+        let mut b = stream.launch_builder(&f);
+        b.arg(&xs); b.arg(&ws); b.arg(&ty); b.arg(&out); b.arg(&ni); b.arg(&eps);
+        unsafe { b.launch(LaunchConfig { grid_dim: (1, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 }) }.unwrap();
+        let got: Vec<f32> = stream.clone_dtoh(&out).unwrap();
+        let inv = (30.0f32 / 4.0 + 1e-6).sqrt().recip();
+        for i in 0..4 { assert!((got[i] - x[i] * inv).abs() < 1e-5, "i{i}: {} vs {}", got[i], x[i] * inv); }
+        // n=896 case
+        let x2: Vec<f32> = (0..896).map(|i| ((i % 13) as f32 - 6.0) * 0.01).collect();
+        let w2 = vec![1.0f32; 896];
+        let xs2 = stream.clone_htod(&x2[..]).unwrap();
+        let ws2 = stream.clone_htod(&w2[..]).unwrap();
+        let out2 = stream.alloc_zeros::<f32>(896).unwrap();
+        let ni2: i32 = 896;
+        let mut b2 = stream.launch_builder(&f);
+        b2.arg(&xs2); b2.arg(&ws2); b2.arg(&ty); b2.arg(&out2); b2.arg(&ni2); b2.arg(&eps);
+        unsafe { b2.launch(LaunchConfig { grid_dim: (1, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 }) }.unwrap();
+        let got2: Vec<f32> = stream.clone_dtoh(&out2).unwrap();
+        let ms: f32 = x2.iter().map(|v| v * v).sum::<f32>() / 896.0;
+        let inv2 = (ms + 1e-6).sqrt().recip();
+        eprintln!("n896 got[0]={} expect={}", got2[0], x2[0] * inv2);
+        for i in 0..896 { assert!((got2[i] - x2[i] * inv2).abs() < 1e-4, "i{i}: {} vs {}", got2[i], x2[i] * inv2); }
+        // real model tensors: embedding row 785 + blk.0 attn_norm
+        let m = crate::gguf::Model::open(std::path::Path::new(
+            "/home/sk/inference-research/models/qwen2.5-0.5b-instruct-q4_k_m.gguf")).unwrap();
+        let emb = m.tensor("token_embd.weight").unwrap();
+        let (per, bb, _) = crate::gguf::type_block(emb.ty).unwrap();
+        let rb = emb.dims[0] as usize / per as usize * bb as usize;
+        let mut x3 = vec![0f32; 896];
+        crate::quant::dequant_row(emb.ty, &m.tensor_bytes(emb)[785 * rb..786 * rb], &mut x3).unwrap();
+        let nw = m.tensor("blk.0.attn_norm.weight").unwrap();
+        let xs3 = stream.clone_htod(&x3[..]).unwrap();
+        let ws3 = stream.clone_htod(m.tensor_bytes(nw)).unwrap();
+        let out3 = stream.alloc_zeros::<f32>(896).unwrap();
+        let mut b3 = stream.launch_builder(&f);
+        b3.arg(&xs3); b3.arg(&ws3); b3.arg(&ty); b3.arg(&out3); b3.arg(&ni2); b3.arg(&eps);
+        unsafe { b3.launch(LaunchConfig { grid_dim: (1, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 }) }.unwrap();
+        let got3: Vec<f32> = stream.clone_dtoh(&out3).unwrap();
+        let mut w3 = vec![0f32; 896];
+        crate::quant::dequant_row(nw.ty, m.tensor_bytes(nw), &mut w3).unwrap();
+        let ms3: f32 = x3.iter().map(|v| v * v).sum::<f32>() / 896.0;
+        let inv3 = (ms3 + 1e-6).sqrt().recip();
+        eprintln!("real got[0..3]={:?} expect={:?}", &got3[..3], &x3[..3].iter().zip(&w3[..3]).map(|(a, b)| a * inv3 * b).collect::<Vec<_>>());
+        for i in 0..896 {
+            assert!((got3[i] - x3[i] * inv3 * w3[i]).abs() < 1e-4, "i{i}: {} vs {}", got3[i], x3[i] * inv3 * w3[i]);
+        }
+    }
+}

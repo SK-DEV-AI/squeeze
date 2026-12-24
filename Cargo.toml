@@ -1,0 +1,18 @@
+[package]
+name = "squeeze"
+version = "0.1.0"
+edition = "2024"
+description = "From-scratch LLM inference optimised for Acer A715-76G (i5-12450H + RTX 2050 SM86)"
+license = "MIT"
+
+[dependencies]
+memmap2 = "0.9"
+libc = "0.2"
+cudarc = { version = "0.19", features = ["cuda-13040"] }
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true
