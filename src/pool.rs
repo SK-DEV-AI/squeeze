@@ -6,6 +6,18 @@
 //! Safety contract for Job raw pointers: the submitter blocks until the
 //! batch latch reaches zero, so referenced buffers outlive execution;
 //! row chunks handed to workers are disjoint.
+//!
+//! Phase-aware sizing (audit2 #8): decode (MatVec batches) and prefill
+//! (MatMat batches) peak at different thread counts on this hybrid
+//! laptop CPU, so the pool is sized to the larger limit and workers at
+//! index >= the active phase limit park on the condvar (never spin)
+//! until the next batch raises the limit. llama.cpp uses two pools
+//! (threadpool + threadpool_batch, `llama_context::set_n_threads`);
+//! one pool with a per-batch limit gives the same phase behaviour with
+//! a single pinning/workspace population. Batches are homogeneous
+//! (matvec submits only MatVec jobs, matmat only MatMat) and submit()
+//! blocks, so one limit per batch is race-free; a hypothetical mixed
+//! batch takes the larger limit.
 
 use std::cell::RefCell;
 use std::collections::VecDeque;
@@ -44,6 +56,8 @@ struct State {
     queue: VecDeque<Job>,
     pending: usize,
     err: Option<&'static str>,
+    /// Workers with idx < limit may take jobs; others park.
+    limit: usize,
 }
 struct Inner {
     state: Mutex<State>,
@@ -58,15 +72,15 @@ pub struct Pool {
 impl Pool {
     pub fn new(nworkers: usize) -> Self {
         let inner = Arc::new(Inner {
-            state: Mutex::new(State { queue: VecDeque::new(), pending: 0, err: None }),
+            state: Mutex::new(State { queue: VecDeque::new(), pending: 0, err: None, limit: nworkers }),
             work: Condvar::new(), done: Condvar::new(),
         });
-        let cpus = preferred_cpus();
+        let cpus = pin_order();
         for i in 0..nworkers {
             let inner = inner.clone();
             let pin_cpu = cpus.get(i).copied();
             std::thread::Builder::new().name(format!("squeeze-worker-{i}"))
-                .spawn(move || worker_loop(inner, pin_cpu))
+                .spawn(move || worker_loop(inner, i, pin_cpu))
                 .expect("spawn worker");
         }
         Pool { inner }
@@ -75,8 +89,23 @@ impl Pool {
     /// Submit a batch, block until every job completes. Single-submitter only.
     pub fn submit(&self, jobs: &[Job]) -> Result<(), &'static str> {
         if jobs.is_empty() { return Ok(()); }
+        // Phase limit from job kinds (batches are homogeneous in practice;
+        // mixed batches take the larger limit so no job can starve).
+        let (mut has_mv, mut has_mm) = (false, false);
+        for j in jobs {
+            match j {
+                Job::MatVec { .. } => has_mv = true,
+                Job::MatMat { .. } => has_mm = true,
+            }
+        }
+        let limit = match (has_mv, has_mm) {
+            (true, true) => decode_threads().max(prefill_threads()),
+            (false, true) => prefill_threads(),
+            _ => decode_threads(),
+        }.max(1);
         {
             let mut st = self.inner.state.lock().unwrap();
+            st.limit = limit;
             for j in jobs { st.queue.push_back(*j); }
             st.pending += jobs.len();
             self.inner.work.notify_all();
@@ -89,13 +118,18 @@ impl Pool {
     }
 }
 
-fn worker_loop(inner: Arc<Inner>, pin_cpu: Option<usize>) {
+fn worker_loop(inner: Arc<Inner>, idx: usize, pin_cpu: Option<usize>) {
     if let Some(cpu) = pin_cpu { pin_to(cpu); }
     loop {
         let job = {
             let mut st = inner.state.lock().unwrap();
             loop {
-                if let Some(j) = st.queue.pop_front() { break j; }
+                // Park (no spin) while this worker is beyond the active
+                // phase limit, even if the queue is non-empty; eligible
+                // workers drain the whole queue regardless of job count.
+                if idx < st.limit {
+                    if let Some(j) = st.queue.pop_front() { break j; }
+                }
                 st = inner.work.wait(st).unwrap();
             }
         };
@@ -109,17 +143,66 @@ fn worker_loop(inner: Arc<Inner>, pin_cpu: Option<usize>) {
 
 pub fn pool() -> &'static Pool {
     static P: OnceLock<Pool> = OnceLock::new();
-    P.get_or_init(|| Pool::new(thread_count()))
+    P.get_or_init(|| Pool::new(decode_threads().max(prefill_threads())))
 }
 
+/// Legacy fixed thread count (= decode limit), kept for callers that
+/// want the pre-phase-split behaviour of `SQUEEZE_THREADS`.
 pub fn thread_count() -> usize {
+    decode_threads()
+}
+
+fn env_threads(key: &str) -> Option<usize> {
+    std::env::var(key).ok().and_then(|v| v.parse().ok())
+}
+
+/// Decode (MatVec) worker limit. Precedence: SQUEEZE_DECODE_THREADS >
+/// SQUEEZE_THREADS (legacy, sets both phases) > built-in default.
+/// Default measured on this box (i5-12450H, 8 GiB single-channel DDR4,
+/// Qwen3-1.7B Q4_K_M, 541-token prompt + 32 decode, interleaved A/B):
+/// decode tok/s 4→8.1, 8→8.9, 12→9.8 — the archive's "decode peaks
+/// at 4" was llama.cpp on dual-channel; squeeze's latency-bound
+/// matvec keeps scaling to all 12 logical threads here.
+pub fn decode_threads() -> usize {
     static N: OnceLock<usize> = OnceLock::new();
     *N.get_or_init(|| {
-        // i5-12450H: 4 P-core physical cores; E-cores add little decode
-        // bandwidth and their workers are selected only if asked via env.
-        std::env::var("SQUEEZE_THREADS").ok().and_then(|v| v.parse().ok())
-            .unwrap_or(4).clamp(1, 16)
+        env_threads("SQUEEZE_DECODE_THREADS")
+            .or_else(|| env_threads("SQUEEZE_THREADS"))
+            .unwrap_or(12).clamp(1, 16)
     })
+}
+
+/// Prefill (MatMat) worker limit. Precedence: SQUEEZE_PREFILL_THREADS >
+/// SQUEEZE_THREADS > built-in default. Measured on this box (same
+/// bench): prefill tok/s 4→27.9, 8→29.2, 12→31.6 — peaks at all 12
+/// logical threads with the freq-ordered pinning (P SMT siblings
+/// before E-cores for workers beyond the reps).
+pub fn prefill_threads() -> usize {
+    static N: OnceLock<usize> = OnceLock::new();
+    *N.get_or_init(|| {
+        env_threads("SQUEEZE_PREFILL_THREADS")
+            .or_else(|| env_threads("SQUEEZE_THREADS"))
+            .unwrap_or(12).clamp(1, 16)
+    })
+}
+
+/// Pin order: fastest physical-core representatives first (decode
+/// workers 0..4 land on P-cores as before), then remaining allowed
+/// logical CPUs by descending max freq (P SMT siblings before E-cores
+/// on this hybrid part), so prefill workers beyond the reps still get
+/// distinct CPUs instead of floating.
+fn pin_order() -> Vec<usize> {
+    let reps = preferred_cpus();
+    let mut rest: Vec<usize> = allowed_cpus().into_iter()
+        .filter(|c| !reps.contains(c)).collect();
+    let freq = |cpu: usize| -> u32 {
+        std::fs::read_to_string(format!("/sys/devices/system/cpu/cpu{cpu}/cpufreq/scaling_max_freq"))
+            .ok().and_then(|s| s.trim().parse().ok()).unwrap_or(0)
+    };
+    rest.sort_by(|a, b| freq(*b).cmp(&freq(*a)).then(a.cmp(b)));
+    let mut out = reps;
+    out.extend(rest);
+    out
 }
 
 // ---- affinity: derive fastest physical cores from the live mask ----
@@ -199,5 +282,31 @@ mod tests {
         let cpus = preferred_cpus();
         assert!(!cpus.is_empty());
         assert!(cpus.contains(&0)); // cpu0 is a P-core representative here
+    }
+    #[test]
+    fn pin_order_starts_with_reps_no_duplicates() {
+        let reps = preferred_cpus();
+        let order = pin_order();
+        assert!(order.len() >= reps.len());
+        assert_eq!(&order[..reps.len()], &reps[..]);
+        let mut sorted = order.clone();
+        sorted.sort_unstable();
+        sorted.dedup();
+        assert_eq!(sorted.len(), order.len(), "pin_order has duplicates");
+    }
+    #[test]
+    fn parked_workers_do_not_deadlock_batch() {
+        // Pool larger than the decode limit: workers beyond the limit
+        // park, eligible workers drain the batch, submit returns.
+        let pool = Pool::new(8);
+        let w: Vec<f32> = (0..16).map(|i| if i % 5 == 0 { 1.0 } else { 0.0 }).collect();
+        let x: Vec<f32> = vec![1.0, 2.0, 3.0, 4.0];
+        let mut y = vec![0.0f32; 4];
+        let jobs = [Job::MatVec {
+            ty: 0, weight: w.as_ptr() as usize, wlen: w.len() * 4, rows: 4, cols: 4,
+            x: x.as_ptr() as usize, y: y.as_mut_ptr() as usize,
+        }];
+        pool.submit(&jobs).unwrap();
+        assert_eq!(y, x);
     }
 }
