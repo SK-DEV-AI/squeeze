@@ -112,6 +112,30 @@ impl Decoder for crate::arch::cuda_gemma::CudaGemma {
     }
 }
 
+impl Decoder for crate::arch::cuda_qwen35::CudaQwen35 {
+    fn vocab(&self) -> usize { self.vocab() }
+    fn forward_prompt(&mut self, ids: &[u32], start_pos: usize) -> Result<Vec<f32>, String> {
+        self.forward_prompt_cuda(ids, start_pos)
+    }
+    fn forward_prompt_all(&mut self, ids: &[u32], start_pos: usize) -> Result<Vec<f32>, String> {
+        self.forward_prompt_cuda_all(ids, start_pos)
+    }
+    fn forward_token(&mut self, id: u32, pos: usize) -> Result<Vec<f32>, String> {
+        self.forward_token(id, pos)
+    }
+    fn has_recurrent_state(&self) -> bool { true }
+    fn reset_state(&mut self) -> Result<(), String> {
+        crate::arch::cuda_qwen35::CudaQwen35::reset_state(self)
+    }
+    fn state_pos(&self) -> usize { crate::arch::cuda_qwen35::CudaQwen35::state_pos(self) }
+    fn snapshot_state(&mut self) -> Result<(), String> {
+        crate::arch::cuda_qwen35::CudaQwen35::snapshot_state(self)
+    }
+    fn restore_state(&mut self) -> Result<(), String> {
+        crate::arch::cuda_qwen35::CudaQwen35::restore_state(self)
+    }
+}
+
 impl Decoder for crate::arch::cuda_qwen2::CudaQwen2 {
     fn vocab(&self) -> usize { self.vocab() }
     fn forward_prompt(&mut self, ids: &[u32], start_pos: usize) -> Result<Vec<f32>, String> {
@@ -506,10 +530,9 @@ fn load_model(model_file: &'static Model, kv_cap_req: usize, cuda: bool) -> Resu
     let tok = Tokenizer::from_model(model_file).map_err(|e| e.to_string())?;
     let is_gemma = matches!(cfg.arch.as_str(), "gemma2" | "gemma3");
     let is_qwen35 = cfg.arch == "qwen35";
-    if cuda && is_qwen35 {
-        return Err("qwen35 CUDA not implemented yet (CPU only; CUDA is a follow-up lane)".into());
-    }
-    let decoder: Box<dyn Decoder + 'static> = if cuda && is_gemma {
+    let decoder: Box<dyn Decoder + 'static> = if cuda && is_qwen35 {
+        Box::new(crate::arch::cuda_qwen35::CudaQwen35::new(model_file, cfg, kv_cap)?)
+    } else if cuda && is_gemma {
         Box::new(crate::arch::cuda_gemma::CudaGemma::new(model_file, cfg, kv_cap)?)
     } else if cuda {
         Box::new(crate::arch::cuda_qwen2::CudaQwen2::new(model_file, cfg, kv_cap)?)
