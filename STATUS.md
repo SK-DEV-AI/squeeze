@@ -247,10 +247,12 @@ row updates above; this list is the single place to check "did we forget".
 - THP hugepages: measure dTLB pressure first (perf), then madvise if real (~2%).
 - CPU small-T (<8) Q4_K matmat generic path (quant lane follow-up; T≥8 tiled ✓).
 - Unigram-SPM models: merge-based SPM cannot reproduce Viterbi tokenisation (squeeze + llama.cpp alike); real llama vocabs are BPE-trained — accept.
-- SPM precompiled_charsmap normalisation not applied in convert (identity assumption; exotic-unicode divergence possible) — warn louder or implement when a target model needs it.
+- SPM precompiled_charsmap: NFKC approximation shipped in SPM encode (validated 10/10 vs default-normalizer sentencepiece model; SQUEEZE_NO_NFKC=1 escape). Residual: charsmap extras beyond NFKC. Unigram-SPM models unsupported by merge-based SPM (llama.cpp same) — accept until a target needs UGM.
 - Rope scaling modes (linear/yarn/llama3) not applied at runtime (converter writes metadata + warns); needed only for long-context-scaled checkpoints.
 - qwen35 pre-type aliased to qwen2 pattern (\p{M} combining-mark approximation, audit2 §2.1/R7).
-- Gemma softcap paths (attn/final) implemented but only synthetic-tested (softcap=None fixture); real Gemma GGUF test pending — HF hub returns 401 from this IP, use mirror/raw when available. Same for Gemma2 arch string (synthetic gemma2 fixture not yet built).
+- Gemma softcap paths (attn/final) implemented but only synthetic-tested (softcap=None fixture); real Gemma3-1B file verified CPU≡GPU (post-norm name variants + local-rope default fixed from it). Gemma2 arch string untested on a real file; softcap-active configs untested end-to-end.
+- 0.5B decode ~5% slower at default 12 threads than at 4 (trade-off for 1.7B-optimal defaults; SQUEEZE_THREADS=4 restores). Revisit with size-adaptive defaults if pool limits become runtime-adjustable.
+- MMA staging experiments concluded: A-ldmatrix neutral (kept, mapping verified), double-buffering worse (occupancy, reverted), B-ldmatrix.trans modes failed empirical tests (manual loads kept). Remaining prefill headroom needs a different shape (persistent-kernel or Marlin-style repack — both deferred by decision).
 - Converter: MoE archs, head_dim≠hidden/heads HF dirs, quantised safetensors (AWQ/GPTQ — rejected by decision), tokenizer-less dirs — all loud errors today.
 - Server: `model` routing done; per-model ctx clamped to model context ✓; load failure mid-request returns 400 (no retry/backoff needed single-user).
 - inspect advertises tensor types kernels may reject (audit2 §2.1): add support column when convenient.
