@@ -1,0 +1,956 @@
+//! Qwen3.5-class hybrid forward (CPU): GatedDeltaNet (GDN) linear-attention
+//! layers + full-attention layers every interval, dense SwiGLU FFN everywhere.
+//! Equations per `gdn-spec/REPORT.md` §1, independently re-verified against
+//! HF `modeling_qwen3_next.py` (recurrent rule, chunk/sigmoid attention gate,
+//! grouped HF order) and llama.cpp vendored `qwen35.cpp` / conversion
+//! (GGUF tiled V/Z order `hv % Hk`, `ssm_a = -exp(A_log)`, per-head
+//! interleaved `[q|gate]` full-attention rows, partial-rotary RoPE).
+//!
+//! State: per GDN layer a recurrent matrix `M = Sᵀ` `[hv][dv][dk]` plus a
+//! 3-token conv1d history — both folded sequentially for *every* token, so
+//! `state_pos` (tokens folded into GDN state and full-attention KV) is the
+//! single position cursor; forwards assert `pos == state_pos` on entry.
+//! Prefill and decode share the same scan (`gdn_step_head`), making
+//! prefill/decode equivalence a testable identity. Prefill is token-blocked
+//! (≤512 tokens resident) so activation memory is bounded independent of
+//! prompt length. The scan is sequential in v1 (see debt notes in commit).
+
+use crate::arch::qwen2::{do_add_bias, do_matmat, do_matvec, do_rmsnorm, kv_accum, kv_dot, qk_norm_inplace, softmax};
+use crate::config::{ArchConfig, GdnCfg, HybridLayerTensors, LayerKind};
+use crate::gguf::{Model, TensorInfo};
+use crate::quant;
+
+type Res<T> = Result<T, String>;
+
+/// Per-GDN-slot small weights, dequantised once at load (1D tensors are
+/// kept F32 by converters; conv1d is F32 with 4 taps per channel).
+struct GdnSmall {
+    a: Vec<f32>,    // ssm_a = -exp(A_log) < 0, [Hv]
+    dt: Vec<f32>,   // ssm_dt.bias (HF dt_bias), [Hv]
+    norm: Vec<f32>, // ssm_norm.weight (plain multiplier, no +1 fold), [dv]
+    conv: Vec<f32>, // ssm_conv1d taps [conv_dim][d_conv], oldest..newest
+}
+
+pub struct Qwen35<'m> {
+    m: &'m Model,
+    cfg: ArchConfig,
+    layers: Vec<HybridLayerTensors>,
+    tok_embd: usize,
+    output_norm: usize,
+    output: usize,
+    output_bias: Option<usize>,
+    vocab: usize,
+    kv_cap: usize,
+    // Compact full-layer KV slots (only Full layers allocate KV):
+    // [slot][pos][kv_dim] Q8_0 codes + per-32 f16 scales.
+    kv_slot_of_layer: Vec<Option<usize>>,
+    kv_k_codes: Vec<i8>,
+    kv_k_scales: Vec<u16>,
+    kv_v_codes: Vec<i8>,
+    kv_v_scales: Vec<u16>,
+    // GDN geometry (dk == dv asserted at load).
+    hk: usize,
+    hv: usize,
+    dk: usize,
+    dv: usize,
+    key_dim: usize,
+    value_dim: usize,
+    conv_dim: usize,
+    d_conv: usize,
+    gdn_slot_of_layer: Vec<Option<usize>>,
+    gdn_small: Vec<GdnSmall>,
+    // Recurrent state: [g][hv][dv][dk] (M = Sᵀ) + conv history [g][3][conv_dim].
+    gdn_state: Vec<f32>,
+    conv_hist: Vec<f32>,
+    state_pos: usize,
+    state_snap: Option<(Vec<f32>, Vec<f32>, usize)>,
+    // Partial-rotary width (first n_rot elems of each full-attn head rotated).
+    n_rot: usize,
+    // Decode scratch.
+    x: Vec<f32>,
+    h: Vec<f32>,
+    tmp: Vec<f32>,
+    qgate: Vec<f32>,
+    k_full: Vec<f32>,
+    v_full: Vec<f32>,
+    attn: Vec<f32>,
+    gate: Vec<f32>,
+    up: Vec<f32>,
+    mid: Vec<f32>,
+    qkvz: Vec<f32>,
+    u_buf: Vec<f32>,
+    ba: Vec<f32>,
+    zbuf: Vec<f32>,
+    qkv_post: Vec<f32>,
+    o_buf: Vec<f32>,
+    norm_w: Vec<f32>,
+    scores: Vec<f32>,
+    rope_cos: Vec<f32>,
+    rope_sin: Vec<f32>,
+    ws: quant::Workspace,
+    logits: Vec<f32>,
+}
+
+pub fn sigmoid(x: f32) -> f32 {
+    1.0 / (1.0 + (-x).exp())
+}
+
+pub fn softplus(x: f32) -> f32 {
+    if x > 20.0 { x } else { x.exp().ln_1p() }
+}
+
+fn silu(x: f32) -> f32 {
+    x / (1.0 + (-x).exp())
+}
+
+/// L2 normalise in place: `x / sqrt(Σx² + eps)` (no weight, no mean).
+pub fn l2norm_inplace(x: &mut [f32], eps: f32) {
+    let ss: f32 = x.iter().map(|v| v * v).sum();
+    let inv = (ss + eps).sqrt().recip();
+    for v in x.iter_mut() { *v *= inv; }
+}
+
+/// One GDN recurrent step for a single value head, M = Sᵀ layout
+/// (`state[v·dk + k]`): decay, `mem = M·k`, delta write, read with q
+/// (read-after-write, current token included).
+pub fn gdn_step_head(state: &mut [f32], q: &[f32], k: &[f32], v: &[f32],
+                     alpha: f32, beta: f32, dk: usize, dv: usize, out: &mut [f32]) {
+    debug_assert_eq!(state.len(), dv * dk);
+    debug_assert_eq!(q.len(), dk);
+    debug_assert_eq!(k.len(), dk);
+    debug_assert_eq!(v.len(), dv);
+    debug_assert_eq!(out.len(), dv);
+    for s in state.iter_mut() { *s *= alpha; }
+    for vv in 0..dv {
+        let row = &mut state[vv * dk..(vv + 1) * dk];
+        let mut mem = 0f32;
+        for kk in 0..dk { mem += row[kk] * k[kk]; }
+        let delta = beta * (v[vv] - mem);
+        let mut o = 0f32;
+        for kk in 0..dk {
+            row[kk] += k[kk] * delta;
+            o += row[kk] * q[kk];
+        }
+        out[vv] = o;
+    }
+}
+
+/// One depthwise causal-conv step (kernel `K = w.len()/C`, history =
+/// last `K-1` inputs oldest→newest in `hist[(K-1)][C]`): emit
+/// `silu(Σ_j tap_j · win_j)`, then shift history and append `u`.
+pub fn conv1d_step(hist: &mut [f32], u: &[f32], w: &[f32], out: &mut [f32]) {
+    let c = u.len();
+    let kk = w.len() / c;
+    debug_assert_eq!(hist.len(), (kk - 1) * c);
+    debug_assert_eq!(out.len(), c);
+    for ch in 0..c {
+        let mut acc = w[ch * kk + (kk - 1)] * u[ch];
+        for j in 0..kk - 1 {
+            acc += w[ch * kk + j] * hist[j * c + ch];
+        }
+        out[ch] = silu(acc);
+    }
+    for slot in 0..kk - 2 {
+        hist.copy_within((slot + 1) * c..(slot + 2) * c, slot * c);
+    }
+    hist[(kk - 2) * c..].copy_from_slice(u);
+}
+
+/// Gated RMSNorm for one GDN head, in place on `o` (len dv):
+/// `o · rsqrt(mean(o²)+eps) · w · silu(z)`.
+pub fn gated_rmsnorm_head(o: &mut [f32], z: &[f32], w: &[f32], eps: f32) {
+    debug_assert_eq!(o.len(), z.len());
+    debug_assert_eq!(o.len(), w.len());
+    let ms: f32 = o.iter().map(|v| v * v).sum::<f32>() / o.len().max(1) as f32;
+    let inv = (ms + eps).sqrt().recip();
+    for i in 0..o.len() {
+        o[i] *= inv * w[i] * silu(z[i]);
+    }
+}
+
+/// NeoX partial RoPE: rotate only the first `n_rot` elems of each head
+/// (halves at `n_rot/2`). `stride` is the per-head pitch in `v`
+/// (2·hd for interleaved q/gate rows, hd for k rows).
+pub fn rope_partial_rotate(v: &mut [f32], heads: usize, stride: usize, n_rot: usize,
+                           cos: &[f32], sin: &[f32]) {
+    let half = n_rot / 2;
+    debug_assert_eq!(cos.len(), half);
+    debug_assert_eq!(sin.len(), half);
+    for h in 0..heads {
+        let base = h * stride;
+        for i in 0..half {
+            let (a, b) = (v[base + i], v[base + i + half]);
+            let (c, s) = (cos[i], sin[i]);
+            v[base + i] = a * c - b * s;
+            v[base + i + half] = b * c + a * s;
+        }
+    }
+}
+
+fn dims_of(m: &Model, ti: usize) -> (usize, usize) {
+    let t: &TensorInfo = &m.tensors()[ti];
+    (t.dims[0] as usize, if t.n_dims > 1 { t.dims[1] as usize } else { 1 })
+}
+
+fn expect_rows(m: &Model, ti: usize, what: &str, rows: usize) -> Res<()> {
+    let (_, r) = dims_of(m, ti);
+    if r != rows {
+        return Err(format!("{what}: expected {rows} rows, tensor {} has {r}", m.tensors()[ti].name));
+    }
+    Ok(())
+}
+
+impl<'m> Qwen35<'m> {
+    pub fn new(m: &'m Model, cfg: ArchConfig, kv_cap: usize) -> Res<Self> {
+        if cfg.arch != "qwen35" {
+            return Err(format!("qwen35 module: unsupported arch {}", cfg.arch));
+        }
+        let g: GdnCfg = cfg.gdn.ok_or("qwen35: missing ssm geometry metadata")?;
+        let (hk, hv) = (g.n_group as usize, g.dt_rank as usize);
+        let dk = g.d_state as usize;
+        if hk == 0 || hv == 0 || dk == 0 || g.d_conv < 2 {
+            return Err(format!("qwen35: degenerate ssm geometry {g:?}"));
+        }
+        // dv from inner_size = Hv·dv; v1 asserts dk == dv (llama does too).
+        if g.d_inner as usize % hv != 0 {
+            return Err(format!("qwen35: ssm.inner_size {} not divisible by time_step_rank {hv}", g.d_inner));
+        }
+        let dv = g.d_inner as usize / hv;
+        if dv != dk {
+            return Err(format!("qwen35: dk ({dk}) != dv ({dv}); v1 supports dk == dv only"));
+        }
+        let (key_dim, value_dim) = (hk * dk, hv * dv);
+        let conv_dim = 2 * key_dim + value_dim;
+        let d_conv = g.d_conv as usize;
+        let idx = |name: &str| -> Res<usize> {
+            m.tensors().iter().position(|t| t.name == name).ok_or_else(|| format!("missing tensor {name}"))
+        };
+        let idx_opt = |name: &str| m.tensors().iter().position(|t| t.name == name);
+        let layers = crate::config::resolve_hybrid_layers(m, &cfg)?;
+        let tok_embd = idx("token_embd.weight")?;
+        let vocab = m.tensors()[tok_embd].dims[1] as usize;
+        let output = idx_opt("output.weight").unwrap_or(tok_embd);
+        let embd = cfg.embedding_length as usize;
+        let ff = cfg.feed_forward_length as usize;
+        let hd = cfg.head_dim() as usize;
+        let kv_dim = (cfg.head_count_kv * hd as u64) as usize;
+        if kv_dim % 32 != 0 {
+            return Err(format!("qwen35: kv_dim {kv_dim} not a multiple of 32 (Q8 KV)"));
+        }
+        let n_rot = match cfg.rope_dim_count {
+            Some(v) => v as usize,
+            None => {
+                eprintln!("squeeze: qwen35 rope.dimension_count missing; defaulting to head_dim/4 (HF qwen35 partial_rotary_factor=0.25)");
+                hd / 4
+            }
+        };
+        if n_rot == 0 || n_rot % 2 != 0 || n_rot > hd {
+            return Err(format!("qwen35: rope dimension_count {n_rot} invalid for head_dim {hd}"));
+        }
+        // Validate dims + collect slots.
+        let mut kv_slot_of_layer = Vec::with_capacity(layers.len());
+        let mut gdn_slot_of_layer = Vec::with_capacity(layers.len());
+        let mut n_full = 0usize;
+        let mut n_gdn = 0usize;
+        let mut gdn_small: Vec<GdnSmall> = Vec::new();
+        for (li, l) in layers.iter().enumerate() {
+            match cfg.layer_kind(li) {
+                LayerKind::Gdn => {
+                    let gt = l.gdn.expect("resolver sets gdn for Gdn layers");
+                    if let Some(ti) = gt.qkvz {
+                        expect_rows(m, ti, "attn_qkv_gate", 2 * key_dim + 2 * value_dim)?;
+                    } else {
+                        expect_rows(m, gt.qkv.unwrap(), "attn_qkv", conv_dim)?;
+                        expect_rows(m, gt.gate_z.unwrap(), "attn_gate", value_dim)?;
+                    }
+                    if let Some(ti) = gt.beta_alpha {
+                        expect_rows(m, ti, "ssm_beta_alpha", 2 * hv)?;
+                    } else {
+                        expect_rows(m, gt.beta.unwrap(), "ssm_beta", hv)?;
+                        expect_rows(m, gt.alpha.unwrap(), "ssm_alpha", hv)?;
+                    }
+                    let (cc, cr) = dims_of(m, gt.conv1d);
+                    if cc != d_conv || cr != conv_dim {
+                        return Err(format!("ssm_conv1d blk.{li}: expected dims [{d_conv}, {conv_dim}], got [{cc}, {cr}]"));
+                    }
+                    let (oc, orr) = dims_of(m, gt.out);
+                    if oc != value_dim || orr != embd {
+                        return Err(format!("ssm_out blk.{li}: expected dims [{value_dim}, {embd}], got [{oc}, {orr}]"));
+                    }
+                    // Preload small weights (F32/F16/BF16 only: block-quant
+                    // types cannot hold 4-wide conv rows or Hv-vectors).
+                    let load1d = |ti: usize, n: usize, what: &str| -> Res<Vec<f32>> {
+                        let t = &m.tensors()[ti];
+                        if !matches!(t.ty, 0 | 1 | 30) {
+                            return Err(format!("{what} {}: type {} not supported (expected f32/f16/bf16)", t.name, t.type_name()));
+                        }
+                        let mut v = vec![0f32; n];
+                        quant::dequant_row(t.ty, m.tensor_bytes(t), &mut v)
+                            .map_err(|e| format!("{what} {}: {e}", t.name))?;
+                        Ok(v)
+                    };
+                    let a = load1d(gt.a, hv, "ssm_a")?;
+                    let dt = load1d(gt.dt_bias, hv, "ssm_dt")?;
+                    let norm = load1d(gt.norm, dv, "ssm_norm")?;
+                    let ct = &m.tensors()[gt.conv1d];
+                    if !matches!(ct.ty, 0 | 1 | 30) {
+                        return Err(format!("ssm_conv1d {}: type {} not supported (expected f32/f16/bf16)", ct.name, ct.type_name()));
+                    }
+                    let mut conv = vec![0f32; conv_dim * d_conv];
+                    let crow_bytes = ct.size_bytes as usize / conv_dim;
+                    for c in 0..conv_dim {
+                        let row = &m.tensor_bytes(ct)[c * crow_bytes..(c + 1) * crow_bytes];
+                        quant::dequant_row(ct.ty, row, &mut conv[c * d_conv..(c + 1) * d_conv])
+                            .map_err(|e| format!("ssm_conv1d {}: {e}", ct.name))?;
+                    }
+                    gdn_small.push(GdnSmall { a, dt, norm, conv });
+                    gdn_slot_of_layer.push(Some(n_gdn));
+                    kv_slot_of_layer.push(None);
+                    n_gdn += 1;
+                }
+                _ => {
+                    let f = l.full.expect("resolver sets full for Full layers");
+                    expect_rows(m, f.attn_q, "attn_q", 2 * cfg.head_count as usize * hd)?;
+                    expect_rows(m, f.attn_k, "attn_k", kv_dim)?;
+                    expect_rows(m, f.attn_v, "attn_v", kv_dim)?;
+                    let (oc, _) = dims_of(m, f.attn_out);
+                    if oc != cfg.head_count as usize * hd {
+                        return Err(format!("attn_output blk.{li}: expected cols {}, got {oc}", cfg.head_count as usize * hd));
+                    }
+                    kv_slot_of_layer.push(Some(n_full));
+                    gdn_slot_of_layer.push(None);
+                    n_full += 1;
+                }
+            }
+        }
+        let q_dim = cfg.head_count as usize * hd;
+        Ok(Qwen35 {
+            m, cfg, layers, tok_embd, vocab,
+            output_norm: idx("output_norm.weight")?,
+            output, output_bias: idx_opt("output.bias"),
+            kv_cap,
+            kv_k_codes: vec![0; n_full * kv_cap * kv_dim],
+            kv_k_scales: vec![0; n_full * kv_cap * (kv_dim / 32)],
+            kv_v_codes: vec![0; n_full * kv_cap * kv_dim],
+            kv_v_scales: vec![0; n_full * kv_cap * (kv_dim / 32)],
+            kv_slot_of_layer,
+            hk, hv, dk, dv, key_dim, value_dim, conv_dim, d_conv,
+            gdn_slot_of_layer,
+            gdn_small,
+            gdn_state: vec![0.0; n_gdn * hv * dv * dk],
+            conv_hist: vec![0.0; n_gdn * (d_conv - 1) * conv_dim],
+            state_pos: 0,
+            state_snap: None,
+            n_rot,
+            x: vec![0.0; embd], h: vec![0.0; embd], tmp: vec![0.0; embd],
+            qgate: vec![0.0; 2 * q_dim], k_full: vec![0.0; kv_dim], v_full: vec![0.0; kv_dim],
+            attn: vec![0.0; q_dim],
+            gate: vec![0.0; ff], up: vec![0.0; ff], mid: vec![0.0; ff],
+            qkvz: vec![0.0; 2 * key_dim + 2 * value_dim], u_buf: vec![0.0; conv_dim],
+            ba: vec![0.0; 2 * hv], zbuf: vec![0.0; value_dim],
+            qkv_post: vec![0.0; conv_dim], o_buf: vec![0.0; value_dim],
+            norm_w: vec![0.0; embd.max(hd).max(dv)],
+            scores: vec![0.0; kv_cap],
+            rope_cos: vec![0.0; n_rot / 2], rope_sin: vec![0.0; n_rot / 2],
+            ws: quant::Workspace::new(), logits: vec![0.0; vocab],
+        })
+    }
+
+    pub fn config(&self) -> &ArchConfig { &self.cfg }
+    pub fn vocab(&self) -> usize { self.vocab }
+    pub fn state_pos(&self) -> usize { self.state_pos }
+
+    /// Zero all recurrent state (GDN matrices + conv histories); KV rows are
+    /// logically truncated (overwritten by replay from position 0).
+    pub fn reset_state(&mut self) {
+        for v in self.gdn_state.iter_mut() { *v = 0.0; }
+        for v in self.conv_hist.iter_mut() { *v = 0.0; }
+        self.state_pos = 0;
+    }
+
+    /// Snapshot recurrent state into the internal slot (for a future
+    /// speculative-verify restore; server v1 does not use it).
+    pub fn snapshot_state(&mut self) {
+        self.state_snap = Some((self.gdn_state.clone(), self.conv_hist.clone(), self.state_pos));
+    }
+
+    pub fn restore_state(&mut self) {
+        if let Some((s, c, p)) = self.state_snap.take() {
+            self.gdn_state = s;
+            self.conv_hist = c;
+            self.state_pos = p;
+        }
+    }
+
+    fn rope_tables(&mut self, pos: usize) {
+        let base = self.cfg.rope_freq_base;
+        let n_rot = self.n_rot;
+        for i in 0..n_rot / 2 {
+            let freq = base.powf(-((2 * i) as f64) / n_rot as f64) as f32;
+            let ang = pos as f32 * freq;
+            self.rope_cos[i] = ang.cos();
+            self.rope_sin[i] = ang.sin();
+        }
+    }
+
+    /// One decode step. Returns borrowed logits (valid until next call).
+    pub fn forward_token(&mut self, token_id: u32, pos: usize) -> Res<&[f32]> {
+        if pos >= self.kv_cap { return Err("kv cache capacity exceeded".into()); }
+        if token_id as usize >= self.vocab { return Err("token id out of vocab".into()); }
+        if pos != self.state_pos {
+            return Err(format!("qwen35 state_pos mismatch: pos {pos} != state_pos {} (reset_state first)", self.state_pos));
+        }
+        let embd = self.cfg.embedding_length as usize;
+        let ff = self.cfg.feed_forward_length as usize;
+        let hd = self.cfg.head_dim() as usize;
+        let kv_dim = (self.cfg.head_count_kv * hd as u64) as usize;
+        let heads = self.cfg.head_count as usize;
+        let kv_heads = self.cfg.head_count_kv as usize;
+        let group = (heads / kv_heads.max(1)) as usize;
+        let eps = self.cfg.norm_rms_eps as f32;
+        let (hk, hv, dk, dv) = (self.hk, self.hv, self.dk, self.dv);
+        let (key_dim, value_dim, conv_dim) = (self.key_dim, self.value_dim, self.conv_dim);
+        // embedding row
+        {
+            let t = &self.m.tensors()[self.tok_embd];
+            let (per, bb, _) = crate::gguf::type_block(t.ty).unwrap();
+            let rb = embd / per as usize * bb as usize;
+            let bytes = self.m.tensor_bytes(t);
+            let row = &bytes[token_id as usize * rb..(token_id as usize + 1) * rb];
+            quant::dequant_row(t.ty, row, &mut self.x).map_err(|e| e.to_string())?;
+        }
+        self.rope_tables(pos);
+        for li in 0..self.layers.len() {
+            let l = self.layers[li];
+            do_rmsnorm(self.m, l.attn_norm, eps, &self.x, &mut self.h, &mut self.norm_w)?;
+            if let Some(f) = l.full {
+                do_matvec(self.m, f.attn_q, &self.h, &mut self.qgate, &mut self.ws)?;
+                do_matvec(self.m, f.attn_k, &self.h, &mut self.k_full, &mut self.ws)?;
+                do_matvec(self.m, f.attn_v, &self.h, &mut self.v_full, &mut self.ws)?;
+                if let Some(ti) = f.attn_q_norm {
+                    let t = &self.m.tensors()[ti];
+                    quant::dequant_row(t.ty, self.m.tensor_bytes(t), &mut self.norm_w[..hd]).map_err(|e| e.to_string())?;
+                    let w: Vec<f32> = self.norm_w[..hd].to_vec();
+                    for hh in 0..heads {
+                        qk_norm_inplace(&mut self.qgate[hh * 2 * hd..hh * 2 * hd + hd], &w, eps);
+                    }
+                }
+                if let Some(ti) = f.attn_k_norm {
+                    let t = &self.m.tensors()[ti];
+                    quant::dequant_row(t.ty, self.m.tensor_bytes(t), &mut self.norm_w[..hd]).map_err(|e| e.to_string())?;
+                    let w: Vec<f32> = self.norm_w[..hd].to_vec();
+                    for hh in 0..kv_heads {
+                        qk_norm_inplace(&mut self.k_full[hh * hd..(hh + 1) * hd], &w, eps);
+                    }
+                }
+                rope_partial_rotate(&mut self.qgate, heads, 2 * hd, self.n_rot, &self.rope_cos, &self.rope_sin);
+                rope_partial_rotate(&mut self.k_full, kv_heads, hd, self.n_rot, &self.rope_cos, &self.rope_sin);
+                let slot = self.kv_slot_of_layer[li].unwrap();
+                let kv_off = (slot * self.kv_cap + pos) * kv_dim;
+                let kv_soff = (slot * self.kv_cap + pos) * (kv_dim / 32);
+                for c in 0..kv_dim / 32 {
+                    self.kv_k_scales[kv_soff + c] = quant::quantize_q8_0_block(
+                        &self.k_full[c * 32..(c + 1) * 32], &mut self.kv_k_codes[kv_off + c * 32..kv_off + (c + 1) * 32]);
+                    self.kv_v_scales[kv_soff + c] = quant::quantize_q8_0_block(
+                        &self.v_full[c * 32..(c + 1) * 32], &mut self.kv_v_codes[kv_off + c * 32..kv_off + (c + 1) * 32]);
+                }
+                let scale = (hd as f32).sqrt().recip();
+                let start = match self.cfg.layer_window(li) {
+                    Some(w) => (pos + 1).saturating_sub(w as usize),
+                    None => 0,
+                };
+                for head in 0..heads {
+                    let kvh = head / group;
+                    let qb = head * hd;
+                    for t in start..=pos {
+                        let row = (slot * self.kv_cap + t) * kv_dim;
+                        let srow = (slot * self.kv_cap + t) * (kv_dim / 32);
+                        let s = kv_dot(&self.qgate[head * 2 * hd..head * 2 * hd + hd],
+                                       &self.kv_k_codes[row..row + kv_dim],
+                                       &self.kv_k_scales[srow..srow + kv_dim / 32], kvh * hd, hd);
+                        self.scores[t] = s * scale;
+                    }
+                    softmax(&mut self.scores[start..=pos]);
+                    self.attn[qb..qb + hd].fill(0.0);
+                    for t in start..=pos {
+                        let p = self.scores[t];
+                        if p == 0.0 { continue; }
+                        let row = (slot * self.kv_cap + t) * kv_dim;
+                        let srow = (slot * self.kv_cap + t) * (kv_dim / 32);
+                        let (dst, vc, vs) = (&mut self.attn[qb..qb + hd],
+                                             &self.kv_v_codes[row..row + kv_dim],
+                                             &self.kv_v_scales[srow..srow + kv_dim / 32]);
+                        kv_accum(dst, p, vc, vs, kvh * hd, hd);
+                    }
+                    // Per-head sigmoid gate (second hd half of q rows).
+                    for j in 0..hd {
+                        self.attn[qb + j] *= sigmoid(self.qgate[head * 2 * hd + hd + j]);
+                    }
+                }
+                do_matvec(self.m, f.attn_out, &self.attn, &mut self.tmp, &mut self.ws)?;
+                for i in 0..embd { self.x[i] += self.tmp[i]; }
+            } else if let Some(gt) = l.gdn {
+                let slot = self.gdn_slot_of_layer[li].unwrap();
+                // Projections: qkv(z) + beta/alpha into scratch buffers.
+                if let Some(ti) = gt.qkvz {
+                    do_matvec(self.m, ti, &self.h, &mut self.qkvz, &mut self.ws)?;
+                } else {
+                    do_matvec(self.m, gt.qkv.unwrap(), &self.h, &mut self.u_buf, &mut self.ws)?;
+                    do_matvec(self.m, gt.gate_z.unwrap(), &self.h, &mut self.zbuf, &mut self.ws)?;
+                }
+                if let Some(ti) = gt.beta_alpha {
+                    do_matvec(self.m, ti, &self.h, &mut self.ba, &mut self.ws)?;
+                } else {
+                    do_matvec(self.m, gt.beta.unwrap(), &self.h, &mut self.ba[..hv], &mut self.ws)?;
+                    do_matvec(self.m, gt.alpha.unwrap(), &self.h, &mut self.ba[hv..], &mut self.ws)?;
+                }
+                // Conv1d + SiLU over the flat pre-repeat [q|k|v] concat.
+                {
+                    let hist_off = slot * (self.d_conv - 1) * conv_dim;
+                    let hist = &mut self.conv_hist[hist_off..hist_off + (self.d_conv - 1) * conv_dim];
+                    let small = &self.gdn_small[slot];
+                    if gt.qkvz.is_some() {
+                        let u = &self.qkvz[..conv_dim];
+                        conv1d_step(hist, u, &small.conv, &mut self.qkv_post);
+                    } else {
+                        let u = &self.u_buf[..];
+                        conv1d_step(hist, u, &small.conv, &mut self.qkv_post);
+                    }
+                }
+                // L2 norm q/k (q also scaled by 1/sqrt(dk)).
+                let q_scale = (dk as f32).sqrt().recip();
+                for kh in 0..hk {
+                    let seg = &mut self.qkv_post[kh * dk..(kh + 1) * dk];
+                    l2norm_inplace(seg, eps);
+                    for v in seg.iter_mut() { *v *= q_scale; }
+                    let segk = &mut self.qkv_post[key_dim + kh * dk..key_dim + (kh + 1) * dk];
+                    l2norm_inplace(segk, eps);
+                }
+                // Recurrent scan, one head at a time (tiled key head hv % Hk).
+                // All borrows are disjoint fields — slices, no per-head copies.
+                for vh in 0..hv {
+                    let kh = vh % hk;
+                    let (alpha_dt, beta) = {
+                        let small = &self.gdn_small[slot];
+                        (small.a[vh] * softplus(self.ba[hv + vh] + small.dt[vh]), sigmoid(self.ba[vh]))
+                    };
+                    let st_off = ((slot * hv + vh) * dv) * dk;
+                    let (qseg, kseg, vseg) = (
+                        &self.qkv_post[kh * dk..(kh + 1) * dk],
+                        &self.qkv_post[key_dim + kh * dk..key_dim + (kh + 1) * dk],
+                        &self.qkv_post[2 * key_dim + vh * dv..2 * key_dim + (vh + 1) * dv],
+                    );
+                    let out_seg = &mut self.o_buf[vh * dv..(vh + 1) * dv];
+                    gdn_step_head(&mut self.gdn_state[st_off..st_off + dv * dk], qseg, kseg, vseg,
+                                  alpha_dt.exp(), beta, dk, dv, out_seg);
+                    {
+                        let (oseg, nw) = (&mut self.o_buf[vh * dv..(vh + 1) * dv], &self.gdn_small[slot].norm);
+                        if gt.qkvz.is_some() {
+                            let zseg = &self.qkvz[2 * key_dim + value_dim + vh * dv..2 * key_dim + value_dim + (vh + 1) * dv];
+                            gated_rmsnorm_head(oseg, zseg, nw, eps);
+                        } else {
+                            let zseg = &self.zbuf[vh * dv..(vh + 1) * dv];
+                            gated_rmsnorm_head(oseg, zseg, nw, eps);
+                        }
+                    }
+                }
+                do_matvec(self.m, gt.out, &self.o_buf, &mut self.tmp, &mut self.ws)?;
+                for i in 0..embd { self.x[i] += self.tmp[i]; }
+            }
+            // ---- ffn (dense SwiGLU on every layer) ----
+            do_rmsnorm(self.m, l.post_norm, eps, &self.x, &mut self.h, &mut self.norm_w)?;
+            do_matvec(self.m, l.ffn_gate, &self.h, &mut self.gate, &mut self.ws)?;
+            do_matvec(self.m, l.ffn_up, &self.h, &mut self.up, &mut self.ws)?;
+            for i in 0..ff {
+                let gv = self.gate[i];
+                self.mid[i] = silu(gv) * self.up[i];
+            }
+            do_matvec(self.m, l.ffn_down, &self.mid, &mut self.tmp, &mut self.ws)?;
+            for i in 0..embd { self.x[i] += self.tmp[i]; }
+        }
+        // ---- final norm + lm head ----
+        do_rmsnorm(self.m, self.output_norm, eps, &self.x, &mut self.h, &mut self.norm_w)?;
+        do_matvec(self.m, self.output, &self.h, &mut self.logits, &mut self.ws)?;
+        do_add_bias(self.m, self.output_bias, &mut self.logits, &mut self.ws.scratch)?;
+        self.state_pos += 1;
+        Ok(&self.logits)
+    }
+
+    fn forward_prompt_inner(&mut self, ids: &[u32], start_pos: usize, all_logits: bool) -> Res<Vec<f32>> {
+        if ids.is_empty() { return Err("empty prompt".into()); }
+        if start_pos != self.state_pos {
+            return Err(format!("qwen35 state_pos mismatch: start_pos {start_pos} != state_pos {} (reset_state first)", self.state_pos));
+        }
+        if start_pos + ids.len() > self.kv_cap { return Err("kv cache capacity exceeded".into()); }
+        const BLOCK_TOK: usize = 512;
+        let t_total = ids.len();
+        let bt_cap = t_total.min(BLOCK_TOK);
+        let embd = self.cfg.embedding_length as usize;
+        let ff = self.cfg.feed_forward_length as usize;
+        let hd = self.cfg.head_dim() as usize;
+        let kv_dim = (self.cfg.head_count_kv * hd as u64) as usize;
+        let heads = self.cfg.head_count as usize;
+        let kv_heads = self.cfg.head_count_kv as usize;
+        let group = (heads / kv_heads.max(1)) as usize;
+        let q_dim = heads * hd;
+        let eps = self.cfg.norm_rms_eps as f32;
+        let (hk, hv, dk, dv) = (self.hk, self.hv, self.dk, self.dv);
+        let (key_dim, value_dim, conv_dim) = (self.key_dim, self.value_dim, self.conv_dim);
+        let n_rot = self.n_rot;
+        let mut xbuf = vec![0f32; bt_cap * embd];
+        let mut hbuf = vec![0f32; bt_cap * embd];
+        let mut tmpbuf = vec![0f32; bt_cap * embd];
+        let mut qgbuf = vec![0f32; bt_cap * 2 * q_dim];
+        let mut kbuf = vec![0f32; bt_cap * kv_dim];
+        let mut vbuf = vec![0f32; bt_cap * kv_dim];
+        let mut abuf = vec![0f32; bt_cap * q_dim];
+        let mut gatebuf = vec![0f32; bt_cap * ff];
+        let mut upbuf = vec![0f32; bt_cap * ff];
+        let mut qkvzbuf = vec![0f32; bt_cap * (2 * key_dim + 2 * value_dim)];
+        let mut ubuf = vec![0f32; bt_cap * conv_dim];
+        let mut babuf = vec![0f32; bt_cap * 2 * hv];
+        let mut zbuf = vec![0f32; bt_cap * value_dim];
+        let mut postbuf = vec![0f32; bt_cap * conv_dim];
+        let mut obuf = vec![0f32; bt_cap * value_dim];
+        let mut cosbuf = vec![0f32; bt_cap * (n_rot / 2)];
+        let mut sinbuf = vec![0f32; bt_cap * (n_rot / 2)];
+        let mut all_out = if all_logits { vec![0f32; t_total * self.vocab] } else { Vec::new() };
+        let mut last_logits: Vec<f32> = Vec::new();
+        let mut offset = 0usize;
+        while offset < t_total {
+            let bt = (t_total - offset).min(BLOCK_TOK);
+            let bstart = start_pos + offset;
+            debug_assert_eq!(self.state_pos, bstart);
+            // embedding rows + rope tables for this block
+            {
+                let t = &self.m.tensors()[self.tok_embd];
+                let (per, bb, _) = crate::gguf::type_block(t.ty).unwrap();
+                let rb = embd / per as usize * bb as usize;
+                let bytes = self.m.tensor_bytes(t);
+                for (idx, &id) in ids[offset..offset + bt].iter().enumerate() {
+                    if id as usize >= self.vocab { return Err("token id out of vocab".into()); }
+                    let row = &bytes[id as usize * rb..(id as usize + 1) * rb];
+                    quant::dequant_row(t.ty, row, &mut xbuf[idx * embd..(idx + 1) * embd])
+                        .map_err(|e| e.to_string())?;
+                    let pos = bstart + idx;
+                    for i in 0..n_rot / 2 {
+                        let freq = self.cfg.rope_freq_base.powf(-((2 * i) as f64) / n_rot as f64) as f32;
+                        let ang = pos as f32 * freq;
+                        cosbuf[idx * (n_rot / 2) + i] = ang.cos();
+                        sinbuf[idx * (n_rot / 2) + i] = ang.sin();
+                    }
+                }
+            }
+            if offset == 0 && std::env::var_os("SQUEEZE_DEBUG_LOGITS").is_some() {
+                eprintln!("DBG emb x[0..4]={:?}", &xbuf[0..4]);
+            }
+            for li in 0..self.layers.len() {
+                let l = self.layers[li];
+                for t in 0..bt {
+                    do_rmsnorm(self.m, l.attn_norm, eps, &xbuf[t * embd..(t + 1) * embd],
+                               &mut hbuf[t * embd..(t + 1) * embd], &mut self.norm_w)?;
+                }
+                if let Some(f) = l.full {
+                    do_matmat(self.m, f.attn_q, &hbuf[..bt * embd], bt, &mut qgbuf[..bt * 2 * q_dim], &mut self.ws)?;
+                    do_matmat(self.m, f.attn_k, &hbuf[..bt * embd], bt, &mut kbuf[..bt * kv_dim], &mut self.ws)?;
+                    do_matmat(self.m, f.attn_v, &hbuf[..bt * embd], bt, &mut vbuf[..bt * kv_dim], &mut self.ws)?;
+                    let qnw: Option<Vec<f32>> = match f.attn_q_norm {
+                        Some(ti) => {
+                            let tref = &self.m.tensors()[ti];
+                            let mut w = vec![0.0f32; hd];
+                            quant::dequant_row(tref.ty, self.m.tensor_bytes(tref), &mut w).map_err(|e| e.to_string())?;
+                            Some(w)
+                        }
+                        None => None,
+                    };
+                    let knw: Option<Vec<f32>> = match f.attn_k_norm {
+                        Some(ti) => {
+                            let tref = &self.m.tensors()[ti];
+                            let mut w = vec![0.0f32; hd];
+                            quant::dequant_row(tref.ty, self.m.tensor_bytes(tref), &mut w).map_err(|e| e.to_string())?;
+                            Some(w)
+                        }
+                        None => None,
+                    };
+                    let slot = self.kv_slot_of_layer[li].unwrap();
+                    let scale = (hd as f32).sqrt().recip();
+                    for t in 0..bt {
+                        let pos = bstart + t;
+                        if let Some(w) = &qnw {
+                            for hh in 0..heads {
+                                let b0 = t * 2 * q_dim + hh * 2 * hd;
+                                qk_norm_inplace(&mut qgbuf[b0..b0 + hd], w, eps);
+                            }
+                        }
+                        if let Some(w) = &knw {
+                            for hh in 0..kv_heads {
+                                qk_norm_inplace(&mut kbuf[t * kv_dim + hh * hd..t * kv_dim + (hh + 1) * hd], w, eps);
+                            }
+                        }
+                        rope_partial_rotate(&mut qgbuf[t * 2 * q_dim..(t + 1) * 2 * q_dim], heads, 2 * hd, n_rot,
+                                            &cosbuf[t * (n_rot / 2)..(t + 1) * (n_rot / 2)],
+                                            &sinbuf[t * (n_rot / 2)..(t + 1) * (n_rot / 2)]);
+                        rope_partial_rotate(&mut kbuf[t * kv_dim..(t + 1) * kv_dim], kv_heads, hd, n_rot,
+                                            &cosbuf[t * (n_rot / 2)..(t + 1) * (n_rot / 2)],
+                                            &sinbuf[t * (n_rot / 2)..(t + 1) * (n_rot / 2)]);
+                        let kv_off = (slot * self.kv_cap + pos) * kv_dim;
+                        let kv_soff = (slot * self.kv_cap + pos) * (kv_dim / 32);
+                        for c in 0..kv_dim / 32 {
+                            self.kv_k_scales[kv_soff + c] = quant::quantize_q8_0_block(
+                                &kbuf[t * kv_dim + c * 32..t * kv_dim + (c + 1) * 32],
+                                &mut self.kv_k_codes[kv_off + c * 32..kv_off + (c + 1) * 32]);
+                            self.kv_v_scales[kv_soff + c] = quant::quantize_q8_0_block(
+                                &vbuf[t * kv_dim + c * 32..t * kv_dim + (c + 1) * 32],
+                                &mut self.kv_v_codes[kv_off + c * 32..kv_off + (c + 1) * 32]);
+                        }
+                        let start = match self.cfg.layer_window(li) {
+                            Some(w) => (pos + 1).saturating_sub(w as usize),
+                            None => 0,
+                        };
+                        for head in 0..heads {
+                            let kvh = head / group;
+                            for tt in start..=pos {
+                                let row = (slot * self.kv_cap + tt) * kv_dim;
+                                let srow = (slot * self.kv_cap + tt) * (kv_dim / 32);
+                                let s = kv_dot(&qgbuf[t * 2 * q_dim + head * 2 * hd..t * 2 * q_dim + head * 2 * hd + hd],
+                                               &self.kv_k_codes[row..row + kv_dim],
+                                               &self.kv_k_scales[srow..srow + kv_dim / 32], kvh * hd, hd);
+                                self.scores[tt] = s * scale;
+                            }
+                            softmax(&mut self.scores[start..=pos]);
+                            let ab = t * q_dim + head * hd;
+                            abuf[ab..ab + hd].fill(0.0);
+                            for tt in start..=pos {
+                                let p = self.scores[tt];
+                                if p == 0.0 { continue; }
+                                let row = (slot * self.kv_cap + tt) * kv_dim;
+                                let srow = (slot * self.kv_cap + tt) * (kv_dim / 32);
+                                let vc = &self.kv_v_codes[row..row + kv_dim];
+                                let vs = &self.kv_v_scales[srow..srow + kv_dim / 32];
+                                kv_accum(&mut abuf[ab..ab + hd], p, vc, vs, kvh * hd, hd);
+                            }
+                            for j in 0..hd {
+                                abuf[ab + j] *= sigmoid(qgbuf[t * 2 * q_dim + head * 2 * hd + hd + j]);
+                            }
+                        }
+                    }
+                    do_matmat(self.m, f.attn_out, &abuf[..bt * q_dim], bt, &mut tmpbuf[..bt * embd], &mut self.ws)?;
+                    for i in 0..bt * embd { xbuf[i] += tmpbuf[i]; }
+                    if offset == 0 && std::env::var_os("SQUEEZE_DEBUG_LOGITS").is_some() {
+                        eprintln!("DBG L{li} post-attn x[0..4]={:?}", &xbuf[0..4]);
+                    }
+                } else if let Some(gt) = l.gdn {
+                    let slot = self.gdn_slot_of_layer[li].unwrap();
+                    if let Some(ti) = gt.qkvz {
+                        do_matmat(self.m, ti, &hbuf[..bt * embd], bt, &mut qkvzbuf[..bt * (2 * key_dim + 2 * value_dim)], &mut self.ws)?;
+                    } else {
+                        do_matmat(self.m, gt.qkv.unwrap(), &hbuf[..bt * embd], bt, &mut ubuf[..bt * conv_dim], &mut self.ws)?;
+                        do_matmat(self.m, gt.gate_z.unwrap(), &hbuf[..bt * embd], bt, &mut zbuf[..bt * value_dim], &mut self.ws)?;
+                    }
+                    if let Some(ti) = gt.beta_alpha {
+                        do_matmat(self.m, ti, &hbuf[..bt * embd], bt, &mut babuf[..bt * 2 * hv], &mut self.ws)?;
+                    } else {
+                        // Split beta/alpha land in babuf halves via two passes
+                        // over a strided view: do them into temporary rows.
+                        let mut bb = vec![0f32; bt * hv];
+                        let mut ab2 = vec![0f32; bt * hv];
+                        do_matmat(self.m, gt.beta.unwrap(), &hbuf[..bt * embd], bt, &mut bb, &mut self.ws)?;
+                        do_matmat(self.m, gt.alpha.unwrap(), &hbuf[..bt * embd], bt, &mut ab2, &mut self.ws)?;
+                        for t in 0..bt {
+                            babuf[t * 2 * hv..t * 2 * hv + hv].copy_from_slice(&bb[t * hv..(t + 1) * hv]);
+                            babuf[t * 2 * hv + hv..t * 2 * hv + 2 * hv].copy_from_slice(&ab2[t * hv..(t + 1) * hv]);
+                        }
+                    }
+                    let q_scale = (dk as f32).sqrt().recip();
+                    let small = &self.gdn_small[slot];
+                    for t in 0..bt {
+                        // u_t: fused rows are [q|k|v|z], u is the conv_dim prefix.
+                        let u_t: Vec<f32> = if gt.qkvz.is_some() {
+                            qkvzbuf[t * (2 * key_dim + 2 * value_dim)..t * (2 * key_dim + 2 * value_dim) + conv_dim].to_vec()
+                        } else {
+                            ubuf[t * conv_dim..(t + 1) * conv_dim].to_vec()
+                        };
+                        {
+                            let hist_off = slot * (self.d_conv - 1) * conv_dim;
+                            let hist = &mut self.conv_hist[hist_off..hist_off + (self.d_conv - 1) * conv_dim];
+                            conv1d_step(hist, &u_t, &small.conv, &mut postbuf[t * conv_dim..(t + 1) * conv_dim]);
+                        }
+                        for kh in 0..hk {
+                            let seg = &mut postbuf[t * conv_dim + kh * dk..t * conv_dim + (kh + 1) * dk];
+                            l2norm_inplace(seg, eps);
+                            for v in seg.iter_mut() { *v *= q_scale; }
+                            let segk = &mut postbuf[t * conv_dim + key_dim + kh * dk..t * conv_dim + key_dim + (kh + 1) * dk];
+                            l2norm_inplace(segk, eps);
+                        }
+                        for vh in 0..hv {
+                            let kh = vh % hk;
+                            let alpha = (small.a[vh] * softplus(babuf[t * 2 * hv + hv + vh] + small.dt[vh])).exp();
+                            let beta = sigmoid(babuf[t * 2 * hv + vh]);
+                            let st_off = ((slot * hv + vh) * dv) * dk;
+                            let (qseg, kseg, vseg) = (
+                                &postbuf[t * conv_dim + kh * dk..t * conv_dim + (kh + 1) * dk],
+                                &postbuf[t * conv_dim + key_dim + kh * dk..t * conv_dim + key_dim + (kh + 1) * dk],
+                                &postbuf[t * conv_dim + 2 * key_dim + vh * dv..t * conv_dim + 2 * key_dim + (vh + 1) * dv],
+                            );
+                            let oseg = &mut obuf[t * value_dim + vh * dv..t * value_dim + (vh + 1) * dv];
+                            gdn_step_head(&mut self.gdn_state[st_off..st_off + dv * dk], qseg, kseg, vseg,
+                                          alpha, beta, dk, dv, oseg);
+                            let zseg: &[f32] = if gt.qkvz.is_some() {
+                                &qkvzbuf[t * (2 * key_dim + 2 * value_dim) + 2 * key_dim + value_dim + vh * dv
+                                         ..t * (2 * key_dim + 2 * value_dim) + 2 * key_dim + value_dim + (vh + 1) * dv]
+                            } else {
+                                &zbuf[t * value_dim + vh * dv..t * value_dim + (vh + 1) * dv]
+                            };
+                            gated_rmsnorm_head(oseg, zseg, &small.norm, eps);
+                        }
+                    }
+                    do_matmat(self.m, gt.out, &obuf[..bt * value_dim], bt, &mut tmpbuf[..bt * embd], &mut self.ws)?;
+                    for i in 0..bt * embd { xbuf[i] += tmpbuf[i]; }
+                    if offset == 0 && std::env::var_os("SQUEEZE_DEBUG_LOGITS").is_some() {
+                        eprintln!("DBG L{li} post-gdn x[0..4]={:?}", &xbuf[0..4]);
+                    }
+                }
+                // ---- ffn ----
+                for t in 0..bt {
+                    do_rmsnorm(self.m, l.post_norm, eps, &xbuf[t * embd..(t + 1) * embd],
+                               &mut hbuf[t * embd..(t + 1) * embd], &mut self.norm_w)?;
+                }
+                do_matmat(self.m, l.ffn_gate, &hbuf[..bt * embd], bt, &mut gatebuf[..bt * ff], &mut self.ws)?;
+                do_matmat(self.m, l.ffn_up, &hbuf[..bt * embd], bt, &mut upbuf[..bt * ff], &mut self.ws)?;
+                for i in 0..bt * ff {
+                    let gv = gatebuf[i];
+                    gatebuf[i] = silu(gv) * upbuf[i];
+                }
+                do_matmat(self.m, l.ffn_down, &gatebuf[..bt * ff], bt, &mut tmpbuf[..bt * embd], &mut self.ws)?;
+                for i in 0..bt * embd { xbuf[i] += tmpbuf[i]; }
+                if offset == 0 && std::env::var_os("SQUEEZE_DEBUG_LOGITS").is_some() {
+                    for t in 0..bt {
+                        eprintln!("DBG L{li} t{t} x[0..4]={:?}", &xbuf[t * embd..t * embd + 4]);
+                    }
+                }
+            }
+            // ---- logits for this block ----
+            if all_logits {
+                for t in 0..bt {
+                    do_rmsnorm(self.m, self.output_norm, eps, &xbuf[t * embd..(t + 1) * embd],
+                               &mut hbuf[t * embd..(t + 1) * embd], &mut self.norm_w)?;
+                }
+                let dst = &mut all_out[offset * self.vocab..(offset + bt) * self.vocab];
+                do_matmat(self.m, self.output, &hbuf[..bt * embd], bt, dst, &mut self.ws)?;
+                for t in 0..bt {
+                    do_add_bias(self.m, self.output_bias,
+                                &mut all_out[(offset + t) * self.vocab..(offset + t + 1) * self.vocab], &mut self.ws.scratch)?;
+                }
+            } else if offset + bt == t_total {
+                let last = (bt - 1) * embd;
+                do_rmsnorm(self.m, self.output_norm, eps, &xbuf[last..last + embd], &mut self.h, &mut self.norm_w)?;
+                let mut lg = vec![0f32; self.vocab];
+                do_matvec(self.m, self.output, &self.h, &mut lg, &mut self.ws)?;
+                do_add_bias(self.m, self.output_bias, &mut lg, &mut self.ws.scratch)?;
+                last_logits = lg;
+            }
+            self.state_pos += bt;
+            offset += bt;
+        }
+        if all_logits { Ok(all_out) } else { Ok(last_logits) }
+    }
+
+    pub fn forward_prompt(&mut self, ids: &[u32], start_pos: usize) -> Res<&[f32]> {
+        self.logits = self.forward_prompt_inner(ids, start_pos, false)?;
+        Ok(&self.logits)
+    }
+
+    /// Logits for every input position ([T][vocab]). NOTE: advances state
+    /// like any forward; the server disables speculation for hybrid archs
+    /// in v1 (no rollback of rejected drafts is possible).
+    pub fn forward_prompt_all(&mut self, ids: &[u32], start_pos: usize) -> Res<Vec<f32>> {
+        self.forward_prompt_inner(ids, start_pos, true)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn approx(a: &[f32], b: &[f32], tol: f32) {
+        assert_eq!(a.len(), b.len());
+        for (i, (&x, &y)) in a.iter().zip(b.iter()).enumerate() {
+            assert!((x - y).abs() < tol, "idx{i}: {x} vs {y}");
+        }
+    }
+
+    #[test]
+    fn gdn_step_matches_numpy_oracle() {
+        // Oracle: independent NumPy implementation of the HQ recurrent rule
+        // (decay -> mem -> delta-write -> read), dk=dv=4 random fixture.
+        let mut state: Vec<f32> = vec![
+            0.152359, -0.519992, 0.375226, 0.470282,
+            -0.975518, -0.651090, 0.063920, -0.158121,
+            -0.008401, -0.426522, 0.439699, 0.388896,
+            0.033015, 0.563621, 0.233755, -0.429646,
+        ];
+        let q = [0.368751f32, -0.958883, 0.878450, -0.049926];
+        let k = [-0.184862f32, -0.680930, 1.222541, -0.154529];
+        let v = [-0.428328f32, -0.352134, 0.532309, 0.365444];
+        let mut out = [0f32; 4];
+        gdn_step_head(&mut state, &q, &k, &v, 0.740818, 0.7, 4, 4, &mut out);
+        approx(&state, &[
+            0.236550, 0.070348, -0.539952, 0.451780,
+            -0.607491, -0.058043, -0.714429, -0.020850,
+            -0.001344, -0.298003, 0.293470, 0.292180,
+            -0.026448, 0.230031, 0.509824, -0.360843,
+        ], 1e-5);
+        approx(&out, &[-0.477103, -0.794905, 0.528466, 0.235544], 1e-5);
+    }
+
+    #[test]
+    fn conv1d_step_matches_numpy_oracle() {
+        // C=3 channels, K=4 taps, two sequential steps (hist evolution).
+        let w: Vec<f32> = vec![
+            1.020460, -1.277833, 0.209049, -0.283885,
+            -0.226325, -0.107799, -1.009993, -0.115966,
+            -0.432607, 1.661500, 0.112893, -0.176315,
+        ];
+        let mut hist: Vec<f32> = vec![
+            -0.140644, -0.334023, -0.527575,
+            -0.195400, 0.240973, -0.119277,
+            0.478879, -0.099901, 0.012130,
+        ];
+        let u1 = [1.545821f32, 0.545106, -0.505229];
+        let mut out = [0f32; 3];
+        conv1d_step(&mut hist, &u1, &w, &mut out);
+        approx(&out, &[-0.102819, 0.045558, 0.063877], 1e-5);
+        approx(&hist, &[
+            -0.195400, 0.240973, -0.119277,
+            0.478879, -0.099901, 0.012130,
+            1.545821, 0.545106, -0.505229,
+        ], 1e-5);
+        let u2 = [-0.182839f32, 0.540525, 1.935088];
+        conv1d_step(&mut hist, &u2, &w, &mut out);
+        approx(&out, &[-0.171292, -0.224310, -0.136823], 1e-5);
+        approx(&hist, &[
+            0.478879, -0.099901, 0.012130,
+            1.545821, 0.545106, -0.505229,
+            -0.182839, 0.540525, 1.935088,
+        ], 1e-5);
+    }
+
+    #[test]
+    fn l2norm_and_gated_norm_known() {
+        let mut x = [3.0f32, 4.0];
+        l2norm_inplace(&mut x, 0.0);
+        approx(&x, &[0.6, 0.8], 1e-6);
+        let mut o = [2.0f32, 2.0];
+        gated_rmsnorm_head(&mut o, &[1.0, -1.0], &[1.0, 1.0], 0.0);
+        // silu(1)=0.7310586, silu(-1)=-0.2689414; normed o = [1,1].
+        approx(&o, &[0.7310586, -0.2689414], 1e-6);
+    }
+
+    #[test]
+    fn rope_partial_known() {
+        // hd=8, n_rot=4 (half=2): pairs (0,2) and (1,3) rotated, rest intact.
+        let mut v = [1.0f32, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0];
+        rope_partial_rotate(&mut v, 1, 8, 4, &[1.0, 0.0], &[0.0, 1.0]);
+        approx(&v, &[1.0, -4.0, 3.0, 2.0, 5.0, 6.0, 7.0, 8.0], 1e-6);
+    }
+}

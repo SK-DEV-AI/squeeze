@@ -35,6 +35,15 @@ trait Decoder: Send {
     fn forward_prompt(&mut self, ids: &[u32], start_pos: usize) -> Result<Vec<f32>, String>;
     fn forward_prompt_all(&mut self, ids: &[u32], start_pos: usize) -> Result<Vec<f32>, String>;
     fn forward_token(&mut self, id: u32, pos: usize) -> Result<Vec<f32>, String>;
+    /// Hybrid archs with recurrent (non-KV) state (GDN): state cannot be
+    /// truncated like KV rows, so prefix reuse is resume-or-reset and
+    /// speculation is disabled (see generate()).
+    fn has_recurrent_state(&self) -> bool { false }
+    fn reset_state(&mut self) -> Result<(), String> { Ok(()) }
+    /// Tokens folded into recurrent state (== KV length for hybrids).
+    fn state_pos(&self) -> usize { usize::MAX }
+    fn snapshot_state(&mut self) -> Result<(), String> { Ok(()) }
+    fn restore_state(&mut self) -> Result<(), String> { Ok(()) }
 }
 
 impl<'m> Decoder for Qwen2<'m> {
@@ -60,6 +69,33 @@ impl<'m> Decoder for Gemma<'m> {
     }
     fn forward_token(&mut self, id: u32, pos: usize) -> Result<Vec<f32>, String> {
         Ok(Gemma::forward_token(self, id, pos)?.to_vec())
+    }
+}
+
+impl<'m> Decoder for crate::arch::qwen35::Qwen35<'m> {
+    fn vocab(&self) -> usize { self.vocab() }
+    fn forward_prompt(&mut self, ids: &[u32], start_pos: usize) -> Result<Vec<f32>, String> {
+        Ok(crate::arch::qwen35::Qwen35::forward_prompt(self, ids, start_pos)?.to_vec())
+    }
+    fn forward_prompt_all(&mut self, ids: &[u32], start_pos: usize) -> Result<Vec<f32>, String> {
+        crate::arch::qwen35::Qwen35::forward_prompt_all(self, ids, start_pos)
+    }
+    fn forward_token(&mut self, id: u32, pos: usize) -> Result<Vec<f32>, String> {
+        Ok(crate::arch::qwen35::Qwen35::forward_token(self, id, pos)?.to_vec())
+    }
+    fn has_recurrent_state(&self) -> bool { true }
+    fn reset_state(&mut self) -> Result<(), String> {
+        crate::arch::qwen35::Qwen35::reset_state(self);
+        Ok(())
+    }
+    fn state_pos(&self) -> usize { crate::arch::qwen35::Qwen35::state_pos(self) }
+    fn snapshot_state(&mut self) -> Result<(), String> {
+        crate::arch::qwen35::Qwen35::snapshot_state(self);
+        Ok(())
+    }
+    fn restore_state(&mut self) -> Result<(), String> {
+        crate::arch::qwen35::Qwen35::restore_state(self);
+        Ok(())
     }
 }
 
@@ -106,12 +142,20 @@ fn generate(
     let hist_kv = (*kv_len).min(history.len());
     let mut lcp = 0usize;
     while lcp < prompt_ids.len() && lcp < hist_kv && history[lcp] == prompt_ids[lcp] { lcp += 1; }
-    let cached_tokens = lcp;
-    let (start_pos, prefill) = if lcp == prompt_ids.len() && lcp > 0 {
-        (lcp - 1, &prompt_ids[lcp - 1..])
+    // Hybrid (recurrent-state) archs cannot truncate state like KV rows:
+    // resume only on exact append (lcp == state_pos < prompt len), else
+    // reset and replay the whole prompt. Speculation is disabled below.
+    let recurrent = model.has_recurrent_state();
+    let (start_pos, prefill, cached_tokens) = if recurrent
+        && !(lcp == hist_kv && lcp < prompt_ids.len() && model.state_pos() == hist_kv) {
+        model.reset_state()?;
+        (0, prompt_ids, 0)
+    } else if lcp == prompt_ids.len() && lcp > 0 {
+        (lcp - 1, &prompt_ids[lcp - 1..], lcp)
     } else {
-        (lcp, &prompt_ids[lcp..])
+        (lcp, &prompt_ids[lcp..], lcp)
     };
+    let allow_spec = allow_spec && !recurrent;
     let mut pending: u32;
     {
         let logits = model.forward_prompt(prefill, start_pos)?;
@@ -461,10 +505,16 @@ fn load_model(model_file: &'static Model, kv_cap_req: usize, cuda: bool) -> Resu
     let template = model_file.get_str("tokenizer.chat_template").map(|s| s.to_string());
     let tok = Tokenizer::from_model(model_file).map_err(|e| e.to_string())?;
     let is_gemma = matches!(cfg.arch.as_str(), "gemma2" | "gemma3");
+    let is_qwen35 = cfg.arch == "qwen35";
+    if cuda && is_qwen35 {
+        return Err("qwen35 CUDA not implemented yet (CPU only; CUDA is a follow-up lane)".into());
+    }
     let decoder: Box<dyn Decoder + 'static> = if cuda && is_gemma {
         Box::new(crate::arch::cuda_gemma::CudaGemma::new(model_file, cfg, kv_cap)?)
     } else if cuda {
         Box::new(crate::arch::cuda_qwen2::CudaQwen2::new(model_file, cfg, kv_cap)?)
+    } else if is_qwen35 {
+        Box::new(crate::arch::qwen35::Qwen35::new(model_file, cfg, kv_cap)?)
     } else if is_gemma {
         Box::new(Gemma::new(model_file, cfg, kv_cap)?)
     } else {
