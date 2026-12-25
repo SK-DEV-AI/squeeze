@@ -1723,4 +1723,91 @@ extern "C" __global__ void q35_rope_partial_batched_kernel(float* __restrict__ v
     base[i + half] = b * c + a * s;
 }
 
+// Warp-sharded delta-rule scan (llama.cpp shape): warp split into 4 column
+// segments of 8 lanes; each segment owns one dv column and shards the dk
+// reduction across its lanes (segmented shuffle reduce + leader broadcast).
+// State shard stays in registers across the whole T loop (one load/store
+// per launch). Same math/order as q35_scan_kernel (decay -> mem -> delta
+// write -> read-after-write), different parallel mapping.
+template <int DK>
+__device__ __forceinline__ void q35_scan2_impl(float* __restrict__ state, const float* __restrict__ post,
+                                               const float* __restrict__ beta, const float* __restrict__ alpha_exp,
+                                               float* __restrict__ out,
+                                               int T, int C, int Hk, int Hv, int dv,
+                                               int key_dim, int value_dim) {
+    constexpr int LANES = 8;
+    constexpr int COLS = 4;
+    constexpr int RPL = DK / LANES;
+    int lane = threadIdx.x % 32;
+    int warp_in_block = threadIdx.x / 32;
+    int warp_global = blockIdx.x * (blockDim.x / 32) + warp_in_block;
+    int col_groups = (dv + COLS - 1) / COLS;
+    int hv = warp_global / col_groups;
+    int col_group = warp_global % col_groups;
+    if (hv >= Hv) return;
+    int col_in_warp = lane / LANES;
+    int lane_in_col = lane % LANES;
+    int col = col_group * COLS + col_in_warp;
+    if (col >= dv) return;
+    int kh = hv % Hk;
+    float* srow = state + ((size_t)hv * dv + col) * DK;
+    float s_shard[RPL];
+    #pragma unroll
+    for (int r = 0; r < RPL; ++r) s_shard[r] = srow[r * LANES + lane_in_col];
+    for (int t = 0; t < T; ++t) {
+        float alpha = alpha_exp[(size_t)t * Hv + hv];
+        float b = beta[(size_t)t * Hv + hv];
+        const float* kt = post + (size_t)t * C + key_dim + kh * DK;
+        float k_reg[RPL];
+        float mem = 0.0f;
+        #pragma unroll
+        for (int r = 0; r < RPL; ++r) {
+            int i = r * LANES + lane_in_col;
+            k_reg[r] = kt[i];
+            s_shard[r] *= alpha;
+            mem += s_shard[r] * k_reg[r];
+        }
+        #pragma unroll
+        for (int o = LANES / 2; o > 0; o >>= 1) {
+            float up = __shfl_down_sync(0xffffffffu, mem, o);
+            if (lane_in_col + o < LANES) mem += up;
+        }
+        mem = __shfl_sync(0xffffffffu, mem, col_in_warp * LANES);
+        float vv = post[(size_t)t * C + 2 * key_dim + hv * dv + col];
+        float delta = b * (vv - mem);
+        const float* qt = post + (size_t)t * C + kh * DK;
+        float o = 0.0f;
+        #pragma unroll
+        for (int r = 0; r < RPL; ++r) {
+            int i = r * LANES + lane_in_col;
+            s_shard[r] += k_reg[r] * delta;
+            o += s_shard[r] * qt[i];
+        }
+        #pragma unroll
+        for (int o2 = LANES / 2; o2 > 0; o2 >>= 1) {
+            float up = __shfl_down_sync(0xffffffffu, o, o2);
+            if (lane_in_col + o2 < LANES) o += up;
+        }
+        if (lane_in_col == 0) out[(size_t)t * value_dim + hv * dv + col] = o;
+    }
+    #pragma unroll
+    for (int r = 0; r < RPL; ++r) srow[r * LANES + lane_in_col] = s_shard[r];
+}
+
+extern "C" __global__ void q35_scan2_dk128_kernel(float* __restrict__ state, const float* __restrict__ post,
+                                                  const float* __restrict__ beta, const float* __restrict__ alpha_exp,
+                                                  float* __restrict__ out,
+                                                  int T, int C, int Hk, int Hv, int dk, int dv,
+                                                  int key_dim, int value_dim) {
+    q35_scan2_impl<128>(state, post, beta, alpha_exp, out, T, C, Hk, Hv, dv, key_dim, value_dim);
+}
+
+extern "C" __global__ void q35_scan2_dk16_kernel(float* __restrict__ state, const float* __restrict__ post,
+                                                 const float* __restrict__ beta, const float* __restrict__ alpha_exp,
+                                                 float* __restrict__ out,
+                                                 int T, int C, int Hk, int Hv, int dk, int dv,
+                                                 int key_dim, int value_dim) {
+    q35_scan2_impl<16>(state, post, beta, alpha_exp, out, T, C, Hk, Hv, dv, key_dim, value_dim);
+}
+
 
