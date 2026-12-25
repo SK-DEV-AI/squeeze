@@ -16,6 +16,7 @@ fn usage() -> ! {
     eprintln!("  squeeze tokenize <model.gguf> <text...>");
     eprintln!("  squeeze run <model.gguf> <max_tokens> <prompt...>");
     eprintln!("  squeeze serve <model.gguf> [--port N] [--ctx N]");
+    eprintln!("  squeeze convert <hf-dir> <out.gguf>");
     eprintln!("  squeeze version");
     std::process::exit(2);
 }
@@ -40,6 +41,18 @@ fn real_main() -> i32 {
             let row: usize = args.get(4).and_then(|s| s.parse().ok()).unwrap_or(0);
             match run_dequant(std::path::Path::new(path), name, row) {
                 Ok(()) => 0,
+                Err(e) => { eprintln!("error: {e}"); 1 }
+            }
+        }
+        Some("convert") => {
+            let dir = args.get(2).unwrap_or_else(|| usage());
+            let out = args.get(3).unwrap_or_else(|| usage());
+            match squeeze::safetensors::convert(std::path::Path::new(dir), std::path::Path::new(out)) {
+                Ok(r) => {
+                    println!("converted {dir} ({}) -> {out}: {} tensors, {} tensor bytes, {} tokenizer tokens",
+                        r.arch, r.tensors, r.bytes, r.tokenizer_tokens);
+                    0
+                }
                 Err(e) => { eprintln!("error: {e}"); 1 }
             }
         }

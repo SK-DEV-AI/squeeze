@@ -1,0 +1,1356 @@
+//! HuggingFace safetensors → GGUF converter (`squeeze convert`).
+//!
+//! Scope v1: architectures `llama`, `qwen2`, `qwen3` (dense, from
+//! `config.json` `model_type`); dtypes F32/F16/BF16 passed through to ggml
+//! types 0/1/30 with tensor bytes copied as-is and dims reversed into ggml
+//! order (ggml `dims[0]` = safetensors last dim = contiguous) — with one
+//! llama.cpp-mandated exception: 1-D tensors (norms, biases) are written as
+//! F32 (`conversion/base.py` prepare_tensors: "1D tensors or norms only
+//! handles F32 tensors"; llama.cpp rejects BF16/F16 norm buffers), so
+//! F16/BF16 1-D tensors are upcast elementwise. Tensor-name
+//! and metadata mapping follow llama.cpp's vendored conversion
+//! (`vendor-ref/llama.cpp/conversion/{llama,qwen,base}.py` +
+//! `gguf-py/gguf/tensor_mapping.py`, verified against
+//! `TensorNameMap.get_name(..., try_suffixes=(".weight", ".bias"))`):
+//! `model.embed_tokens`→`token_embd`, `model.layers.{i}.self_attn.q_proj`→
+//! `blk.{i}.attn_q`, `…mlp.gate_proj`→`blk.{i}.ffn_gate`, `model.norm`→
+//! `output_norm`, `lm_head`→`output` (omitted when tied), etc.
+//!
+//! llama-family Q/K weights+biases get llama.cpp's `permute`
+//! (`LlamaModel.modify_tensors`, `undo_permute=True`): HF stores interleaved
+//! RoPE layout, GGUF/squeeze use NeoX halves. Qwen weights are already NeoX
+//! and are copied verbatim.
+//!
+//! Tokenizer: BPE only, from `tokenizer.json` (fast tokenizer). Tokens are
+//! the vocab sorted by id plus `added_tokens`; merges keep list order
+//! (both `"A B"` strings and `[A, B]` pairs). The `tokenizer.ggml.pre`
+//! value is derived from the tokenizer's own `pre_tokenizer` Split regex
+//! when present (`\p{N}{1,3}` ⇒ llama3, single `\p{N}` with the
+//! `[^\r\n…]?` prefix class ⇒ qwen2, GPT-2 pattern ⇒ gpt2); only when no
+//! Split pattern exists do we fall back to the arch family's canonical
+//! pre-tokeniser (qwen2/qwen3 → `qwen2`, llama BPE → `llama-bpe`, matching
+//! llama.cpp `llama-vocab.h` families) — never a vocab-size guess.
+//! SentencePiece `tokenizer.model` checkpoints are rejected loudly.
+
+use crate::json::Json;
+use std::collections::{HashMap, HashSet};
+use std::io::Write;
+use std::path::Path;
+
+pub type Result<T> = std::result::Result<T, String>;
+
+#[derive(Debug)]
+pub struct Report {
+    pub arch: String,
+    pub tensors: usize,
+    pub bytes: u64,
+    pub tokenizer_tokens: usize,
+}
+
+// ---------------------------------------------------------------------------
+// safetensors header parsing
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+pub struct HeaderTensor {
+    pub name: String,
+    pub dtype: String,
+    pub shape: Vec<u64>,
+    /// Byte range within the data section (after 8 + header_len).
+    pub start: u64,
+    pub end: u64,
+}
+
+fn dtype_size(dtype: &str) -> Option<u64> {
+    Some(match dtype {
+        "F32" => 4, "F64" => 8, "F16" | "BF16" => 2,
+        "I64" => 8, "I32" => 4, "I16" => 2, "I8" | "U8" | "BOOL" => 1,
+        "F8_E4M3" | "F8_E5M2" => 1,
+        _ => return None,
+    })
+}
+
+/// GGUF/ggml type for a passthrough dtype (v1: F32/F16/BF16 only).
+fn ggml_type(dtype: &str, tensor: &str) -> Result<u32> {
+    Ok(match dtype {
+        "F32" => 0,
+        "F16" => 1,
+        "BF16" => 30,
+        other => return Err(format!(
+            "unsupported dtype {other} for tensor {tensor}: squeeze convert v1 passes through F32/F16/BF16 only")),
+    })
+}
+
+/// Output ggml type for a source tensor: 1-D tensors (norms/biases) are
+/// always F32, mirroring llama.cpp `prepare_tensors`; 2-D+ pass through.
+fn out_type(dtype: &str, ndim: usize, tensor: &str) -> Result<u32> {
+    if ndim <= 1 {
+        // Still validate the dtype is a supported float type.
+        ggml_type(dtype, tensor)?;
+        Ok(0)
+    } else {
+        ggml_type(dtype, tensor)
+    }
+}
+
+fn elem_to_f32(bytes: &[u8], dtype: &str) -> f32 {
+    match dtype {
+        "F16" => crate::quant::f16_to_f32(u16::from_le_bytes([bytes[0], bytes[1]])),
+        "BF16" => crate::quant::bf16_to_f32(u16::from_le_bytes([bytes[0], bytes[1]])),
+        _ => f32::from_le_bytes(bytes[0..4].try_into().unwrap()),
+    }
+}
+
+fn num_u64(v: &Json, what: &str) -> Result<u64> {
+    match v {
+        Json::Num(n) if *n >= 0.0 && n.fract() == 0.0 && n.is_finite() => Ok(*n as u64),
+        _ => Err(format!("{what}: expected non-negative integer, got {v:?}")),
+    }
+}
+
+/// Parse a whole safetensors file image (header only; data is referenced by
+/// offset). Validates bounds against `bytes.len()`, duplicate keys, and
+/// shape×dtype size vs `data_offsets`.
+pub fn parse_header(bytes: &[u8]) -> Result<(Vec<HeaderTensor>, usize)> {
+    if bytes.len() < 8 {
+        return Err("truncated safetensors: file shorter than 8-byte header length".into());
+    }
+    let header_len = u64::from_le_bytes(bytes[0..8].try_into().unwrap()) as usize;
+    let data_start = 8usize.checked_add(header_len)
+        .ok_or("safetensors header length overflow")?;
+    if data_start > bytes.len() {
+        return Err(format!(
+            "truncated safetensors: header_len {header_len} exceeds file size {}", bytes.len()));
+    }
+    let header_str = std::str::from_utf8(&bytes[8..data_start])
+        .map_err(|_| "safetensors header is not valid UTF-8")?;
+    let doc = crate::json::parse(header_str)
+        .map_err(|e| format!("safetensors header JSON: {e}"))?;
+    let obj = match &doc {
+        Json::Obj(m) => m,
+        _ => return Err("safetensors header: top level is not a JSON object".into()),
+    };
+    let available = (bytes.len() - data_start) as u64;
+    let mut seen: HashSet<&str> = HashSet::with_capacity(obj.len());
+    let mut out = Vec::with_capacity(obj.len());
+    for (name, v) in obj {
+        if !seen.insert(name.as_str()) {
+            return Err(format!("safetensors header: duplicate tensor name {name:?}"));
+        }
+        if name == "__metadata__" { continue; }
+        let fields = |k: &str| -> Result<&Json> {
+            v.get(k).ok_or_else(|| format!("safetensors tensor {name:?}: missing {k:?}"))
+        };
+        let dtype = fields("dtype")?.as_str()
+            .ok_or_else(|| format!("safetensors tensor {name:?}: dtype is not a string"))?
+            .to_string();
+        let elem = dtype_size(&dtype)
+            .ok_or_else(|| format!("safetensors tensor {name:?}: unknown dtype {dtype:?}"))?;
+        let shape_arr = fields("shape")?.as_arr()
+            .ok_or_else(|| format!("safetensors tensor {name:?}: shape is not an array"))?;
+        let mut shape = Vec::with_capacity(shape_arr.len());
+        for d in shape_arr {
+            shape.push(num_u64(d, &format!("safetensors tensor {name:?} shape"))?);
+        }
+        let offs = fields("data_offsets")?.as_arr()
+            .ok_or_else(|| format!("safetensors tensor {name:?}: data_offsets is not an array"))?;
+        if offs.len() != 2 {
+            return Err(format!("safetensors tensor {name:?}: data_offsets must have 2 entries"));
+        }
+        let start = num_u64(&offs[0], "data_offsets[0]")?;
+        let end = num_u64(&offs[1], "data_offsets[1]")?;
+        if end < start {
+            return Err(format!("safetensors tensor {name:?}: data_offsets end {end} < start {start}"));
+        }
+        if end > available {
+            return Err(format!(
+                "truncated safetensors: tensor {name:?} data [{start}, {end}) exceeds file \
+                 data section ({available} bytes available)"));
+        }
+        let numel: u64 = shape.iter().try_fold(1u64, |a, d| a.checked_mul(*d))
+            .ok_or_else(|| format!("safetensors tensor {name:?}: shape overflow"))?;
+        let expect = numel.checked_mul(elem)
+            .ok_or_else(|| format!("safetensors tensor {name:?}: byte size overflow"))?;
+        if expect != end - start {
+            return Err(format!(
+                "safetensors tensor {name:?}: shape×dtype is {expect} bytes but data_offsets span {}",
+                end - start));
+        }
+        out.push(HeaderTensor { name: name.clone(), dtype, shape, start, end });
+    }
+    Ok((out, data_start))
+}
+
+struct Shard {
+    map: memmap2::Mmap,
+    data_start: usize,
+    tensors: Vec<HeaderTensor>,
+}
+
+impl Shard {
+    fn open(path: &Path) -> Result<Self> {
+        let file = std::fs::File::open(path)
+            .map_err(|e| format!("cannot open {}: {e}", path.display()))?;
+        // SAFETY: read-only mapping of a checkpoint file we never write through.
+        let map = unsafe { memmap2::Mmap::map(&file) }
+            .map_err(|e| format!("cannot mmap {}: {e}", path.display()))?;
+        let (tensors, data_start) = parse_header(&map)
+            .map_err(|e| format!("{}: {e}", path.display()))?;
+        Ok(Self { map, data_start, tensors })
+    }
+}
+
+struct SrcTensor {
+    shard: usize,
+    entry: HeaderTensor,
+}
+
+/// Load all tensors of a checkpoint dir (single file or sharded via
+/// `model.safetensors.index.json` `weight_map`).
+fn load_tensors(dir: &Path) -> Result<(Vec<Shard>, HashMap<String, SrcTensor>)> {
+    let index_path = dir.join("model.safetensors.index.json");
+    let mut shards: Vec<Shard> = Vec::new();
+    let mut by_name: HashMap<String, SrcTensor> = HashMap::new();
+    if index_path.is_file() {
+        let text = std::fs::read_to_string(&index_path)
+            .map_err(|e| format!("cannot read {}: {e}", index_path.display()))?;
+        let doc = crate::json::parse(&text)
+            .map_err(|e| format!("{}: {e}", index_path.display()))?;
+        let weight_map = match doc.get("weight_map") {
+            Some(Json::Obj(m)) => m.clone(),
+            _ => return Err("model.safetensors.index.json: missing object weight_map".into()),
+        };
+        let mut shard_idx: HashMap<String, usize> = HashMap::new();
+        for (tensor, shard_name) in &weight_map {
+            let shard_name = shard_name.as_str()
+                .ok_or_else(|| format!("index weight_map[{tensor:?}] is not a string"))?;
+            let idx = match shard_idx.get(shard_name) {
+                Some(&i) => i,
+                None => {
+                    shards.push(Shard::open(&dir.join(shard_name))?);
+                    let i = shards.len() - 1;
+                    shard_idx.insert(shard_name.to_string(), i);
+                    i
+                }
+            };
+            let entry = shards[idx].tensors.iter().find(|t| &t.name == tensor)
+                .cloned()
+                .ok_or_else(|| format!("tensor {tensor:?} listed in index but not in shard {shard_name}"))?;
+            if by_name.insert(tensor.clone(), SrcTensor { shard: idx, entry }).is_some() {
+                return Err(format!("index weight_map: duplicate tensor {tensor:?}"));
+            }
+        }
+    } else {
+        let path = dir.join("model.safetensors");
+        if !path.is_file() {
+            return Err(format!(
+                "no model.safetensors (or model.safetensors.index.json) in {}", dir.display()));
+        }
+        let s = Shard::open(&path)?;
+        shards.push(s);
+        for t in &shards[0].tensors {
+            by_name.insert(t.name.clone(), SrcTensor { shard: 0, entry: t.clone() });
+        }
+    }
+    Ok((shards, by_name))
+}
+
+// ---------------------------------------------------------------------------
+// HF config.json → architecture params
+// ---------------------------------------------------------------------------
+
+fn req_u64(cfg: &Json, keys: &[&str], what: &str) -> Result<u64> {
+    for k in keys {
+        if let Some(v) = cfg.get(k).and_then(|v| v.as_u64()) { return Ok(v); }
+    }
+    Err(format!("config.json: missing {what} (tried keys {keys:?})"))
+}
+fn opt_u64(cfg: &Json, keys: &[&str]) -> Option<u64> {
+    keys.iter().find_map(|k| cfg.get(k).and_then(|v| v.as_u64()))
+}
+fn opt_f64(v: &Json, keys: &[&str]) -> Option<f64> {
+    keys.iter().find_map(|k| v.get(k).and_then(|x| x.as_f64()))
+}
+fn opt_str(v: &Json, keys: &[&str]) -> Option<String> {
+    keys.iter().find_map(|k| v.get(k).and_then(|x| x.as_str()).map(|s| s.to_string()))
+}
+
+#[derive(Default, Clone)]
+struct RopeCfg {
+    theta: Option<f64>,
+    rope_type: Option<String>,
+    factor: Option<f64>,
+    orig_ctx: Option<u64>,
+    attn_factor: Option<f64>,
+    beta_fast: Option<f64>,
+    beta_slow: Option<f64>,
+    ext_factor: Option<f64>,
+    truncate: Option<bool>,
+    low_freq_factor: Option<f64>,
+    high_freq_factor: Option<f64>,
+    swa_theta: Option<f64>,
+}
+
+fn rope_cfg(cfg: &Json) -> RopeCfg {
+    // Sources mirror llama.cpp base.py: rope_parameters.full_attention (or the
+    // flat rope_parameters dict), else legacy rope_scaling; rope_theta also
+    // lives at top level in older configs.
+    let rp = cfg.get("rope_parameters");
+    let full = rp.and_then(|r| r.get("full_attention")).or(rp);
+    let scaling = cfg.get("rope_scaling");
+    let pick = |keys: &[&str]| -> Option<f64> {
+        full.and_then(|v| opt_f64(v, keys))
+            .or_else(|| scaling.and_then(|v| opt_f64(v, keys)))
+    };
+    let mut r = RopeCfg::default();
+    r.theta = pick(&["rope_theta"]).or_else(|| opt_f64(cfg, &["rope_theta"]));
+    r.rope_type = full.and_then(|v| opt_str(v, &["rope_type"]))
+        .or_else(|| scaling.and_then(|v| opt_str(v, &["rope_type"])));
+    r.factor = pick(&["factor"]);
+    r.orig_ctx = full.and_then(|v| opt_u64(v, &["original_max_position_embeddings"]))
+        .or_else(|| scaling.and_then(|v| opt_u64(v, &["original_max_position_embeddings"])));
+    r.attn_factor = pick(&["attention_factor", "attn_factor"]);
+    r.beta_fast = pick(&["beta_fast"]);
+    r.beta_slow = pick(&["beta_slow"]);
+    r.ext_factor = pick(&["extrapolation_factor"]);
+    r.truncate = full.and_then(|v| v.get("truncate").and_then(|x| x.as_bool()))
+        .or_else(|| scaling.and_then(|v| v.get("truncate").and_then(|x| x.as_bool())));
+    r.low_freq_factor = pick(&["low_freq_factor"]);
+    r.high_freq_factor = pick(&["high_freq_factor"]);
+    r.swa_theta = rp.and_then(|v| v.get("sliding_attention"))
+        .and_then(|v| opt_f64(v, &["rope_theta"]));
+    r
+}
+
+struct ArchParams {
+    arch: String,
+    context_length: u64,
+    embedding_length: u64,
+    block_count: u64,
+    feed_forward_length: Option<u64>,
+    head_count: u64,
+    head_count_kv: u64,
+    head_dim: u64,
+    rms_eps: f64,
+    rope: RopeCfg,
+    rope_theta: f64,
+    sliding_window: Option<u64>,
+    sliding_pattern: Option<Vec<i32>>,
+    vocab_size: Option<u64>,
+}
+
+fn parse_config(cfg: &Json) -> Result<ArchParams> {
+    let arch = cfg.get("model_type").and_then(|v| v.as_str())
+        .ok_or("config.json: missing model_type")?.to_string();
+    if !matches!(arch.as_str(), "llama" | "qwen2" | "qwen3") {
+        return Err(format!(
+            "unsupported arch {arch:?}: squeeze convert v1 supports llama, qwen2, qwen3"));
+    }
+    let embedding_length = req_u64(cfg, &["hidden_size", "n_embd", "dim"], "hidden_size")?;
+    let head_count = req_u64(cfg, &["num_attention_heads", "n_head", "n_heads"], "num_attention_heads")?;
+    let head_dim = embedding_length / head_count.max(1);
+    if let Some(hd) = opt_u64(cfg, &["head_dim"]) {
+        if hd != head_dim {
+            return Err(format!(
+                "config.json head_dim {hd} != hidden_size/num_attention_heads ({head_dim}): \
+                 squeeze derives head_dim from embedding/heads and has no key_length override"));
+        }
+    }
+    let block_count = req_u64(cfg, &["num_hidden_layers", "n_layer", "num_layers"], "num_hidden_layers")?;
+    let context_length = req_u64(cfg,
+        &["max_position_embeddings", "n_ctx", "n_positions", "max_length",
+          "max_sequence_length", "model_max_length"], "max_position_embeddings")?;
+    // HF class defaults when the checkpoint omits the field (Qwen2/3Config
+    // rms_norm_eps=1e-6, rope_theta qwen2=1e4/qwen3=1e6; LlamaConfig 1e-5/1e4).
+    let rms_eps = opt_f64(cfg, &["rms_norm_eps", "norm_eps"])
+        .unwrap_or(if arch == "llama" { 1e-5 } else { 1e-6 });
+    let rope = rope_cfg(cfg);
+    let rope_theta = rope.theta.unwrap_or(if arch == "qwen3" { 1_000_000.0 } else { 10_000.0 });
+    // Sliding window: gated on use_sliding_window (HF configs carry a window
+    // value even when disabled) or on an explicit layer_types list.
+    let layer_types: Option<Vec<String>> = cfg.get("layer_types").and_then(|v| v.as_arr())
+        .map(|a| a.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect());
+    let use_swa = cfg.get("use_sliding_window").and_then(|v| v.as_bool()).unwrap_or(false)
+        || layer_types.as_ref().map(|lt| lt.iter().any(|t| t == "sliding_attention")).unwrap_or(false);
+    let (sliding_window, sliding_pattern) = if use_swa {
+        match opt_u64(cfg, &["sliding_window", "sliding_window_size"]) {
+            Some(w) if w > 0 => {
+                let pat = layer_types.as_ref()
+                    .filter(|lt| lt.len() as u64 == block_count)
+                    .map(|lt| lt.iter().map(|t| if t == "sliding_attention" { 1 } else { 0 }).collect());
+                (Some(w), pat)
+            }
+            _ => {
+                eprintln!("warning: config declares sliding-window attention but no positive sliding_window; writing dense GGUF");
+                (None, None)
+            }
+        }
+    } else { (None, None) };
+    Ok(ArchParams {
+        arch,
+        context_length,
+        embedding_length,
+        block_count,
+        feed_forward_length: opt_u64(cfg,
+            &["intermediate_size", "n_inner", "hidden_dim", "ffn_dim"]),
+        head_count,
+        head_count_kv: opt_u64(cfg, &["num_key_value_heads", "n_kv_heads", "num_kv_heads"])
+            .unwrap_or(head_count),
+        head_dim,
+        rms_eps,
+        rope,
+        rope_theta,
+        sliding_window,
+        sliding_pattern,
+        vocab_size: opt_u64(cfg, &["vocab_size"]),
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Tensor name mapping (HF → GGUF), per llama.cpp TensorNameMap
+// ---------------------------------------------------------------------------
+
+fn map_tensor_name(hf: &str, block_count: u64) -> Result<Option<String>> {
+    let (base, suffix) = if let Some(b) = hf.strip_suffix(".weight") {
+        (b, ".weight")
+    } else if let Some(b) = hf.strip_suffix(".bias") {
+        (b, ".bias")
+    } else {
+        return Ok(None);
+    };
+    let b = base.strip_prefix("model.").unwrap_or(base);
+    let mapped: String = if b == "embed_tokens" {
+        "token_embd".into()
+    } else if b == "norm" {
+        "output_norm".into()
+    } else if b == "lm_head" {
+        "output".into()
+    } else if let Some(rest) = b.strip_prefix("layers.") {
+        let (idx_str, sub) = rest.split_once('.')
+            .ok_or_else(|| format!("tensor {hf:?}: malformed layer name"))?;
+        let i: u64 = idx_str.parse()
+            .map_err(|_| format!("tensor {hf:?}: layer index {idx_str:?} is not a number"))?;
+        if i >= block_count {
+            return Err(format!("tensor {hf:?}: layer index {i} >= block_count {block_count}"));
+        }
+        let kind = match sub {
+            "input_layernorm" => "attn_norm",
+            "self_attn.q_proj" => "attn_q",
+            "self_attn.k_proj" => "attn_k",
+            "self_attn.v_proj" => "attn_v",
+            "self_attn.o_proj" => "attn_output",
+            "self_attn.q_norm" => "attn_q_norm",
+            "self_attn.k_norm" => "attn_k_norm",
+            "post_attention_layernorm" => "ffn_norm",
+            "mlp.gate_proj" => "ffn_gate",
+            "mlp.up_proj" => "ffn_up",
+            "mlp.down_proj" => "ffn_down",
+            _ => return Ok(None),
+        };
+        format!("blk.{i}.{kind}")
+    } else {
+        return Ok(None);
+    };
+    Ok(Some(format!("{mapped}{suffix}")))
+}
+
+/// llama.cpp `LlamaModel.permute` row order: for each head, dst rows
+/// interleave the two halves of the source head block.
+fn permuted_row_order(rows: u64, heads: u64) -> Result<Vec<u64>> {
+    if heads == 0 || rows % heads != 0 {
+        return Err(format!("cannot permute {rows} rows over {heads} heads"));
+    }
+    let hd = rows / heads;
+    if hd % 2 != 0 {
+        return Err(format!("Q/K permute needs even head_dim, got {hd}"));
+    }
+    let mut order = Vec::with_capacity(rows as usize);
+    for h in 0..heads {
+        for bb in 0..hd / 2 {
+            for a in 0..2 {
+                order.push(h * hd + a * (hd / 2) + bb);
+            }
+        }
+    }
+    Ok(order)
+}
+
+// ---------------------------------------------------------------------------
+// Tokenizer (tokenizer.json BPE → GGUF tokenizer.ggml.*)
+// ---------------------------------------------------------------------------
+
+const TOKEN_NORMAL: i32 = 1;
+const TOKEN_CONTROL: i32 = 3;
+const TOKEN_USER: i32 = 4;
+const TOKEN_UNUSED: i32 = 5;
+
+struct TokData {
+    tokens: Vec<String>,
+    merges: Vec<String>,
+    types: Vec<i32>,
+    bos: Option<u64>,
+    eos: Option<u64>,
+    unk: Option<u64>,
+    pad: Option<u64>,
+    add_bos: Option<bool>,
+    pre: String,
+    chat_template: Option<String>,
+}
+
+fn json_file(path: &Path) -> Result<Json> {
+    let text = std::fs::read_to_string(path)
+        .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    crate::json::parse(&text).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+fn collect_split_patterns(v: &Json, out: &mut Vec<String>) {
+    match v {
+        Json::Obj(_) => {
+            if v.get("type").and_then(|t| t.as_str()) == Some("Split") {
+                if let Some(p) = v.get("pattern") {
+                    match p {
+                        Json::Obj(_) => {
+                            for k in ["Regex", "String"] {
+                                if let Some(s) = p.get(k).and_then(|x| x.as_str()) {
+                                    out.push(s.to_string());
+                                }
+                            }
+                        }
+                        Json::Str(s) => out.push(s.clone()),
+                        _ => {}
+                    }
+                }
+            }
+            if let Json::Obj(m) = v {
+                for (_, x) in m { collect_split_patterns(x, out); }
+            }
+        }
+        Json::Arr(a) => for x in a { collect_split_patterns(x, out); },
+        _ => {}
+    }
+}
+
+fn detect_pre(tok: &Json, arch: &str) -> Result<String> {
+    let mut patterns = Vec::new();
+    if let Some(pt) = tok.get("pre_tokenizer") { collect_split_patterns(pt, &mut patterns); }
+    if let Some(p) = patterns.first() {
+        // llama3: qwen2 pattern with \p{N}{1,3} digit groups (llama-vocab.cpp).
+        if p.contains("\\p{N}{1,3}") || p.contains("\\p{N}{1, 3}") {
+            return Ok("llama-bpe".into());
+        }
+        // qwen2: single digit, optional prefix char before letters.
+        if p.contains("[^\\r\\n\\p{L}\\p{N}]?\\p{L}+") && p.contains("|\\p{N}|") {
+            return Ok("qwen2".into());
+        }
+        // GPT-2: ?\p{L}+ / ?\p{N}+ runs.
+        if p.contains("?\\p{L}+") && p.contains("?\\p{N}+") {
+            return Ok("gpt2".into());
+        }
+        return Err(format!(
+            "unrecognized pre-tokenizer Split pattern in tokenizer.json: {p:.120}… \
+             (squeeze supports the gpt2/qwen2/llama3 patterns only)"));
+    }
+    // ByteLevel-only pre-tokeniser uses regex implicitly = GPT-2 pattern,
+    // unless use_regex is explicitly false (then the split happened earlier
+    // in a stage we cannot see; arch-family default below is the fallback).
+    if let Some(pt) = tok.get("pre_tokenizer") {
+        if bytelevel_use_regex(pt) == Some(true) { return Ok("gpt2".into()); }
+    }
+    // No explicit pattern: arch family's canonical pre-tokeniser (llama.cpp
+    // llama-vocab families), documented fallback — not a vocab-size guess.
+    Ok(match arch {
+        "qwen2" | "qwen3" => "qwen2",
+        _ => "llama-bpe",
+    }.into())
+}
+
+fn bytelevel_use_regex(v: &Json) -> Option<bool> {
+    match v {
+        Json::Obj(_) => {
+            if v.get("type").and_then(|t| t.as_str()) == Some("ByteLevel") {
+                return Some(v.get("use_regex").and_then(|x| x.as_bool()).unwrap_or(true));
+            }
+            if let Json::Obj(m) = v {
+                for (_, x) in m {
+                    if let Some(b) = bytelevel_use_regex(x) { return Some(b); }
+                }
+            }
+            None
+        }
+        Json::Arr(a) => a.iter().find_map(bytelevel_use_regex),
+        _ => None,
+    }
+}
+
+fn special_content(v: Option<&Json>) -> Option<String> {
+    let v = v?;
+    match v {
+        Json::Str(s) => Some(s.clone()),
+        Json::Obj(_) => v.get("content").and_then(|c| c.as_str()).map(|s| s.to_string()),
+        _ => None,
+    }
+}
+
+fn load_tokenizer(dir: &Path, arch: &str, cfg: &Json, vocab_size: Option<u64>) -> Result<TokData> {
+    let tj_path = dir.join("tokenizer.json");
+    if !tj_path.is_file() {
+        if dir.join("tokenizer.model").is_file() {
+            return Err(format!(
+                "SentencePiece tokenizer ({}): squeeze convert v1 supports BPE tokenizer.json only; \
+                 convert the checkpoint to a fast BPE tokenizer (or a llama.cpp GGUF) first",
+                dir.join("tokenizer.model").display()));
+        }
+        return Err(format!(
+            "no tokenizer.json in {}: squeeze convert v1 does not write tokenizer-less GGUFs \
+             (squeeze run/serve need tokenizer.ggml.*); provide a BPE tokenizer.json",
+            dir.display()));
+    }
+    let tok = json_file(&tj_path)?;
+    let model = tok.get("model").ok_or("tokenizer.json: missing model")?;
+    let mtype = model.get("type").and_then(|v| v.as_str()).unwrap_or("");
+    if mtype != "BPE" {
+        return Err(format!(
+            "unsupported tokenizer.json model.type {mtype:?}: squeeze convert v1 handles BPE only \
+             (WordPiece/Unigram/SentencePiece are out of scope)"));
+    }
+    if model.get("byte_fallback").and_then(|v| v.as_bool()).unwrap_or(false) {
+        return Err("tokenizer.json model.byte_fallback=true (SentencePiece-style): unsupported in squeeze convert v1".into());
+    }
+    if let Some(dec) = tok.get("decoder") {
+        let dt = dec.get("type").and_then(|v| v.as_str()).unwrap_or("");
+        if !dt.is_empty() && dt != "ByteLevel" {
+            return Err(format!("unsupported tokenizer.json decoder.type {dt:?}: expected ByteLevel"));
+        }
+    }
+    let vocab_obj = match model.get("vocab") {
+        Some(Json::Obj(m)) => m.clone(),
+        _ => return Err("tokenizer.json model.vocab is not an object".into()),
+    };
+    // id -> (content, is_added, special)
+    let mut by_id: HashMap<u64, (String, i32)> = HashMap::new();
+    for (content, id_json) in &vocab_obj {
+        let id = num_u64(id_json, "tokenizer vocab id")?;
+        if by_id.insert(id, (content.clone(), TOKEN_NORMAL)).is_some() {
+            return Err(format!("tokenizer.json: duplicate vocab id {id}"));
+        }
+    }
+    if let Some(added) = tok.get("added_tokens").and_then(|v| v.as_arr()) {
+        for item in added {
+            let id = item.get("id").and_then(|v| v.as_u64())
+                .ok_or("tokenizer.json added_tokens entry missing numeric id")?;
+            let content = item.get("content").and_then(|v| v.as_str())
+                .ok_or("tokenizer.json added_tokens entry missing content")?.to_string();
+            let special = item.get("special").and_then(|v| v.as_bool()).unwrap_or(false);
+            let ty = if special { TOKEN_CONTROL } else { TOKEN_USER };
+            match by_id.get(&id) {
+                Some((existing, _)) if *existing == content => {}
+                Some((existing, _)) => {
+                    return Err(format!(
+                        "tokenizer.json: added token id {id} conflicts: vocab has {existing:?}, added says {content:?}"));
+                }
+                None => { by_id.insert(id, (content, ty)); }
+            }
+        }
+    }
+    if by_id.is_empty() { return Err("tokenizer.json: empty vocab".into()); }
+    let max_id = *by_id.keys().max().unwrap();
+    let target = vocab_size.unwrap_or(max_id + 1);
+    if max_id + 1 > target {
+        return Err(format!(
+            "tokenizer has ids up to {max_id} but config vocab_size is {target}: embedding would be too small"));
+    }
+    let mut tokens: Vec<String> = Vec::with_capacity(target as usize);
+    let mut types: Vec<i32> = Vec::with_capacity(target as usize);
+    for id in 0..target {
+        match by_id.get(&id) {
+            Some((content, ty)) => { tokens.push(content.clone()); types.push(*ty); }
+            None => { tokens.push(format!("[PAD{id}]")); types.push(TOKEN_UNUSED); }
+        }
+    }
+    let id_of: HashMap<&str, u64> = tokens.iter().enumerate()
+        .map(|(i, t)| (t.as_str(), i as u64)).collect();
+
+    // merges: list order = rank order. Accept "A B" strings and [A, B] pairs
+    // (transformers >= 4.45 pair format; literal spaces become U+0120, the
+    // byte-level space, as in llama.cpp vocab.py).
+    let mut merges: Vec<String> = Vec::new();
+    if let Some(ms) = model.get("merges").and_then(|v| v.as_arr()) {
+        for m in ms {
+            match m {
+                Json::Str(s) => merges.push(s.clone()),
+                Json::Arr(pair) if pair.len() == 2 => {
+                    let a = pair[0].as_str().ok_or("tokenizer merges pair entry is not a string")?;
+                    let b = pair[1].as_str().ok_or("tokenizer merges pair entry is not a string")?;
+                    merges.push(format!("{} {}", a.replace(' ', "\u{0120}"), b.replace(' ', "\u{0120}")));
+                }
+                _ => return Err("tokenizer.json model.merges: entry is neither string nor [A, B] pair".into()),
+            }
+        }
+    }
+
+    let tc_path = dir.join("tokenizer_config.json");
+    let tc: Option<Json> = if tc_path.is_file() { Some(json_file(&tc_path)?) } else { None };
+    let lookup_content = |key: &str| -> Option<u64> {
+        let content = special_content(tc.as_ref().and_then(|c| c.get(key)))?;
+        id_of.get(content.as_str()).copied()
+    };
+    let lookup_cfg_id = |key: &str| -> Option<u64> {
+        match cfg.get(key)? {
+            Json::Arr(a) => a.first().and_then(|v| v.as_u64()),
+            v => v.as_u64(),
+        }
+    };
+    // Precedence mirrors llama.cpp SpecialVocab: tokenizer files first,
+    // config.json *_token_id only fills gaps.
+    let bos = lookup_content("bos_token").or_else(|| lookup_cfg_id("bos_token_id"));
+    let eos = lookup_content("eos_token").or_else(|| lookup_cfg_id("eos_token_id"));
+    let unk = lookup_content("unk_token")
+        .or_else(|| lookup_cfg_id("unk_token_id"))
+        .or_else(|| special_content(model.get("unk_token"))
+            .and_then(|c| id_of.get(c.as_str()).copied()));
+    let pad = lookup_content("pad_token").or_else(|| lookup_cfg_id("pad_token_id"));
+
+    // add_bos: post_processor wins over tokenizer_config (vocab.py).
+    let mut add_bos: Option<bool> = None;
+    fn scan_post(v: &Json, add_bos: &mut Option<bool>) {
+        match v {
+            Json::Obj(_) => {
+                match v.get("type").and_then(|t| t.as_str()) {
+                    Some("TemplateProcessing") => {
+                        if let Some(single) = v.get("single").and_then(|s| s.as_arr()) {
+                            if single.len() > 1
+                                && single[0].get("SpecialToken").is_some() {
+                                *add_bos = Some(true);
+                            }
+                        }
+                    }
+                    Some("ByteLevel") => {
+                        if add_bos.is_none() { *add_bos = Some(false); }
+                    }
+                    _ => {}
+                }
+                if let Json::Obj(m) = v { for (_, x) in m { scan_post(x, add_bos); } }
+            }
+            Json::Arr(a) => for x in a { scan_post(x, add_bos); },
+            _ => {}
+        }
+    }
+    if let Some(pp) = tok.get("post_processor") { scan_post(pp, &mut add_bos); }
+    if add_bos.is_none() {
+        add_bos = tc.as_ref().and_then(|c| c.get("add_bos_token")).and_then(|v| v.as_bool());
+    }
+
+    let chat_template = tc.as_ref()
+        .and_then(|c| c.get("chat_template")).and_then(|v| v.as_str()).map(|s| s.to_string())
+        .or_else(|| {
+            let p = dir.join("chat_template.jinja");
+            if p.is_file() { std::fs::read_to_string(&p).ok() } else { None }
+        });
+
+    Ok(TokData {
+        tokens, merges, types, bos, eos, unk, pad, add_bos,
+        pre: detect_pre(&tok, arch)?,
+        chat_template,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// GGUF writing
+// ---------------------------------------------------------------------------
+
+enum Meta {
+    U32(u32),
+    F32(f32),
+    Bool(bool),
+    Str(String),
+    StrArr(Vec<String>),
+    I32Arr(Vec<i32>),
+}
+
+fn w_str(w: &mut impl Write, s: &str) -> Result<()> {
+    w.write_all(&(s.len() as u64).to_le_bytes()).map_err(|e| e.to_string())?;
+    w.write_all(s.as_bytes()).map_err(|e| e.to_string())
+}
+fn align_up(v: u64, a: u64) -> u64 { (v + a - 1) / a * a }
+
+fn put(w: &mut impl Write, bytes: &[u8]) -> Result<()> {
+    w.write_all(bytes).map_err(|e| e.to_string())
+}
+
+struct CountingWriter<W: Write> { w: W, n: u64 }
+impl<W: Write> Write for CountingWriter<W> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let n = self.w.write(buf)?;
+        self.n += n as u64;
+        Ok(n)
+    }
+    fn flush(&mut self) -> std::io::Result<()> { self.w.flush() }
+}
+
+enum TensorData {
+    Shard { shard: usize, start: u64, end: u64, permute_heads: Option<u64>,
+            upcast_f32: bool, dtype: String },
+    Generated(Vec<u8>),
+}
+
+struct OutTensor {
+    name: String,
+    dims_ggml: Vec<u64>,
+    ty: u32,
+    data: TensorData,
+    size_bytes: u64,
+}
+
+/// llama.cpp generate_extra_tensors(LlamaModel): rope_freqs factors for
+/// rope_type "llama3", as f32 bytes (tensor `rope_freqs.weight`).
+fn llama3_rope_freqs(rope: &RopeCfg, theta: f64, head_dim: u64) -> Result<Vec<u8>> {
+    let dim = head_dim as f64;
+    let factor = rope.factor.unwrap_or(8.0);
+    let low_f = rope.low_freq_factor.unwrap_or(1.0);
+    let high_f = rope.high_freq_factor.unwrap_or(4.0);
+    let old_ctx = rope.orig_ctx.unwrap_or(8192) as f64;
+    let low_wl = old_ctx / low_f;
+    let high_wl = old_ctx / high_f;
+    let mut bytes = Vec::with_capacity((head_dim / 2 * 4) as usize);
+    for i in 0..head_dim / 2 {
+        let freq = 1.0f64 / theta.powf((2.0 * i as f64) / dim);
+        let wavelen = 2.0 * std::f64::consts::PI / freq;
+        let f = if wavelen < high_wl {
+            1.0
+        } else if wavelen > low_wl {
+            factor
+        } else {
+            let smooth = (old_ctx / wavelen - low_f) / (high_f - low_f);
+            1.0 / ((1.0 - smooth) / factor + smooth)
+        };
+        bytes.extend_from_slice(&(f as f32).to_le_bytes());
+    }
+    Ok(bytes)
+}
+
+pub fn convert(hf_dir: &Path, out_path: &Path) -> Result<Report> {
+    let cfg_path = hf_dir.join("config.json");
+    let cfg = json_file(&cfg_path)?;
+    let mut params = parse_config(&cfg)?;
+    let (shards, by_hf) = load_tensors(hf_dir)?;
+
+    // HF name -> GGUF name, detecting collisions.
+    let mut gguf_of: HashMap<String, String> = HashMap::new(); // gguf -> hf
+    for hf in by_hf.keys() {
+        if let Some(g) = map_tensor_name(hf, params.block_count)? {
+            if let Some(prev) = gguf_of.insert(g.clone(), hf.clone()) {
+                return Err(format!("tensors {prev:?} and {hf:?} both map to GGUF tensor {g:?}"));
+            }
+        } else {
+            eprintln!("warning: skipping unmapped tensor {hf}");
+        }
+    }
+    let src = |gguf: &str| -> Option<&SrcTensor> {
+        gguf_of.get(gguf).and_then(|hf| by_hf.get(hf))
+    };
+
+    // Resolve fallbacks from tensor shapes (config omits vocab/intermediate).
+    if params.vocab_size.is_none() {
+        let e = src("token_embd.weight")
+            .ok_or("missing required tensor model.embed_tokens.weight")?;
+        if e.entry.shape.len() != 2 {
+            return Err(format!("model.embed_tokens.weight: expected 2-D [vocab, hidden], got {:?}", e.entry.shape));
+        }
+        params.vocab_size = Some(e.entry.shape[0]);
+    }
+    if params.feed_forward_length.is_none() {
+        let d = src("blk.0.ffn_down.weight")
+            .ok_or("missing required tensor model.layers.0.mlp.down_proj.weight")?;
+        if d.entry.shape.len() != 2 {
+            return Err(format!("model.layers.0.mlp.down_proj.weight: expected 2-D [hidden, ff], got {:?}", d.entry.shape));
+        }
+        params.feed_forward_length = Some(d.entry.shape[1]);
+    }
+    let ff = params.feed_forward_length.unwrap();
+    let embd = params.embedding_length;
+    let hd = params.head_dim;
+    let vocab = params.vocab_size.unwrap();
+
+    // Validate required tensors + shapes against config.
+    let mut required: Vec<String> = vec![
+        "token_embd.weight".into(), "output_norm.weight".into(),
+    ];
+    for i in 0..params.block_count {
+        for k in ["attn_norm.weight", "attn_q.weight", "attn_k.weight", "attn_v.weight",
+                  "attn_output.weight", "ffn_norm.weight", "ffn_gate.weight",
+                  "ffn_up.weight", "ffn_down.weight"] {
+            required.push(format!("blk.{i}.{k}"));
+        }
+    }
+    let missing: Vec<&str> = required.iter()
+        .filter(|g| src(g).is_none())
+        .map(|g| g.as_str()).collect();
+    if !missing.is_empty() {
+        return Err(format!(
+            "missing required tensors for the squeeze dense module: {} \
+             (arch {:?}, block_count {}) — check config.json tensor naming",
+            missing.join(", "), params.arch, params.block_count));
+    }
+    // Shape checks: HF shape [rows, cols]; ggml dims reversed on write.
+    let check = |gguf: &str, want: &[u64]| -> Result<()> {
+        let s = src(gguf).unwrap();
+        if s.entry.shape.as_slice() != want {
+            return Err(format!(
+                "tensor {} (GGUF {:?}): HF shape {:?} != expected {:?} from config.json",
+                gguf_of[gguf], gguf, s.entry.shape, want));
+        }
+        Ok(())
+    };
+    check("token_embd.weight", &[vocab, embd])?;
+    check("output_norm.weight", &[embd])?;
+    if let Some(o) = src("output.weight") {
+        let _ = o;
+        check("output.weight", &[vocab, embd])?;
+    }
+    let q_rows = params.head_count.checked_mul(hd)
+        .ok_or("head_count*head_dim overflow")?;
+    let kv_rows = params.head_count_kv.checked_mul(hd)
+        .ok_or("head_count_kv*head_dim overflow")?;
+    for i in 0..params.block_count {
+        let p = format!("blk.{i}");
+        check(&format!("{p}.attn_norm.weight"), &[embd])?;
+        check(&format!("{p}.attn_q.weight"), &[q_rows, embd])?;
+        check(&format!("{p}.attn_k.weight"), &[kv_rows, embd])?;
+        check(&format!("{p}.attn_v.weight"), &[kv_rows, embd])?;
+        check(&format!("{p}.attn_output.weight"), &[embd, embd])?;
+        check(&format!("{p}.ffn_norm.weight"), &[embd])?;
+        check(&format!("{p}.ffn_gate.weight"), &[ff, embd])?;
+        check(&format!("{p}.ffn_up.weight"), &[ff, embd])?;
+        check(&format!("{p}.ffn_down.weight"), &[embd, ff])?;
+        if src(&format!("{p}.attn_q.bias")).is_some() {
+            check(&format!("{p}.attn_q.bias"), &[q_rows])?;
+        }
+        if src(&format!("{p}.attn_k.bias")).is_some() {
+            check(&format!("{p}.attn_k.bias"), &[kv_rows])?;
+        }
+        if src(&format!("{p}.attn_v.bias")).is_some() {
+            check(&format!("{p}.attn_v.bias"), &[kv_rows])?;
+        }
+        if src(&format!("{p}.attn_q_norm.weight")).is_some() {
+            check(&format!("{p}.attn_q_norm.weight"), &[hd])?;
+        }
+        if src(&format!("{p}.attn_k_norm.weight")).is_some() {
+            check(&format!("{p}.attn_k_norm.weight"), &[hd])?;
+        }
+    }
+
+    // Tokenizer (loud failure — no fake tokenizer).
+    let tok = load_tokenizer(hf_dir, &params.arch, &cfg, params.vocab_size)?;
+
+    // ---- metadata ----
+    let arch = params.arch.clone();
+    let get = |suffix: &str| format!("{arch}.{suffix}");
+    let model_name: String = hf_dir.file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .or_else(|| std::fs::canonicalize(hf_dir).ok()
+            .and_then(|p| p.file_name().map(|s| s.to_string_lossy().into_owned())))
+        .unwrap_or_else(|| "model".into());
+    let mut meta: Vec<(String, Meta)> = vec![
+        ("general.alignment".into(), Meta::U32(32)),
+        ("general.architecture".into(), Meta::Str(arch.clone())),
+        ("general.name".into(), Meta::Str(model_name)),
+        (get("vocab_size"), Meta::U32(vocab as u32)),
+        (get("context_length"), Meta::U32(params.context_length as u32)),
+        (get("embedding_length"), Meta::U32(embd as u32)),
+        (get("block_count"), Meta::U32(params.block_count as u32)),
+        (get("feed_forward_length"), Meta::U32(ff as u32)),
+        (get("attention.head_count"), Meta::U32(params.head_count as u32)),
+        (get("attention.head_count_kv"), Meta::U32(params.head_count_kv as u32)),
+        (get("attention.layer_norm_rms_epsilon"), Meta::F32(params.rms_eps as f32)),
+        (get("rope.freq_base"), Meta::F32(params.rope_theta as f32)),
+        (get("rope.dimension_count"), Meta::U32(hd as u32)),
+    ];
+    if let Some(w) = params.sliding_window {
+        meta.push((get("attention.sliding_window"), Meta::U32(w as u32)));
+        if let Some(pat) = &params.sliding_pattern {
+            meta.push((get("attention.sliding_window_pattern"), Meta::I32Arr(pat.clone())));
+        }
+    }
+    if let Some(t) = params.rope.swa_theta {
+        meta.push((get("rope.freq_base_swa"), Meta::F32(t as f32)));
+    }
+    // Rope scaling metadata mirrors llama.cpp base.py; note squeeze currently
+    // applies plain RoPE (freq_base only) and ignores scaling/rope_freqs, so
+    // scaled checkpoints run here but diverge from HF at long positions.
+    let rope_type_l = params.rope.rope_type.as_deref().unwrap_or("").to_ascii_lowercase();
+    let gen_rope_freqs = params.arch == "llama" && rope_type_l == "llama3";
+    match rope_type_l.as_str() {
+        "linear" => {
+            if let Some(f) = params.rope.factor {
+                meta.push((get("rope.scaling.type"), Meta::Str("linear".into())));
+                meta.push((get("rope.scaling.factor"), Meta::F32(f as f32)));
+                eprintln!("warning: rope_type linear: squeeze ignores rope scaling (plain RoPE)");
+            }
+        }
+        "yarn" => {
+            if let Some(f) = params.rope.factor {
+                meta.push((get("rope.scaling.type"), Meta::Str("yarn".into())));
+                meta.push((get("rope.scaling.factor"), Meta::F32(f as f32)));
+                if let Some(o) = params.rope.orig_ctx {
+                    meta.push((get("rope.scaling.original_context_length"), Meta::U32(o as u32)));
+                }
+                if let Some(b) = params.rope.truncate {
+                    meta.push((get("rope.scaling.yarn_truncate"), Meta::Bool(b)));
+                }
+                if let Some(x) = params.rope.ext_factor {
+                    meta.push((get("rope.scaling.yarn_ext_factor"), Meta::F32(x as f32)));
+                }
+                if let Some(x) = params.rope.attn_factor {
+                    meta.push((get("rope.scaling.yarn_attn_factor"), Meta::F32(x as f32)));
+                }
+                if let Some(x) = params.rope.beta_fast {
+                    meta.push((get("rope.scaling.yarn_beta_fast"), Meta::F32(x as f32)));
+                }
+                if let Some(x) = params.rope.beta_slow {
+                    meta.push((get("rope.scaling.yarn_beta_slow"), Meta::F32(x as f32)));
+                }
+                eprintln!("warning: rope_type yarn: squeeze ignores rope scaling (plain RoPE)");
+            }
+        }
+        "su" | "longrope" => {
+            meta.push((get("rope.scaling.type"), Meta::Str("longrope".into())));
+            eprintln!("warning: rope_type {rope_type_l}: squeeze ignores rope scaling (plain RoPE)");
+        }
+        "llama3" => {
+            eprintln!("warning: rope_type llama3: rope_freqs tensor written for llama.cpp; \
+                       squeeze ignores it (plain RoPE) and diverges from HF at long positions");
+        }
+        "" => {}
+        other => eprintln!("warning: unknown rope_type {other:?}: no scaling metadata written"),
+    }
+    meta.push(("tokenizer.ggml.model".into(), Meta::Str("gpt2".into())));
+    meta.push(("tokenizer.ggml.pre".into(), Meta::Str(tok.pre.clone())));
+    meta.push(("tokenizer.ggml.tokens".into(), Meta::StrArr(tok.tokens.clone())));
+    meta.push(("tokenizer.ggml.merges".into(), Meta::StrArr(tok.merges.clone())));
+    meta.push(("tokenizer.ggml.token_type".into(), Meta::I32Arr(tok.types.clone())));
+    if let Some(b) = tok.bos { meta.push(("tokenizer.ggml.bos_token_id".into(), Meta::U32(b as u32))); }
+    if let Some(e) = tok.eos { meta.push(("tokenizer.ggml.eos_token_id".into(), Meta::U32(e as u32))); }
+    if let Some(u) = tok.unk { meta.push(("tokenizer.ggml.unknown_token_id".into(), Meta::U32(u as u32))); }
+    if let Some(p) = tok.pad { meta.push(("tokenizer.ggml.padding_token_id".into(), Meta::U32(p as u32))); }
+    if let Some(b) = tok.add_bos { meta.push(("tokenizer.ggml.add_bos_token".into(), Meta::Bool(b))); }
+    if let Some(ct) = &tok.chat_template {
+        meta.push(("tokenizer.chat_template".into(), Meta::Str(ct.clone())));
+    }
+
+    // ---- output tensor list (deterministic order) ----
+    let mut order: Vec<String> = vec![
+        "token_embd.weight".into(), "output_norm.weight".into(),
+        "output.weight".into(), "output.bias".into(),
+    ];
+    for i in 0..params.block_count {
+        let p = format!("blk.{i}");
+        for k in ["attn_norm.weight", "attn_q.weight", "attn_q.bias", "attn_q_norm.weight",
+                  "attn_k.weight", "attn_k.bias", "attn_k_norm.weight",
+                  "attn_v.weight", "attn_v.bias", "attn_output.weight",
+                  "ffn_norm.weight", "ffn_gate.weight", "ffn_up.weight", "ffn_down.weight"] {
+            order.push(format!("{p}.{k}"));
+        }
+    }
+    let is_llama = params.arch == "llama";
+    let mut out_tensors: Vec<OutTensor> = Vec::new();
+    for gname in &order {
+        let Some(s) = src(gname) else { continue };
+        let ty = out_type(&s.entry.dtype, s.entry.shape.len(), gname)?;
+        // ggml dims = reversed HF shape; bytes copied as-is (except 1-D upcast).
+        let mut dims: Vec<u64> = s.entry.shape.clone();
+        dims.reverse();
+        let permute_heads = if is_llama
+            && (gname.ends_with(".attn_q.weight") || gname.ends_with(".attn_q.bias")) {
+            Some(params.head_count)
+        } else if is_llama
+            && (gname.ends_with(".attn_k.weight") || gname.ends_with(".attn_k.bias")) {
+            Some(params.head_count_kv)
+        } else { None };
+        let upcast_f32 = s.entry.shape.len() <= 1 && s.entry.dtype != "F32";
+        let size_bytes = if upcast_f32 {
+            s.entry.shape.iter().product::<u64>() * 4
+        } else {
+            s.entry.end - s.entry.start
+        };
+        out_tensors.push(OutTensor {
+            name: gname.clone(),
+            dims_ggml: dims,
+            ty,
+            data: TensorData::Shard {
+                shard: s.shard, start: s.entry.start, end: s.entry.end, permute_heads,
+                upcast_f32, dtype: s.entry.dtype.clone(),
+            },
+            size_bytes,
+        });
+    }
+    if gen_rope_freqs {
+        let bytes = llama3_rope_freqs(&params.rope, params.rope_theta, hd)?;
+        out_tensors.push(OutTensor {
+            name: "rope_freqs.weight".into(),
+            dims_ggml: vec![hd / 2],
+            ty: 0,
+            data: TensorData::Generated(bytes.clone()),
+            size_bytes: bytes.len() as u64,
+        });
+    }
+
+    // ---- write GGUF v3 ----
+    let align: u64 = 32;
+    let file = std::fs::File::create(out_path)
+        .map_err(|e| format!("cannot create {}: {e}", out_path.display()))?;
+    let mut w = CountingWriter {
+        w: std::io::BufWriter::with_capacity(1 << 20, file), n: 0,
+    };
+    put(&mut w, b"GGUF")?;
+    put(&mut w, &3u32.to_le_bytes())?;
+    put(&mut w, &(out_tensors.len() as u64).to_le_bytes())?;
+    put(&mut w, &(meta.len() as u64).to_le_bytes())?;
+    for (k, v) in &meta {
+        w_str(&mut w, k)?;
+        match v {
+            Meta::U32(x) => { put(&mut w, &4u32.to_le_bytes())?; put(&mut w, &x.to_le_bytes())?; }
+            Meta::F32(x) => { put(&mut w, &6u32.to_le_bytes())?; put(&mut w, &x.to_le_bytes())?; }
+            Meta::Bool(x) => { put(&mut w, &7u32.to_le_bytes())?; put(&mut w, &(*x as u8).to_le_bytes())?; }
+            Meta::Str(s) => { put(&mut w, &8u32.to_le_bytes())?; w_str(&mut w, s)?; }
+            Meta::StrArr(a) => {
+                put(&mut w, &9u32.to_le_bytes())?;
+                put(&mut w, &8u32.to_le_bytes())?;
+                put(&mut w, &(a.len() as u64).to_le_bytes())?;
+                for s in a { w_str(&mut w, s)?; }
+            }
+            Meta::I32Arr(a) => {
+                put(&mut w, &9u32.to_le_bytes())?;
+                put(&mut w, &5u32.to_le_bytes())?;
+                put(&mut w, &(a.len() as u64).to_le_bytes())?;
+                for x in a { put(&mut w, &x.to_le_bytes())?; }
+            }
+        }
+    }
+    // Tensor directory with aligned relative offsets.
+    let mut offsets: Vec<u64> = Vec::with_capacity(out_tensors.len());
+    let mut rel: u64 = 0;
+    for t in &out_tensors {
+        offsets.push(rel);
+        rel = align_up(rel + t.size_bytes, align);
+    }
+    for (t, off) in out_tensors.iter().zip(&offsets) {
+        w_str(&mut w, &t.name)?;
+        put(&mut w, &(t.dims_ggml.len() as u32).to_le_bytes())?;
+        for d in &t.dims_ggml { put(&mut w, &d.to_le_bytes())?; }
+        put(&mut w, &t.ty.to_le_bytes())?;
+        put(&mut w, &off.to_le_bytes())?;
+    }
+    // Pad to alignment = data section start, then payloads at aligned
+    // offsets (CountingWriter.n tracks the exact file position).
+    let data_start = align_up(w.n, align);
+    if data_start > w.n {
+        let padn = (data_start - w.n) as usize;
+        put(&mut w, &vec![0u8; padn])?;
+    }
+    for (t, off) in out_tensors.iter().zip(&offsets) {
+        let want = data_start + off;
+        if want > w.n {
+            let padn = (want - w.n) as usize;
+            put(&mut w, &vec![0u8; padn])?;
+        }
+        debug_assert_eq!(w.n, want);
+        match &t.data {
+            TensorData::Shard { shard, start, end, permute_heads, upcast_f32, dtype } => {
+                let shard_ref = &shards[*shard];
+                let a = shard_ref.data_start + *start as usize;
+                let b = shard_ref.data_start + *end as usize;
+                let slice = &shard_ref.map[a..b];
+                match *permute_heads {
+                    None if *upcast_f32 => write_upcast(&mut w, slice, dtype)?,
+                    None => put(&mut w, slice)?,
+                    Some(heads) => {
+                        let hf_name = &gguf_of[&t.name];
+                        let shape = &by_hf[hf_name].entry.shape;
+                        write_permuted(&mut w, slice, shape, heads, dtype, *upcast_f32)?;
+                    }
+                }
+            }
+            TensorData::Generated(bytes) => put(&mut w, bytes)?,
+        }
+    }
+    let end_pos = align_up(w.n, align);
+    if end_pos > w.n {
+        let padn = (end_pos - w.n) as usize;
+        put(&mut w, &vec![0u8; padn])?;
+    }
+    w.flush().map_err(|e| e.to_string())?;
+
+    let total: u64 = out_tensors.iter().map(|t| t.size_bytes).sum();
+    Ok(Report {
+        arch: params.arch.clone(),
+        tensors: out_tensors.len(),
+        bytes: total,
+        tokenizer_tokens: tok.tokens.len(),
+    })
+}
+
+fn write_upcast(w: &mut impl Write, src: &[u8], dtype: &str) -> Result<()> {
+    let eb = dtype_size(dtype).ok_or_else(|| format!("upcast: unknown dtype {dtype}"))? as usize;
+    let mut buf = [0u8; 4 * 1024];
+    let mut n = 0usize;
+    for chunk in src.chunks_exact(eb) {
+        if n + 4 > buf.len() {
+            w.write_all(&buf[..n]).map_err(|e| e.to_string())?;
+            n = 0;
+        }
+        buf[n..n + 4].copy_from_slice(&elem_to_f32(chunk, dtype).to_le_bytes());
+        n += 4;
+    }
+    if n > 0 { w.write_all(&buf[..n]).map_err(|e| e.to_string())?; }
+    Ok(())
+}
+
+fn write_permuted(w: &mut impl Write, src: &[u8], shape: &[u64], heads: u64,
+                  dtype: &str, upcast_f32: bool) -> Result<()> {
+    let elem_bytes = dtype_size(dtype).ok_or_else(|| format!("permute: unknown dtype {dtype}"))? as usize;
+    match shape.len() {
+        2 => {
+            let (rows, cols) = (shape[0], shape[1]);
+            let order = permuted_row_order(rows, heads)?;
+            let row_bytes = (cols as usize) * elem_bytes;
+            for r in order {
+                let a = r as usize * row_bytes;
+                let row = &src[a..a + row_bytes];
+                if upcast_f32 {
+                    write_upcast(w, row, dtype)?;
+                } else {
+                    w.write_all(row).map_err(|e| e.to_string())?;
+                }
+            }
+            Ok(())
+        }
+        1 => {
+            let order = permuted_row_order(shape[0], heads)?;
+            for r in order {
+                let a = r as usize * elem_bytes;
+                let el = &src[a..a + elem_bytes];
+                if upcast_f32 {
+                    w.write_all(&elem_to_f32(el, dtype).to_le_bytes()).map_err(|e| e.to_string())?;
+                } else {
+                    w.write_all(el).map_err(|e| e.to_string())?;
+                }
+            }
+            Ok(())
+        }
+        _ => Err(format!("Q/K permute: unsupported shape {shape:?}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn file_with_header(header: &str, data_len: usize) -> Vec<u8> {
+        let mut v = (header.len() as u64).to_le_bytes().to_vec();
+        v.extend_from_slice(header.as_bytes());
+        v.resize(v.len() + data_len, 0);
+        v
+    }
+
+    #[test]
+    fn header_parses_tensor() {
+        let h = r#"{"w":{"dtype":"F32","shape":[2,3],"data_offsets":[0,24]},"__metadata__":{"format":"pt"}}"#;
+        let bytes = file_with_header(h, 24);
+        let (ts, ds) = parse_header(&bytes).unwrap();
+        assert_eq!(ts.len(), 1);
+        assert_eq!(ts[0].name, "w");
+        assert_eq!(ts[0].shape, vec![2, 3]);
+        assert_eq!(ds, 8 + h.len());
+    }
+
+    #[test]
+    fn header_truncated_data_is_error() {
+        let h = r#"{"w":{"dtype":"F32","shape":[2,3],"data_offsets":[0,24]}}"#;
+        let bytes = file_with_header(h, 10); // only 10 of 24 data bytes
+        let e = parse_header(&bytes).unwrap_err();
+        assert!(e.contains("truncated"), "{e}");
+        // Header itself truncated.
+        let short = vec![0u8; 100];
+        let mut bad = (1000u64).to_le_bytes().to_vec();
+        bad.extend_from_slice(&short);
+        assert!(parse_header(&bad).unwrap_err().contains("truncated"));
+        assert!(parse_header(&[0u8; 4]).unwrap_err().contains("truncated"));
+    }
+
+    #[test]
+    fn header_duplicate_keys_is_error() {
+        let h = r#"{"w":{"dtype":"F32","shape":[1],"data_offsets":[0,4]},"w":{"dtype":"F32","shape":[1],"data_offsets":[0,4]}}"#;
+        let bytes = file_with_header(h, 4);
+        let e = parse_header(&bytes).unwrap_err();
+        assert!(e.contains("duplicate"), "{e}");
+    }
+
+    #[test]
+    fn header_size_mismatch_is_error() {
+        let h = r#"{"w":{"dtype":"F32","shape":[2,3],"data_offsets":[0,20]}}"#;
+        let bytes = file_with_header(h, 20);
+        let e = parse_header(&bytes).unwrap_err();
+        assert!(e.contains("shape×dtype") || e.contains("span"), "{e}");
+    }
+
+    #[test]
+    fn header_bad_json_is_error() {
+        let bytes = file_with_header("{not json", 0);
+        assert!(parse_header(&bytes).is_err());
+    }
+
+    #[test]
+    fn tensor_name_mapping() {
+        assert_eq!(map_tensor_name("model.embed_tokens.weight", 2).unwrap().as_deref(),
+                   Some("token_embd.weight"));
+        assert_eq!(map_tensor_name("model.layers.1.self_attn.q_proj.bias", 2).unwrap().as_deref(),
+                   Some("blk.1.attn_q.bias"));
+        assert_eq!(map_tensor_name("model.layers.0.self_attn.k_norm.weight", 2).unwrap().as_deref(),
+                   Some("blk.0.attn_k_norm.weight"));
+        assert_eq!(map_tensor_name("model.layers.0.mlp.down_proj.weight", 2).unwrap().as_deref(),
+                   Some("blk.0.ffn_down.weight"));
+        assert_eq!(map_tensor_name("layers.0.mlp.gate_proj.weight", 2).unwrap().as_deref(),
+                   Some("blk.0.ffn_gate.weight"));
+        assert_eq!(map_tensor_name("model.norm.weight", 2).unwrap().as_deref(),
+                   Some("output_norm.weight"));
+        assert_eq!(map_tensor_name("lm_head.weight", 2).unwrap().as_deref(),
+                   Some("output.weight"));
+        assert_eq!(map_tensor_name("model.rotary_emb.inv_freq", 2).unwrap(), None);
+        assert!(map_tensor_name("model.layers.5.attn_norm.weight", 2).is_err());
+        assert!(map_tensor_name("model.layers.x.self_attn.q_proj.weight", 2).is_err());
+    }
+
+    #[test]
+    fn permute_row_order_llama_style() {
+        // 2 heads x hd=4: halves interleaved (llama.cpp LlamaModel.permute).
+        assert_eq!(permuted_row_order(8, 2).unwrap(), vec![0, 2, 1, 3, 4, 6, 5, 7]);
+        assert!(permuted_row_order(7, 2).is_err());
+        assert!(permuted_row_order(6, 2).is_err()); // hd=3 odd
+    }
+
+    #[test]
+    fn ggml_type_passthrough() {
+        assert_eq!(ggml_type("F32", "t").unwrap(), 0);
+        assert_eq!(ggml_type("F16", "t").unwrap(), 1);
+        assert_eq!(ggml_type("BF16", "t").unwrap(), 30);
+        assert!(ggml_type("I64", "t").unwrap_err().contains("unsupported dtype"));
+        // llama.cpp prepare_tensors: 1-D/norm tensors are always F32.
+        assert_eq!(out_type("BF16", 1, "t").unwrap(), 0);
+        assert_eq!(out_type("F16", 1, "t").unwrap(), 0);
+        assert_eq!(out_type("BF16", 2, "t").unwrap(), 30);
+        assert!(out_type("I64", 1, "t").is_err());
+    }
+
+    #[test]
+    fn pre_detection_patterns() {
+        // JSON text double-escapes backslashes (\\r in the file), so the
+        // parsed pattern contains \r-style two-char sequences like real
+        // tokenizer.json files.
+        let qwen = r#"{"pre_tokenizer":{"type":"Sequence","pretokenizers":[{"type":"Split","pattern":{"Regex":"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?\\p{L}+|\\p{N}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+"}}]}}"#;
+        let v: Json = crate::json::parse(qwen).unwrap();
+        assert_eq!(detect_pre(&v, "qwen3").unwrap(), "qwen2");
+        let llama = r#"{"pre_tokenizer":{"type":"Sequence","pretokenizers":[{"type":"Split","pattern":{"Regex":"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?\\p{L}+|\\p{N}{1,3}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+"}}]}}"#;
+        let v: Json = crate::json::parse(llama).unwrap();
+        assert_eq!(detect_pre(&v, "llama").unwrap(), "llama-bpe");
+    }
+}
