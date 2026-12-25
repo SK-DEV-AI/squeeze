@@ -5,7 +5,7 @@
 
 use crate::config::ArchConfig;
 use crate::gguf::Model;
-use cudarc::driver::{CudaContext, CudaFunction, CudaSlice, CudaStream, LaunchConfig, PushKernelArg};
+use cudarc::driver::{CudaContext, CudaFunction, CudaGraph, CudaSlice, CudaStream, LaunchConfig, PushKernelArg};
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -39,6 +39,13 @@ fn load_kernel_module(ctx: &Arc<CudaContext>) -> Res<Arc<cudarc::driver::CudaMod
 
 type LayerIdx = crate::config::LayerTensors;
 
+/// `CudaGraph` holds raw CUgraph pointers and is not `Send`, but `CudaQwen2`
+/// must be (server `Decoder: Send`). Sending is safe here: the graph is only
+/// ever touched under `&mut CudaQwen2` (capture/launch/drop are exclusive),
+/// which is the external serialization cudarc's graph docs require.
+struct GraphHandle(Option<CudaGraph>);
+unsafe impl Send for GraphHandle {}
+
 pub struct CudaQwen2 {
     cfg: ArchConfig,
     layers: Vec<LayerIdx>,
@@ -63,6 +70,17 @@ pub struct CudaQwen2 {
     // GPU Q8_0 KV: [layer][pos][kv_dim] i8 codes + f32 scales [layer][pos][kv_dim/32]
     kv_k_codes: CudaSlice<i8>, kv_k_scales: CudaSlice<f32>,
     kv_v_codes: CudaSlice<i8>, kv_v_scales: CudaSlice<f32>,
+    // CUDA-graph decode state. dev_state[0]=token_id, dev_state[1]=pos, updated
+    // per replay (one 8-byte async htod on the decode stream, before launch).
+    // Bucket policy: a single graph covers the whole [0, kv_cap) pos range —
+    // after the device-side token/pos transforms no launch geometry (grid,
+    // block, shared) depends on pos (attention loop bounds are in-kernel), so
+    // there is nothing to bucket by. Captured lazily after two warm tokens
+    // (eager, then graph-kernel eager) and replayed until failure disables it.
+    dev_state: CudaSlice<i32>,
+    graph: GraphHandle,
+    graph_stage: u8, // 0=warm token 1 (eager) next, 1=warm token 2 (graph kernels eager) next, 2=capture attempted
+    graphs_enabled: bool,
 }
 
 macro_rules! launch {
@@ -82,14 +100,23 @@ impl CudaQwen2 {
             return Err(format!("cuda qwen2 module: unsupported arch {}", cfg.arch));
         }
         let ctx = CudaContext::new(0).map_err(|e| e.to_string())?;
-        let stream = ctx.default_stream();
+        // Not ctx.default_stream(): the legacy null stream cannot be captured
+        // (cuStreamBeginCapture -> CUDA_ERROR_STREAM_CAPTURE_UNSUPPORTED).
+        // This module is single-stream by design, so own a real stream and
+        // disable cudarc event tracking before allocating anything: with
+        // tracking on, every launch would emit stream-wait/event-record calls
+        // that are not capture-safe (same setup as cudarc's own graph test).
+        let stream = ctx.new_stream().map_err(|e| e.to_string())?;
+        unsafe { ctx.disable_event_tracking() };
         let module = load_kernel_module(&ctx)?;
         let mut fns = HashMap::new();
         for name in ["gemv_kernel", "copy_dequant_kernel", "rmsnorm_kernel", "add_bias_kernel",
                      "add_inplace_kernel", "silu_mul_kernel", "copy_f32_kernel", "rope_kernel",
                      "attn_kernel_q8", "attn_batched_kernel_q8", "attn_kernel_q8s128", "quantize_q8_batched_kernel", "quantize_q8_kernel", "gemv_int8_kernel", "gemv_q6k_int8_kernel",
                      "rmsnorm_batched_kernel", "gemm_tiled_kernel", "gemm_mma_kernel", "gemm_mma_128x64", "gemm_mma_64x128", "gemm_mma_128x128", "add_bias_batched_kernel", "qknorm_kernel", "gemv_q4k_int8_kernel",
-                     "rope_batched_kernel", "copy_rows_dequant_kernel"] {
+                     "rope_batched_kernel", "copy_rows_dequant_kernel",
+                     "copy_dequant_token_graph_kernel", "rope_kernel_graph",
+                     "quantize_q8_kv_graph_kernel", "attn_kernel_q8_graph", "attn_kernel_q8s128_graph"] {
             let f = module.load_function(name).map_err(|e| e.to_string())?;
             fns.insert(name, f);
         }
@@ -129,6 +156,13 @@ impl CudaQwen2 {
             kv_k_scales: alloc(nl * kv_cap * (kv_dim / 32))?,
             kv_v_codes: alloc_stream.alloc_zeros::<i8>(nl * kv_cap * kv_dim).map_err(|e| e.to_string())?,
             kv_v_scales: alloc(nl * kv_cap * (kv_dim / 32))?,
+            dev_state: alloc_stream.alloc_zeros::<i32>(2).map_err(|e| e.to_string())?,
+            graph: GraphHandle(None),
+            graph_stage: 0,
+            // Escape hatch SQUEEZE_NO_GRAPHS=1; debug dtoh paths (SQUEEZE_DEBUG_LOGITS)
+            // are host syncs and must never run inside capture, so they bypass graphs.
+            graphs_enabled: std::env::var("SQUEEZE_NO_GRAPHS").map(|v| v == "0" || v.is_empty()).unwrap_or(true)
+                && std::env::var_os("SQUEEZE_DEBUG_LOGITS").is_none(),
         })
     }
 
@@ -260,8 +294,101 @@ impl CudaQwen2 {
         self.stream.clone_dtoh(&out).map_err(|e| e.to_string())
     }
 
+    /// Enqueue the device-side [token_id, pos] pair graph kernels read.
+    /// cudarc's memcpy_htod consumes the host source within the call.
+    fn update_dev_state(&mut self, token_id: u32, pos: usize) -> Res<()> {
+        let vals = [token_id as i32, pos as i32];
+        self.stream.memcpy_htod(&vals[..], &mut self.dev_state).map_err(|e| e.to_string())
+    }
+
+    /// Capture the decode step (graph-kernel launches only, no execution, no
+    /// host syncs) into `self.graph`. Any failure disables graphs permanently
+    /// for this instance; the caller has already produced correct logits
+    /// eagerly for the current token, so failure only costs future speed.
+    fn try_capture_graph(&mut self, token_id: u32, pos: usize) {
+        use cudarc::driver::sys;
+        // dev_state values must be enqueued BEFORE capture begins: inside the
+        // graph they would be recorded as a memcpy from this stack array.
+        if self.update_dev_state(token_id, pos).is_err() {
+            self.graphs_enabled = false;
+            return;
+        }
+        if let Err(e) = self.stream.begin_capture(sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL) {
+            eprintln!("squeeze: cuda graph begin_capture failed ({e}); continuing eager");
+            self.graphs_enabled = false;
+            return;
+        }
+        let launched = self.forward_token_launch(token_id, pos, true);
+        if let Err(e) = launched {
+            eprintln!("squeeze: cuda graph capture launch failed ({e}); continuing eager");
+            // Terminate the (invalidated) capture so the stream is usable again.
+            let _ = self.stream.end_capture(sys::CUgraphInstantiate_flags(0));
+            let _ = self.stream.synchronize();
+            self.graphs_enabled = false;
+            return;
+        }
+        match self.stream.end_capture(sys::CUgraphInstantiate_flags(0)) {
+            Ok(Some(g)) => {
+                if let Err(e) = g.upload() {
+                    eprintln!("squeeze: cuda graph upload failed ({e}); continuing eager");
+                    self.graphs_enabled = false;
+                    return;
+                }
+                self.graph.0 = Some(g);
+            }
+            Ok(None) => {
+                eprintln!("squeeze: cuda graph capture produced no graph; continuing eager");
+                self.graphs_enabled = false;
+            }
+            Err(e) => {
+                eprintln!("squeeze: cuda graph end_capture failed ({e}); continuing eager");
+                self.graphs_enabled = false;
+            }
+        }
+    }
+
     pub fn forward_token(&mut self, token_id: u32, pos: usize) -> Res<Vec<f32>> {
         if pos >= self.kv_cap { return Err("kv cap exceeded".into()); }
+        if self.graphs_enabled {
+            if self.graph.0.is_some() {
+                // Replay: update device token/pos, launch, logits dtoh stays
+                // outside the graph (one sync per token, as eager).
+                self.update_dev_state(token_id, pos)?;
+                let g = self.graph.0.as_ref().unwrap();
+                if let Err(e) = g.launch() {
+                    eprintln!("squeeze: cuda graph launch failed ({e}); falling back to eager");
+                    self.graph.0 = None;
+                    self.graphs_enabled = false;
+                } else {
+                    return self.stream.clone_dtoh(&self.logits).map_err(|e| e.to_string());
+                }
+            } else if self.graph_stage == 0 {
+                // Warm token 1: execute the classic eager kernels once so every
+                // kernel in the module is loaded before any capture attempt.
+                self.forward_token_launch(token_id, pos, false)?;
+                let logits = self.stream.clone_dtoh(&self.logits).map_err(|e| e.to_string())?;
+                self.graph_stage = 1;
+                return Ok(logits);
+            } else if self.graph_stage == 1 {
+                // Warm token 2: execute the graph-kernel variants eagerly (this
+                // is the token's real execution, not extra work), then capture
+                // the same launch sequence record-only for replay from token 3.
+                self.update_dev_state(token_id, pos)?;
+                self.forward_token_launch(token_id, pos, true)?;
+                let logits = self.stream.clone_dtoh(&self.logits).map_err(|e| e.to_string())?;
+                self.try_capture_graph(token_id, pos);
+                self.graph_stage = 2;
+                return Ok(logits);
+            }
+        }
+        self.forward_token_launch(token_id, pos, false)?;
+        self.stream.clone_dtoh(&self.logits).map_err(|e| e.to_string())
+    }
+
+    /// All decode launches, no dtoh. `graph_mode` selects the variants whose
+    /// token/pos inputs live in device memory (capture-safe); the classic
+    /// variants bake host values into launches and are used eagerly.
+    fn forward_token_launch(&mut self, token_id: u32, pos: usize, graph_mode: bool) -> Res<()> {
         let embd = self.cfg.embedding_length as usize;
         let ff = self.cfg.feed_forward_length as usize;
         let hd = self.cfg.head_dim() as usize;
@@ -277,11 +404,20 @@ impl CudaQwen2 {
             let rb = self.row_bytes(self.tok_embd, embd);
             let cols_i = embd as i32;
             let grid = ((embd as u32) + BLOCK - 1) / BLOCK;
-            let row = self.tensors_dev[self.tok_embd].slice(
-                token_id as usize * rb..(token_id as usize + 1) * rb);
-            launch!(self, "copy_dequant_kernel", (grid, 1, 1), BLOCK, 0,
-                    [&row, &mut self.x, &ty, &cols_i]);
-            if std::env::var_os("SQUEEZE_DEBUG_LOGITS").is_some() {
+            if graph_mode {
+                // Row offset computed in-kernel from the device token buffer:
+                // the launch pointer (whole embedding table) is capture-constant.
+                let tok_view = self.dev_state.slice(0..1);
+                let rb_i = rb as i32;
+                launch!(self, "copy_dequant_token_graph_kernel", (grid, 1, 1), BLOCK, 0,
+                        [&self.tensors_dev[self.tok_embd], &tok_view, &mut self.x, &ty, &cols_i, &rb_i]);
+            } else {
+                let row = self.tensors_dev[self.tok_embd].slice(
+                    token_id as usize * rb..(token_id as usize + 1) * rb);
+                launch!(self, "copy_dequant_kernel", (grid, 1, 1), BLOCK, 0,
+                        [&row, &mut self.x, &ty, &cols_i]);
+            }
+            if !graph_mode && std::env::var_os("SQUEEZE_DEBUG_LOGITS").is_some() {
                 let xh: Vec<f32> = self.stream.clone_dtoh(&self.x).map_err(|e| e.to_string())?;
                 let ms: f32 = xh.iter().map(|v| v * v).sum::<f32>() / xh.len() as f32;
                 eprintln!("emb tok={token_id} x[0..4]={:?} x[32..36]={:?} x[100..104]={:?} ms={ms}", &xh[..4], &xh[32..36], &xh[100..104]);
@@ -296,7 +432,7 @@ impl CudaQwen2 {
             };
             self.rmsnorm(&self.x, l_attn_norm, &self.h, embd)?;
             self.gemv(l_q, &self.h, &self.q, embd, embd)?;
-            if li == 0 && std::env::var_os("SQUEEZE_DEBUG_LOGITS").is_some() {
+            if !graph_mode && li == 0 && std::env::var_os("SQUEEZE_DEBUG_LOGITS").is_some() {
                 let hh: Vec<f32> = self.stream.clone_dtoh(&self.h).map_err(|e| e.to_string())?;
                 let qq: Vec<f32> = self.stream.clone_dtoh(&self.q).map_err(|e| e.to_string())?;
                 eprintln!("L0 h[0..4]={:?} q[0..4]={:?}", &hh[..4], &qq[..4]);
@@ -311,26 +447,48 @@ impl CudaQwen2 {
             // rope q,k
             {
                 let log_base = (self.cfg.rope_base_for(li) as f32).ln();
-                let (h_i, pos_i, hd_i, lb) = (heads as i32, pos as i32, hd as i32, log_base);
+                let (h_i, hd_i, lb) = (heads as i32, hd as i32, log_base);
                 let pairs = (heads * hd / 2) as u32;
-                launch!(self, "rope_kernel", ((pairs + BLOCK - 1) / BLOCK, 1, 1), BLOCK, 0,
-                        [&mut self.q, &h_i, &hd_i, &pos_i, &lb]);
-                let (kh_i, pairs_k) = (kv_heads as i32, (kv_heads * hd / 2) as u32);
-                launch!(self, "rope_kernel", ((pairs_k + BLOCK - 1) / BLOCK, 1, 1), BLOCK, 0,
-                        [&mut self.k, &kh_i, &hd_i, &pos_i, &lb]);
+                if graph_mode {
+                    let pos_view = self.dev_state.slice(1..2);
+                    launch!(self, "rope_kernel_graph", ((pairs + BLOCK - 1) / BLOCK, 1, 1), BLOCK, 0,
+                            [&mut self.q, &h_i, &hd_i, &pos_view, &lb]);
+                    let (kh_i, pairs_k) = (kv_heads as i32, (kv_heads * hd / 2) as u32);
+                    launch!(self, "rope_kernel_graph", ((pairs_k + BLOCK - 1) / BLOCK, 1, 1), BLOCK, 0,
+                            [&mut self.k, &kh_i, &hd_i, &pos_view, &lb]);
+                } else {
+                    let pos_i = pos as i32;
+                    launch!(self, "rope_kernel", ((pairs + BLOCK - 1) / BLOCK, 1, 1), BLOCK, 0,
+                            [&mut self.q, &h_i, &hd_i, &pos_i, &lb]);
+                    let (kh_i, pairs_k) = (kv_heads as i32, (kv_heads * hd / 2) as u32);
+                    launch!(self, "rope_kernel", ((pairs_k + BLOCK - 1) / BLOCK, 1, 1), BLOCK, 0,
+                            [&mut self.k, &kh_i, &hd_i, &pos_i, &lb]);
+                }
             }
             // kv store (Q8_0 quantize)
             {
-                let off = (li * self.kv_cap + pos) * kv_dim;
-                let soff = (li * self.kv_cap + pos) * (kv_dim / 32);
                 let ni = kv_dim as i32;
                 let nps = (kv_dim / 32) as u32;
-                let mut kd = self.kv_k_codes.slice_mut(off..off + kv_dim);
-                let mut ks = self.kv_k_scales.slice_mut(soff..soff + kv_dim / 32);
-                launch!(self, "quantize_q8_kernel", (nps, 1, 1), 32, 0, [&self.k, &mut kd, &mut ks, &ni]);
-                let mut vd = self.kv_v_codes.slice_mut(off..off + kv_dim);
-                let mut vs = self.kv_v_scales.slice_mut(soff..soff + kv_dim / 32);
-                launch!(self, "quantize_q8_kernel", (nps, 1, 1), 32, 0, [&self.v, &mut vd, &mut vs, &ni]);
+                if graph_mode {
+                    // Destination row from device pos; layer offsets are
+                    // capture-constant scalars, pointers are the full buffers.
+                    let pos_view = self.dev_state.slice(1..2);
+                    let co = (li * self.kv_cap * kv_dim) as i64;
+                    let so = (li * self.kv_cap * (kv_dim / 32)) as i64;
+                    launch!(self, "quantize_q8_kv_graph_kernel", (nps, 1, 1), 32, 0,
+                            [&self.k, &self.kv_k_codes, &self.kv_k_scales, &co, &so, &pos_view, &ni]);
+                    launch!(self, "quantize_q8_kv_graph_kernel", (nps, 1, 1), 32, 0,
+                            [&self.v, &self.kv_v_codes, &self.kv_v_scales, &co, &so, &pos_view, &ni]);
+                } else {
+                    let off = (li * self.kv_cap + pos) * kv_dim;
+                    let soff = (li * self.kv_cap + pos) * (kv_dim / 32);
+                    let mut kd = self.kv_k_codes.slice_mut(off..off + kv_dim);
+                    let mut ks = self.kv_k_scales.slice_mut(soff..soff + kv_dim / 32);
+                    launch!(self, "quantize_q8_kernel", (nps, 1, 1), 32, 0, [&self.k, &mut kd, &mut ks, &ni]);
+                    let mut vd = self.kv_v_codes.slice_mut(off..off + kv_dim);
+                    let mut vs = self.kv_v_scales.slice_mut(soff..soff + kv_dim / 32);
+                    launch!(self, "quantize_q8_kernel", (nps, 1, 1), 32, 0, [&self.v, &mut vd, &mut vs, &ni]);
+                }
             }
             // attention: grid (heads), KV pointers sliced to this layer
             {
@@ -342,12 +500,20 @@ impl CudaQwen2 {
                 let ks = self.kv_k_scales.slice(soff..soff + self.kv_cap * (kv_dim / 32));
                 let vv = self.kv_v_codes.slice(loff..loff + self.kv_cap * kv_dim);
                 let vs = self.kv_v_scales.slice(soff..soff + self.kv_cap * (kv_dim / 32));
-                let aname = if hd == 128 { "attn_kernel_q8s128" } else { "attn_kernel_q8" };
                 let swin = self.cfg.layer_window(li).map(|w| w as i32).unwrap_or(0);
                 let softcap0 = 0.0f32;
-                launch!(self, aname, (heads as u32, 1, 1), 128, 0,
-                        [&self.q, &kk, &ks, &vv, &vs, &mut self.attn,
-                         &pos_i, &hd_i, &group, &kvd_i, &cap_i, &scale, &swin, &softcap0]);
+                if graph_mode {
+                    let pos_view = self.dev_state.slice(1..2);
+                    let aname = if hd == 128 { "attn_kernel_q8s128_graph" } else { "attn_kernel_q8_graph" };
+                    launch!(self, aname, (heads as u32, 1, 1), 128, 0,
+                            [&self.q, &kk, &ks, &vv, &vs, &mut self.attn,
+                             &pos_view, &hd_i, &group, &kvd_i, &cap_i, &scale, &swin, &softcap0]);
+                } else {
+                    let aname = if hd == 128 { "attn_kernel_q8s128" } else { "attn_kernel_q8" };
+                    launch!(self, aname, (heads as u32, 1, 1), 128, 0,
+                            [&self.q, &kk, &ks, &vv, &vs, &mut self.attn,
+                             &pos_i, &hd_i, &group, &kvd_i, &cap_i, &scale, &swin, &softcap0]);
+                }
             }
             self.gemv(l_out, &self.attn, &self.tmp, embd, embd)?;
             self.add_inplace(&self.x, &self.tmp, embd)?;
@@ -362,7 +528,7 @@ impl CudaQwen2 {
             }
             self.gemv(l_down, &self.mid, &self.tmp, embd, ff)?;
             self.add_inplace(&self.x, &self.tmp, embd)?;
-            if li < 3 && std::env::var_os("SQUEEZE_DEBUG_LOGITS").is_some() {
+            if !graph_mode && li < 3 && std::env::var_os("SQUEEZE_DEBUG_LOGITS").is_some() {
                 let xx: Vec<f32> = self.stream.clone_dtoh(&self.x).map_err(|e| e.to_string())?;
                 eprintln!("GPU L{li} x[0..4]={:?}", &xx[..4]);
             }
@@ -370,7 +536,7 @@ impl CudaQwen2 {
         self.rmsnorm(&self.x, self.output_norm, &self.h, embd)?;
         self.gemv(self.output, &self.h, &self.logits, self.vocab, embd)?;
         self.bias(self.output_bias, &self.logits, self.vocab)?;
-        self.stream.clone_dtoh(&self.logits).map_err(|e| e.to_string())
+        Ok(())
     }
 
     /// Batched prefill over all prompt tokens; returns last-token logits.
