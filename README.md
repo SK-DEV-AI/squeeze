@@ -310,6 +310,19 @@ client aborts its generation (next chat answered in 0.36 s). Sink now
 returns `bool`; `GenOut.aborted` propagates; model file leaked for
 process lifetime so connection threads can borrow it (`'static`).
 
+## Milestone 26 — multi-model server (U1) + Qwen3-grade chat renderer (2026-12-25)
+
+Server now serves several models in one process: `serve <path> [<path>...]`,
+routed by the OpenAI `model` field (canonical `general.name` + filename
+aliases; absent = first model; unknown = 404), lazy load-on-first-use,
+LRU eviction via `SQUEEZE_MAX_MODELS`, per-model history/KV-cap clamping.
+Mini-Jinja gained conditional expressions, `is none/string/number/false/true`
+tests, `in` operator, string slicing, split/lstrip/rstrip/strip/join
+methods, first/last filters, namespace() + set-attr — Qwen3 chat templates
+now render HF-identical token ids (verified vs jinja2+tokenizers, 18/18).
+Also merged: safetensors/SPM converter lanes + AOT cubin build (separate
+commits). Full limitation list: STATUS.md "Debt ledger" (consolidated).
+
 ## Next milestones (audit2 sequencing + user requirements U1-U4)
 
 1. Extensibility R1-R4 (layer_kinds enum, explicit head_dim, shared

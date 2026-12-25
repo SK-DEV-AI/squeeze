@@ -41,12 +41,12 @@ Legend: ✅ built+verified · 🟡 partial · ⬜ not built · 🚫 n/a this har
 | 9 | Threading | ✅ | persistent pool, P-core affinity (verified live cpu 0/2/4/6), 4 workers optimal here |
 | 10 | Speculation | 🟡 | prompt-lookup built (greedy-only, JSON-span guarded, exact-output verified, drafts accept 8/8 on repetitive text). MTP/EAGLE/DFlash draft models ⬜ (need fitting pairs per model-lab MODEL-SWEEP) |
 | 11 | Sampling | ✅ | greedy/temp/top-k/top-p/repeat-penalty (deterministic RNG; penalty via OpenAI body field, epoch-mark O(n)) |
-| 12 | Chat template | 🟡 | mini-Jinja subset renderer (if/for/set/is-defined/tojson/trim), HF-identical ids on Qwen2.5; full Jinja (macros/filters beyond tojson) ⬜ |
-| 13 | Server | 🟡 | OpenAI-compat HTTP, SSE streaming, prefix-KV reuse; thread-per-connection + lock-free /health+/v1/models + disconnect cancellation (M24, verified: health 0.3ms during generation). Generations still serialise on one mutex (one GPU/KV); continuous batching = phase 2 only if multi-client becomes real (user requirement U2 below) |
-| 14 | CUDA GPU path | 🟡 | decode dp4a GEMV incl. Q4_K (word-trick unpack) 186/81 tok/s; BF16 MMA prefill 2218/749 tok/s (541 tok); GPU Q8_0 KV + online-softmax attn + shared-staged decode attn; GPU≡CPU argmax verified. Still ⬜: FA2 query-blocked prefill attn, CUDA graphs, AOT build (NVRTC still), ldmatrix/double-buffered GEMM staging (prefill at ~18% of 12.86 TFLOPS tensor peak) |
+| 12 | Chat template | 🟡 | mini-Jinja subset (if/for/set/is-tests/tojson/length/first/last/namespace+set-attr/cond-expr/`in`/slice/methods split-lstrip-rstrip-strip-join), HF-identical ids on Qwen2.5 AND Qwen3 templates (verified vs jinja2+tokenizers). Remaining gaps: macros, other filters/tests (selectattr, cycle...), loopcontrols — loud errors, add per template that needs them |
+| 13 | Server | 🟡 | OpenAI-compat HTTP, SSE streaming, prefix-KV reuse; thread-per-connection + lock-free /health+/v1/models + disconnect cancellation (M24); **multi-model serving (U1 done)**: `model`-field routing (canonical name + stem/filename aliases), lazy load, LRU eviction via SQUEEZE_MAX_MODELS, per-model history/KV. Generations serialise on one mutex (one GPU); continuous batching = U2 phase 2, deferred by decision |
+| 14 | CUDA GPU path | 🟡 | decode dp4a GEMV incl. Q4_K (word-trick unpack) 186/81 tok/s; BF16 MMA prefill 2218/749 tok/s (541 tok); GPU Q8_0 KV + online-softmax attn + shared-staged decode attn; GPU≡CPU argmax verified; **AOT cubin build done** (nvcc sm_86 embedded, SQUEEZE_NVRTC=1 fallback verified). Still ⬜: FA2 query-blocked prefill attn, CUDA graphs (+3-8%), ldmatrix/double-buffered GEMM staging (prefill ~18% of 12.86 TFLOPS tensor peak) |
 | 15 | GPU unlock juice | 🟡 prep only | gpu-unlock-2050 trial prepared (`../unlock-prep/`, nothing installed); BF16 tensor unlock helps CUDA prefill only, decode ≈0. nvdriver = VM-only, not planned on bare metal |
 | 16 | MoE / tiering | ⬜ | experts-in-RAM/SSD streaming (Colibri/Strata/Basalt style), partial layer offload. Matters after 16 GiB dual-channel upgrade + MoE arch module |
-| 17 | Arch modules | 🟡 | qwen2 dense ✅; qwen3-dense ✅ verified on Qwen3-1.7B (QK-norm; SWA pattern+clamp+swa-rope ✅ session 2). "llama" arch string accepted by the dense module but SPM tokenizer missing, so real llama files don't run correctly yet. Gemma ⬜, Qwen3.5/3.8 hybrid GatedDeltaNet ⬜, DeepSeek MLA+MoE ⬜, RWKV/Mamba ⬜ |
+| 17 | Arch modules | 🟡 | qwen2 dense ✅; qwen3-dense ✅ verified on Qwen3-1.7B (QK-norm; SWA pattern+clamp+swa-rope ✅); llama arch ✅ via SPM tokenizer (validated vs sentencepiece lib; tiny-llama forward vs NumPy reference); gemma2/gemma3 ✅ CPU+CUDA (verified vs NumPy reference on synthetic gemma3 + GPU parity; real-file test pending HF access). Qwen3.5/3.8 hybrid GatedDeltaNet ⬜, DeepSeek MLA+MoE ⬜, RWKV/Mamba ⬜ |
 | 18 | Agent memory layer | ⬜ (app-layer) | MemKernel-style fixed-size semantic memory in front of the server: cuts per-turn prefill tokens (their claim: −98.6% input tokens, same score, LongMemEval). Not an inference kernel; needs a small embedding/reranker model (their GPU stack = 1.71 GB VRAM — too much beside a 4 GiB LLM; CPU embedding only). Optional server add-on, post-server |
 | 19 | SSD KV tier | ⬜ (later) | MFlashKV-style: KV bulk to NVMe with HBM/RAM hot tier. Datacenter long-context economics; on this box only relevant for ≥128K CPU contexts after int8 KV. Measure first |
 | 20 | Weight repacking | ⬜ | llama.cpp-style interleaved repack at load for GEMM; subsumed by tiled GEMM (#6) decision |
@@ -205,9 +205,13 @@ User direction: squeeze is the local engine for *everything* on this box
 "one text model, one user at a time, GGUF only, must fit in memory" are
 requirements to REMOVE, phased:
 
-- **U1 Multi-model serving** ⬜ next: one server process serves several
-  models, routed by the OpenAI `model` field, load-on-demand with
-  VRAM/RAM-aware eviction. (Multi-process already works; this removes
+- **U1 Multi-model serving** 🟡 in progress: one server process serves
+  several models routed by the OpenAI `model` field (canonical
+  `general.name` + filename-stem aliases; absent field = first CLI
+  model; unknown name = 404). Lazy load-on-first-use behind the existing
+  generation mutex (single GPU serialises anyway), per-model KV cap =
+  min(--ctx, model context), LRU eviction via `SQUEEZE_MAX_MODELS`
+  (0 = keep all loaded). (Multi-process already works; this removes
   the process-per-model dance. Note llama.cpp server is also
   one-model-per-process — we deliberately diverge per user req.)
 - **U2 Multi-user serving** 🟡 phase 1 DONE (M24): thread-per-connection,
@@ -228,6 +232,39 @@ Explicit non-goal: **training/fine-tuning** — never in scope (inference
 engine; llama.cpp same). Everything else from the "cannot do" list is
 planned: Gemma/GDN/DeepSeek/MoE modules, Q2_K/Q3_K/IQ-family quants,
 FA2 long-context fixes, multimodal after Decoder v2 hooks (audit2 §3).
+
+## Debt ledger (consolidated 2026-12-25 — every known limitation, nothing untracked)
+
+Open items, each with trigger/next step. Closed items are struck by the
+row updates above; this list is the single place to check "did we forget".
+
+**Engine gaps**
+- FA2-style query-blocked prefill attention (audit2 #1): next CUDA item after graphs decision; long-prompt TTFT 1.3-2× at ≥2K tok.
+- CUDA graphs for decode step (+3-8%): device token/pos buffers + bucketed capture; do after AOT (done) — audit2 §2.4 is the blueprint.
+- ldmatrix/cp.async double-buffered MMA staging (audit2 #3): prefill GEMM headroom 2-3×.
+- MTP-head speculation (audit2 #4): needs fitting draft pair in 4 GiB; research per target model.
+- CPU split decode/prefill thread pools (audit2 #8): pool resize between phases; measure on 1.7B, not 0.5B.
+- THP hugepages: measure dTLB pressure first (perf), then madvise if real (~2%).
+- CPU small-T (<8) Q4_K matmat generic path (quant lane follow-up; T≥8 tiled ✓).
+- Unigram-SPM models: merge-based SPM cannot reproduce Viterbi tokenisation (squeeze + llama.cpp alike); real llama vocabs are BPE-trained — accept.
+- SPM precompiled_charsmap normalisation not applied in convert (identity assumption; exotic-unicode divergence possible) — warn louder or implement when a target model needs it.
+- Rope scaling modes (linear/yarn/llama3) not applied at runtime (converter writes metadata + warns); needed only for long-context-scaled checkpoints.
+- qwen35 pre-type aliased to qwen2 pattern (\p{M} combining-mark approximation, audit2 §2.1/R7).
+- Gemma softcap paths (attn/final) implemented but only synthetic-tested (softcap=None fixture); real Gemma GGUF test pending — HF hub returns 401 from this IP, use mirror/raw when available. Same for Gemma2 arch string (synthetic gemma2 fixture not yet built).
+- Converter: MoE archs, head_dim≠hidden/heads HF dirs, quantised safetensors (AWQ/GPTQ — rejected by decision), tokenizer-less dirs — all loud errors today.
+- Server: `model` routing done; per-model ctx clamped to model context ✓; load failure mid-request returns 400 (no retry/backoff needed single-user).
+- inspect advertises tensor types kernels may reject (audit2 §2.1): add support column when convenient.
+
+**Decided-against (documented, revisit only on trigger)**
+- Continuous batching/PagedAttention (U2 phase 2): trigger = real multi-client use.
+- Training/fine-tuning: never (inference engine).
+- TurboQuant KV now (fork-only upstream; Q4_0 KV flag first when ≥32K contexts matter).
+- AWQ/GPTQ format pivot; EAGLE tree speculation; early-exit/Jacobi for dense models; prompt compression; iGPU tier; PGO/BOLT until kernels freeze; SSD KV tiering until RAM pressure measures.
+
+**Hardware-gated**
+- gpu-unlock trial: BF16 prefill exists to measure it; needs user present + isolated Limine boot entry (prep in ../unlock-prep/).
+- MoE experts-in-RAM + U4 partial offload: after 16 GiB dual-channel upgrade.
+- Multimodal (audit2 §3 sketch: CPU encoder + GPU projector, Gemma-3 first) and looped transformers (§4: design hooks in Decoder v2 only) — build when target checkpoints/use-case exist.
 
 ## Audit-2 merge (2026-12-24, from ../audit2-research/REPORT.md)
 

@@ -226,7 +226,11 @@ enum Expr {
     Bin(&'static str, Box<Expr>, Box<Expr>),
     Not(Box<Expr>),
     Filter(Box<Expr>, String),
-    IsDefined(Box<Expr>, bool), // bool: negated?
+    IsTest(Box<Expr>, &'static str, bool), // test name, negated?
+    Call(String, Vec<(Option<String>, Expr)>),
+    Cond(Box<Expr>, Box<Expr>, Option<Box<Expr>>), // value if cond else alt
+    Slice(Box<Expr>, Option<Box<Expr>>, Option<Box<Expr>>),
+    Method(Box<Expr>, String, Vec<(Option<String>, Expr)>),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -308,12 +312,32 @@ impl EP {
         if self.eat_id("not") { return Ok(Expr::Not(Box::new(self.parse_not()?))); }
         self.parse_cmp()
     }
+    fn parse_cond(&mut self) -> Result<Expr, String> {
+        let first = self.parse_or()?;
+        if self.eat_id("if") {
+            let cond = self.parse_or()?;
+            let els = if self.eat_id("else") { Some(Box::new(self.parse_cond()?)) } else { None };
+            return Ok(Expr::Cond(Box::new(first), Box::new(cond), els));
+        }
+        Ok(first)
+    }
     fn parse_cmp(&mut self) -> Result<Expr, String> {
         let l = self.parse_add()?;
         if self.eat_id("is") {
             let neg = self.eat_id("not");
-            if !self.eat_id("defined") { return Err("expected defined after is".into()); }
-            return Ok(Expr::IsDefined(Box::new(l), neg));
+            let test: &'static str = match self.next() {
+                Some(ETok::Id(s)) => match s.as_str() {
+                    "defined" => "defined", "none" => "none", "string" => "string",
+                    "number" => "number", "false" => "false", "true" => "true",
+                    other => return Err(format!("unsupported test: {other}")),
+                },
+                _ => return Err("expected test name after is".into()),
+            };
+            return Ok(Expr::IsTest(Box::new(l), test, neg));
+        }
+        if self.eat_id("in") {
+            let r = self.parse_add()?;
+            return Ok(Expr::Bin("in", Box::new(l), Box::new(r)));
         }
         for op in ["==", "!=", "<=", ">=", "<", ">"] {
             if self.eat_op(op) {
@@ -343,23 +367,76 @@ impl EP {
         }
         Ok(l)
     }
+    fn parse_call_args(&mut self) -> Result<Vec<(Option<String>, Expr)>, String> {
+        self.pos += 1; // consume (
+        let mut args = Vec::new();
+        if !self.eat_op(")") {
+            loop {
+                let kw = if matches!(self.peek(), Some(ETok::Id(_)))
+                    && matches!(self.toks.get(self.pos + 1), Some(ETok::Op(o)) if o == "=") {
+                    let k = match self.next() { Some(ETok::Id(s)) => s, _ => unreachable!() };
+                    self.next(); // consume =
+                    Some(k)
+                } else { None };
+                let v = self.parse_or()?;
+                args.push((kw, v));
+                if self.eat_op(",") { continue; }
+                if self.eat_op(")") { break; }
+                return Err("expected , or ) in call".into());
+            }
+        }
+        Ok(args)
+    }
     fn parse_postfix(&mut self) -> Result<Expr, String> {
         let mut e = self.parse_primary()?;
         loop {
             if self.eat_op(".") {
                 match self.next() {
-                    Some(ETok::Id(name)) => e = Expr::Attr(Box::new(e), name),
+                    Some(ETok::Id(name)) => {
+                        if matches!(self.peek(), Some(ETok::Op(o)) if o == "(") {
+                            let args = self.parse_call_args()?;
+                            e = Expr::Method(Box::new(e), name, args);
+                        } else {
+                            e = Expr::Attr(Box::new(e), name);
+                        }
+                    }
                     _ => return Err("expected attribute after .".into()),
                 }
             } else if self.eat_op("[") {
-                let idx = self.parse_or()?;
-                if !self.eat_op("]") { return Err("expected ]".into()); }
-                e = Expr::Index(Box::new(e), Box::new(idx));
+                if self.eat_op(":") {
+                    let end = if matches!(self.peek(), Some(ETok::Op(o)) if o == "]") {
+                        None
+                    } else {
+                        Some(Box::new(self.parse_or()?))
+                    };
+                    if self.eat_op(":") { return Err("slice step unsupported".into()); }
+                    if !self.eat_op("]") { return Err("expected ]".into()); }
+                    e = Expr::Slice(Box::new(e), None, end);
+                } else {
+                    let first = self.parse_or()?;
+                    if self.eat_op(":") {
+                        let end = if matches!(self.peek(), Some(ETok::Op(o)) if o == "]") {
+                            None
+                        } else {
+                            Some(Box::new(self.parse_or()?))
+                        };
+                        if self.eat_op(":") { return Err("slice step unsupported".into()); }
+                        if !self.eat_op("]") { return Err("expected ]".into()); }
+                        e = Expr::Slice(Box::new(e), Some(Box::new(first)), end);
+                    } else {
+                        if !self.eat_op("]") { return Err("expected ]".into()); }
+                        e = Expr::Index(Box::new(e), Box::new(first));
+                    }
+                }
             } else if self.eat_op("|") {
                 match self.next() {
                     Some(ETok::Id(f)) => e = Expr::Filter(Box::new(e), f),
                     _ => return Err("expected filter after |".into()),
                 }
+            } else if matches!(self.peek(), Some(ETok::Op(o)) if o == "(") {
+                let Expr::Var(name) = e else { return Err("call on non-name expression".into()) };
+                let args = self.parse_call_args()?;
+                e = Expr::Call(name, args);
             } else { break; }
         }
         Ok(e)
@@ -372,7 +449,7 @@ impl EP {
             Some(ETok::Id(id)) if id == "false" => Ok(Expr::Lit(Val::B(false))),
             Some(ETok::Id(id)) => Ok(Expr::Var(id)),
             Some(ETok::Op(o)) if o == "(" => {
-                let e = self.parse_or()?;
+                let e = self.parse_cond()?;
                 if !self.eat_op(")") { return Err("expected )".into()); }
                 Ok(e)
             }
@@ -383,7 +460,7 @@ impl EP {
 
 fn parse_expr(src: &str) -> Result<Expr, String> {
     let mut p = EP { toks: lex_expr(src)?, pos: 0 };
-    let e = p.parse_or()?;
+    let e = p.parse_cond()?;
     if p.pos != p.toks.len() { return Err(format!("trailing tokens in expr: {src}")) ; }
     Ok(e)
 }
@@ -403,6 +480,31 @@ impl Env {
     fn set_local(&mut self, name: &str, v: Val) {
         if let Some(sc) = self.scopes.last_mut() { sc.insert(name.to_string(), v); }
     }
+    /// `{% set ns.field = v %}`: mutate the existing object where it lives
+    /// (innermost scope containing it), so the change survives loop scopes —
+    /// Jinja namespace() semantics.
+    fn set_attr_path(&mut self, base: &str, path: &[&str], v: Val) {
+        fn set_path(cur: &mut Val, path: &[&str], val: Val) {
+            if path.is_empty() { *cur = val; return; }
+            if !matches!(cur, Val::Obj(_)) { *cur = Val::Obj(Vec::new()); }
+            if let Val::Obj(m) = cur {
+                let first = path[0];
+                if let Some(e) = m.iter_mut().find(|(k, _)| k == first) {
+                    set_path(&mut e.1, &path[1..], val);
+                } else {
+                    let mut nv = Val::U;
+                    set_path(&mut nv, &path[1..], val);
+                    m.push((first.to_string(), nv));
+                }
+            }
+        }
+        for sc in self.scopes.iter_mut().rev() {
+            if let Some(cur) = sc.get_mut(base) { set_path(cur, path, v); return; }
+        }
+        let mut root_val = self.root.field(base);
+        set_path(&mut root_val, path, v);
+        self.scopes[0].insert(base.to_string(), root_val);
+    }
 }
 
 fn eval(e: &Expr, env: &Env) -> Result<Val, String> {
@@ -415,12 +517,143 @@ fn eval(e: &Expr, env: &Env) -> Result<Val, String> {
             let v = eval(base, env)?;
             match f.as_str() {
                 "tojson" => Val::S(crate::json::stringify(&v.to_json())),
+                "length" => match &v {
+                    Val::Arr(a) => Val::I(a.len() as i64),
+                    Val::S(s) => Val::I(s.chars().count() as i64),
+                    Val::Obj(o) => Val::I(o.len() as i64),
+                    _ => return Err("length of unsupported value".into()),
+                },
+                "first" => match &v {
+                    Val::Arr(a) => a.first().cloned().unwrap_or(Val::U),
+                    Val::S(s) => s.chars().next().map(|c| Val::S(c.to_string())).unwrap_or(Val::U),
+                    _ => return Err("first of unsupported value".into()),
+                },
+                "last" => match &v {
+                    Val::Arr(a) => a.last().cloned().unwrap_or(Val::U),
+                    Val::S(s) => s.chars().last().map(|c| Val::S(c.to_string())).unwrap_or(Val::U),
+                    _ => return Err("last of unsupported value".into()),
+                },
                 other => return Err(format!("unsupported filter {other}")),
             }
         }
-        Expr::IsDefined(base, neg) => {
-            let defined = eval(base, env)? != Val::U;
-            Val::B(if *neg { !defined } else { defined })
+        Expr::Call(name, args) => {
+            if name == "namespace" {
+                let mut fields = Vec::new();
+                for (k, v) in args {
+                    match k {
+                        Some(k) => fields.push((k.clone(), eval(v, env)?)),
+                        None => return Err("namespace positional arg unsupported".into()),
+                    }
+                }
+                Val::Obj(fields)
+            } else {
+                return Err(format!("unsupported function {name}"));
+            }
+        }
+        Expr::IsTest(base, test, neg) => {
+            let v = eval(base, env)?;
+            let r = match *test {
+                "defined" => v != Val::U,
+                "none" => v == Val::U,
+                "string" => matches!(v, Val::S(_)),
+                "number" => matches!(v, Val::I(_)),
+                "false" => v == Val::B(false),
+                "true" => v == Val::B(true),
+                other => return Err(format!("unsupported test {other}")),
+            };
+            Val::B(if *neg { !r } else { r })
+        }
+        Expr::Cond(then_e, cond, else_e) => {
+            if eval(cond, env)?.truthy() {
+                eval(then_e, env)?
+            } else {
+                match else_e {
+                    Some(e) => eval(e, env)?,
+                    None => Val::U,
+                }
+            }
+        }
+        Expr::Slice(base, start_e, end_e) => {
+            fn norm_idx(v: &Val, len: i64) -> Result<i64, String> {
+                match v {
+                    Val::I(i) => Ok(if *i < 0 { (len + *i).max(0) } else { (*i).min(len) }),
+                    _ => Err("slice index not a number".into()),
+                }
+            }
+            let base_v = eval(base, env)?;
+            let start_v = match start_e { Some(e) => eval(e, env)?, None => Val::I(0) };
+            match &base_v {
+                Val::S(s) => {
+                    let chars: Vec<char> = s.chars().collect();
+                    let len = chars.len() as i64;
+                    let a = norm_idx(&start_v, len)? as usize;
+                    let b = match end_e {
+                        Some(e) => norm_idx(&eval(e, env)?, len)? as usize,
+                        None => chars.len(),
+                    };
+                    Val::S(chars[a.min(b)..b].iter().collect())
+                }
+                Val::Arr(a0) => {
+                    let len = a0.len() as i64;
+                    let a = norm_idx(&start_v, len)? as usize;
+                    let b = match end_e {
+                        Some(e) => norm_idx(&eval(e, env)?, len)? as usize,
+                        None => a0.len(),
+                    };
+                    Val::Arr(a0[a.min(b)..b].to_vec())
+                }
+                _ => return Err("slice of unsupported value".into()),
+            }
+        }
+        Expr::Method(base, name, args) => {
+            let v = eval(base, env)?;
+            let mut pos_args: Vec<Val> = Vec::new();
+            for (k, a) in args {
+                if k.is_some() { return Err(format!("unsupported kwarg for method {name}")); }
+                pos_args.push(eval(a, env)?);
+            }
+            match (&v, name.as_str()) {
+                (Val::S(s), "split") => {
+                    let sep = match pos_args.first() {
+                        Some(Val::S(x)) if !x.is_empty() => x.clone(),
+                        _ => return Err("split needs non-empty string separator".into()),
+                    };
+                    Val::Arr(s.split(&sep).map(|p| Val::S(p.to_string())).collect())
+                }
+                (Val::S(s), "lstrip") => {
+                    let set: Vec<char> = match pos_args.first() {
+                        Some(Val::S(x)) => x.chars().collect(),
+                        None => vec![' ', '\t', '\n', '\r', '\x0b', '\x0c'],
+                        _ => return Err("lstrip arg not a string".into()),
+                    };
+                    Val::S(s.trim_start_matches(|c: char| set.contains(&c)).to_string())
+                }
+                (Val::S(s), "rstrip") => {
+                    let set: Vec<char> = match pos_args.first() {
+                        Some(Val::S(x)) => x.chars().collect(),
+                        None => vec![' ', '\t', '\n', '\r', '\x0b', '\x0c'],
+                        _ => return Err("rstrip arg not a string".into()),
+                    };
+                    Val::S(s.trim_end_matches(|c: char| set.contains(&c)).to_string())
+                }
+                (Val::S(s), "strip") => {
+                    let set: Vec<char> = match pos_args.first() {
+                        Some(Val::S(x)) => x.chars().collect(),
+                        None => vec![' ', '\t', '\n', '\r', '\x0b', '\x0c'],
+                        _ => return Err("strip arg not a string".into()),
+                    };
+                    Val::S(s.trim_matches(|c: char| set.contains(&c)).to_string())
+                }
+                (Val::S(sep), "join") => {
+                    match pos_args.first() {
+                        Some(Val::Arr(items)) => {
+                            Val::S(items.iter().map(|x| x.out_str()).collect::<Vec<_>>().join(sep))
+                        }
+                        _ => return Err("join needs an array argument".into()),
+                    }
+                }
+                _ => return Err(format!("unsupported method {name}")),
+            }
         }
         Expr::Not(inner) => Val::B(!eval(inner, env)?.truthy()),
         Expr::Bin(op, l, r) => {
@@ -467,6 +700,16 @@ fn eval(e: &Expr, env: &Env) -> Result<Val, String> {
                     (Val::I(x), Val::I(y)) if y != 0 => Val::I(x % y),
                     _ => Val::U,
                 },
+                "in" => {
+                    let (a, b) = (eval(l, env)?, eval(r, env)?);
+                    let found = match (&a, &b) {
+                        (Val::S(needle), Val::S(hay)) => hay.contains(needle.as_str()),
+                        (v, Val::Arr(items)) => items.contains(v),
+                        (Val::S(k), Val::Obj(m)) => m.iter().any(|(key, _)| key == k),
+                        _ => return Err("unsupported operands for in".into()),
+                    };
+                    Val::B(found)
+                }
                 other => return Err(format!("unsupported op {other}")),
             }
         }
@@ -478,7 +721,16 @@ fn render_nodes(nodes: &[Node], env: &mut Env, out: &mut String) -> Result<(), S
         match n {
             Node::Text(t) => out.push_str(t),
             Node::Out(e) => out.push_str(&eval(e, env)?.out_str()),
-            Node::Set(name, e) => { let v = eval(e, env)?; env.set_local(name, v); }
+            Node::Set(name, e) => {
+                let v = eval(e, env)?;
+                match name.split_once('.') {
+                    Some((base, rest)) => {
+                        let path: Vec<&str> = rest.split('.').collect();
+                        env.set_attr_path(base, &path, v);
+                    }
+                    None => env.set_local(name, v),
+                }
+            }
             Node::If(branches, else_body) => {
                 let mut done = false;
                 for (cond, body) in branches {
@@ -597,6 +849,27 @@ mod tests {
         let c = Val::Obj(vec![("todo".into(), Val::Obj(vec![("name".into(), Val::S("f".into()))]))]);
         assert_eq!(render("{{ todo | tojson }}", c).unwrap(), "{\"name\":\"f\"}");
         assert_eq!(render("{% if missing is defined %}y{% else %}n{% endif %}", ctx(vec![])).unwrap(), "n");
+    }
+    #[test]
+    fn namespace_length_setattr() {
+        let tpl = "{% set ns = namespace(found=false, n=messages|length) %}{% for m in messages %}{% if m.role == 'user' %}{% set ns.found = true %}{% endif %}{% endfor %}{{ ns.n }}:{{ ns.found }}:{{ ns.missing }}";
+        let out = render(tpl, ctx(vec![msg("user", "a"), msg("assistant", "b")])).unwrap();
+        assert_eq!(out, "2:True:");
+        // length filter on strings + arithmetic (Qwen3 template shape)
+        let tpl2 = "{{ messages|length - 1 }}:{{ 'abcd'|length }}";
+        assert_eq!(render(tpl2, ctx(vec![msg("user", "a")])).unwrap(), "0:4");
+    }
+    #[test]
+    fn qwen3_template_constructs() {
+        // cond-expr + is-none + slice + in + split/first/last/lstrip/rstrip/strip
+        let c = ctx(vec![msg("user", "x")]);
+        let tpl = "{% set s = '<think>\\nreason\\n</think>\\n\\nanswer' %}{% if '</think>' in s %}{{ (s.split('</think>')|last).lstrip('\\n') }}|{{ (s.split('</think>')|first).rstrip('\\n') }}{% endif %}{{ s[:7] }}{{ s[7:] }}{{ 'y' if missing is not none else 'n' }}{{ 'z' if missing is none }}";
+        let out = render(tpl, c).unwrap();
+        assert_eq!(out, "answer|<think>\nreason<think>\nreason\n</think>\n\nanswernz", "got: {out}");
+        // strip with arg + join
+        let tpl2 = "{{ 'xxhixx'.strip('x') }}:{{ ','.join(words) }}";
+        let c2 = Val::Obj(vec![("words".into(), Val::Arr(vec![Val::S("a".into()), Val::S("b".into())]))]);
+        assert_eq!(render(tpl2, c2).unwrap(), "hi:a,b");
     }
     #[test]
     fn loop_index0_access() {

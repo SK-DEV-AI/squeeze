@@ -42,10 +42,11 @@ Python oracle venv (persistent, survives /tmp wipes): `../tokvenv/bin/python`
 | `tokenizer.rs` | BPE (gpt2/qwen2/llama3 pre-types) + SPM (`llama` GGUF) | `Tokenizer::from_model` (borrowed slices into mmap), `encode`/`encode_spm`/`spm_bpe`, `decode`/`decode_spm`/`decode_seq`, `pretokenize`, `qwen2_pretokenize`, `llama3_pretokenize` |
 | `sample.rs` | Sampler (greedy/temp/top-k/top-p/repeat-penalty, xorshift RNG) | `Sampler::new(temp,top_k,top_p,seed,repeat_penalty)`, `sample`, `sample_penalized`, `argmax` |
 | `json.rs` | minimal JSON parse/stringify/escape | `parse`, `stringify`, `escape` |
-| `chat.rs` | mini-Jinja chat-template renderer | `render`, `build_context`, `Message`, `Val` |
+| `chat.rs` | mini-Jinja chat-template renderer | `render`, `build_context`, `Message`, `Val`, `Env::set_attr_path` (namespace semantics) |
+| `safetensors.rs` | HF safetensors dir → GGUF converter (`squeeze convert`) | `convert_dir`, SPM `.model` protobuf extraction (pieces/scores/types) |
 | `spec.rs` | prompt-lookup drafting + JSON-span guard | `prompt_lookup_draft(seq,pending,max)`, `in_json_span` |
 | `pool.rs` | persistent worker pool + affinity | `pool()`, `Pool::submit`, `thread_count()`, `preferred_cpus()`, `Job::{MatVec,MatMat}` |
-| `server.rs` | HTTP OpenAI server | `Decoder` trait, `generate` (prefix reuse + spec), `run(path,port,ctx,cuda)` |
+| `server.rs` | HTTP OpenAI server (multi-model) | `Decoder` trait, `generate` (prefix reuse + spec, sink->bool for disconnect abort), `Registry::get_or_load` (lazy + LRU), `run(paths,port,ctx,cuda)`, `load_model` |
 | `bench/bench.py` | squeeze vs llama-bench harness | — |
 
 ## Data-layout invariants (get these wrong = garbage output)
@@ -91,6 +92,11 @@ Python oracle venv (persistent, survives /tmp wipes): `../tokvenv/bin/python`
    pad strides (33 floats in scalar tiled GEMM; 17 bf16-pairs in MMA tiles).
 10. Block-reduce helpers that reuse one shared slot must `__syncthreads()` at
     entry — back-to-back max→sum reduces race on the shared slot otherwise.
+13. llama-cli wraps prompts in a default chat template even for raw `-p`
+    prompts (62 tokens for "Hello world" on tiny-llama) — for engine
+    comparisons use our server, a python reference, or the raw completion
+    path, never bare llama-cli output. HF hub downloads 401 from this IP:
+    fetch via raw.githubusercontent/PyPI/mirrors instead.
 12. Q8 KV scales are per-32 over the FLATTENED kv row. For head_dim%32!=0 a
     head spans partial scale blocks — attention must index scales by
     absolute element idx/32 (CPU `kv_dot`/`kv_accum` fast-path only when

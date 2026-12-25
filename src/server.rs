@@ -224,7 +224,7 @@ fn unix_now() -> u64 {
 
 fn json_escape(s: &str) -> String { json::escape(s) }
 
-struct Ctx<'a> {
+struct LoadedModel<'a> {
     model: Box<dyn Decoder + 'a>,
     tok: Tokenizer<'a>,
     template: Option<String>,
@@ -234,7 +234,7 @@ struct Ctx<'a> {
     kv_cap: usize,
 }
 
-impl<'a> Ctx<'a> {
+impl<'a> LoadedModel<'a> {
     fn usage(&self, prompt_tokens: usize, completion_tokens: usize, cached: usize) -> Json {
         Json::Obj(vec![
             ("prompt_tokens".into(), Json::Num(prompt_tokens as f64)),
@@ -275,7 +275,7 @@ fn content_to_string(v: &Json) -> Result<String, String> {
 
 #[allow(clippy::too_many_arguments)]
 fn handle_chat(
-    ctx: &mut Ctx, w: &mut impl Write, body: &Json, stream: bool,
+    ctx: &mut LoadedModel, w: &mut impl Write, body: &Json, stream: bool,
 ) -> Result<(), String> {
     let template = ctx.template.as_deref().ok_or("model has no chat template")?;
     let msgs_json = body.get("messages").and_then(|m| m.as_arr()).ok_or("missing messages array")?;
@@ -298,7 +298,7 @@ fn handle_chat(
 
 #[allow(clippy::too_many_arguments)]
 fn finish_request(
-    ctx: &mut Ctx, w: &mut impl Write, body: &Json, stream: bool,
+    ctx: &mut LoadedModel, w: &mut impl Write, body: &Json, stream: bool,
     prompt_ids: Vec<u32>, is_chat: bool,
 ) -> Result<(), String> {
     let max_tokens = body.get("max_tokens").or_else(|| body.get("max_completion_tokens"))
@@ -408,19 +408,60 @@ fn finish_request(
 /// Lock-free server info: answered without touching generation state, so
 /// /health and /v1/models stay instant while a generation runs.
 struct ServerInfo {
-    model_name: String,
+    model_names: Vec<String>,
 }
 
-pub fn run(model_path: &std::path::Path, port: u16, kv_cap: usize, cuda: bool) -> Result<(), String> {
-    // Intentional process-lifetime leak: connection threads borrow the model
-    // mapping for the whole server lifetime (the process never exits cleanly).
-    let model_file: &'static Model = Box::leak(Box::new(Model::open(model_path).map_err(|e| e.to_string())?));
-    let cfg = ArchConfig::from_model(model_file).map_err(|e| e.to_string())?;
+/// Multi-model registry (U1): models load lazily on first use and stay
+/// resident subject to SQUEEZE_MAX_MODELS LRU eviction (0 = keep all).
+/// All generation serialises on the one registry mutex (single GPU).
+struct Registry {
+    files: std::collections::HashMap<String, &'static Model>,
+    aliases: std::collections::HashMap<String, String>,
+    loaded: std::collections::HashMap<String, LoadedModel<'static>>,
+    lru: Vec<String>,
+    default_name: String,
+    kv_cap_req: usize,
+    cuda: bool,
+    max_loaded: usize,
+}
+
+impl Registry {
+    fn resolve(&self, requested: Option<&str>) -> Result<String, String> {
+        match requested {
+            None => Ok(self.default_name.clone()),
+            Some(r) => self.aliases.get(r).cloned().ok_or_else(|| format!("model not found: {r}")),
+        }
+    }
+    fn get_or_load(&mut self, requested: Option<&str>) -> Result<(&mut LoadedModel<'static>, String), String> {
+        let canonical = self.resolve(requested)?;
+        if !self.loaded.contains_key(&canonical) {
+            let lm = load_model(self.files[&canonical], self.kv_cap_req, self.cuda)?;
+            self.loaded.insert(canonical.clone(), lm);
+            self.lru.push(canonical.clone());
+            if self.max_loaded > 0 {
+                while self.loaded.len() > self.max_loaded {
+                    let Some(victim) = self.lru.iter().find(|n| **n != canonical).cloned() else { break };
+                    self.lru.retain(|n| n != &victim);
+                    self.loaded.remove(&victim);
+                    eprintln!("evicted model {victim} (SQUEEZE_MAX_MODELS={})", self.max_loaded);
+                }
+            }
+        } else {
+            self.lru.retain(|n| n != &canonical);
+            self.lru.push(canonical.clone());
+        }
+        Ok((self.loaded.get_mut(&canonical).unwrap(), canonical))
+    }
+}
+
+fn load_model(model_file: &'static Model, kv_cap_req: usize, cuda: bool) -> Result<LoadedModel<'static>, String> {
+    let cfg = ArchConfig::from_model(model_file)?;
+    let kv_cap = kv_cap_req.min(cfg.context_length as usize).max(1);
     let model_name = model_file.get_str("general.name").unwrap_or(&cfg.arch).to_string();
     let template = model_file.get_str("tokenizer.chat_template").map(|s| s.to_string());
     let tok = Tokenizer::from_model(model_file).map_err(|e| e.to_string())?;
     let is_gemma = matches!(cfg.arch.as_str(), "gemma2" | "gemma3");
-    let qmodel: Box<dyn Decoder + 'static> = if cuda && is_gemma {
+    let decoder: Box<dyn Decoder + 'static> = if cuda && is_gemma {
         Box::new(crate::arch::cuda_gemma::CudaGemma::new(model_file, cfg, kv_cap)?)
     } else if cuda {
         Box::new(crate::arch::cuda_qwen2::CudaQwen2::new(model_file, cfg, kv_cap)?)
@@ -429,14 +470,50 @@ pub fn run(model_path: &std::path::Path, port: u16, kv_cap: usize, cuda: bool) -
     } else {
         Box::new(Qwen2::new(model_file, cfg, kv_cap)?)
     };
-    let ctx = Ctx { model: qmodel, tok, template, history: Vec::new(), history_kv_len: 0, model_name: model_name.clone(), kv_cap };
-    // One generation at a time (single GPU, single KV cache): the mutex
-    // serialises compute, but connections are accepted on their own threads
-    // so health/models and queued clients never block the accept loop.
-    let shared = Arc::new(Mutex::new(ctx));
-    let info = Arc::new(ServerInfo { model_name });
+    eprintln!("loaded model {model_name} (ctx {kv_cap})");
+    Ok(LoadedModel { model: decoder, tok, template, history: Vec::new(), history_kv_len: 0, model_name, kv_cap })
+}
+
+pub fn run(model_paths: &[std::path::PathBuf], port: u16, kv_cap: usize, cuda: bool) -> Result<(), String> {
+    if model_paths.is_empty() { return Err("no model paths given".into()); }
+    // Intentional process-lifetime leaks: connection threads borrow the
+    // model mappings for the whole server lifetime (never exits cleanly).
+    let mut files = std::collections::HashMap::new();
+    let mut aliases = std::collections::HashMap::new();
+    let mut model_names: Vec<String> = Vec::new();
+    for path in model_paths {
+        let model_file: &'static Model = Box::leak(Box::new(
+            Model::open(path).map_err(|e| format!("{}: {e}", path.display()))?));
+        let cfg = ArchConfig::from_model(model_file).map_err(|e| format!("{}: {e}", path.display()))?;
+        let canonical = model_file.get_str("general.name").map(|s| s.to_string())
+            .unwrap_or_else(|| path.file_stem().map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_else(|| cfg.arch.clone()));
+        if files.contains_key(&canonical) {
+            return Err(format!("duplicate model name {canonical} ({})", path.display()));
+        }
+        if let Some(stem) = path.file_stem().map(|s| s.to_string_lossy().into_owned()) {
+            aliases.entry(stem).or_insert_with(|| canonical.clone());
+        }
+        if let Some(fname) = path.file_name().map(|s| s.to_string_lossy().into_owned()) {
+            aliases.entry(fname).or_insert_with(|| canonical.clone());
+        }
+        aliases.insert(canonical.clone(), canonical.clone());
+        files.insert(canonical.clone(), model_file);
+        model_names.push(canonical);
+    }
+    let default_name = model_names[0].clone();
+    let max_loaded: usize = std::env::var("SQUEEZE_MAX_MODELS").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+    let registry = Registry {
+        files, aliases, loaded: std::collections::HashMap::new(), lru: Vec::new(),
+        default_name, kv_cap_req: kv_cap, cuda, max_loaded,
+    };
+    // One generation at a time (single GPU): the registry mutex serialises
+    // compute, but connections run on their own threads so health/models
+    // and queued clients never block the accept loop.
+    let shared = Arc::new(Mutex::new(registry));
+    let info = Arc::new(ServerInfo { model_names });
     let listener = TcpListener::bind(("127.0.0.1", port)).map_err(|e| e.to_string())?;
-    eprintln!("squeeze serving {} on http://127.0.0.1:{port} (ctx {kv_cap})", info.model_name);
+    eprintln!("squeeze serving [{}] on http://127.0.0.1:{port} (ctx {kv_cap})", info.model_names.join(", "));
     for stream in listener.incoming() {
         let mut stream = match stream { Ok(s) => s, Err(_) => continue };
         let shared = shared.clone();
@@ -450,7 +527,7 @@ pub fn run(model_path: &std::path::Path, port: u16, kv_cap: usize, cuda: bool) -
     Ok(())
 }
 
-fn handle_conn(shared: &Mutex<Ctx>, info: &ServerInfo, stream: &mut std::net::TcpStream) -> Result<(), String> {
+fn handle_conn(shared: &Mutex<Registry>, info: &ServerInfo, stream: &mut std::net::TcpStream) -> Result<(), String> {
     let mut reader = BufReader::new(stream.try_clone().map_err(|e| e.to_string())?);
     let mut first = String::new();
     if reader.read_line(&mut first).map_err(|e| e.to_string())? == 0 { return Ok(()); }
@@ -475,17 +552,23 @@ fn handle_conn(shared: &Mutex<Ctx>, info: &ServerInfo, stream: &mut std::net::Tc
     match (method.as_str(), path.as_str()) {
         ("GET", "/health") => write_response(stream, 200, "application/json", "{\"status\":\"ok\"}"),
         ("GET", "/v1/models") => {
-            let body = format!("{{\"object\":\"list\",\"data\":[{{\"id\":{},\"object\":\"model\"}}]}}",
-                json_escape(&info.model_name));
+            let data = info.model_names.iter()
+                .map(|n| format!("{{\"id\":{},\"object\":\"model\"}}", json_escape(n)))
+                .collect::<Vec<_>>().join(",");
+            let body = format!("{{\"object\":\"list\",\"data\":[{data}]}}");
             write_response(stream, 200, "application/json", &body)
         }
         ("POST", "/v1/chat/completions") => {
             let body = json::parse(&body_text).map_err(|e| e.to_string())?;
             let stream_flag = body.get("stream").and_then(|v| v.as_bool()).unwrap_or(false);
-            let mut ctx = shared.lock().unwrap();
-            match handle_chat(&mut ctx, stream, &body, stream_flag) {
-                Ok(()) => Ok(()),
-                Err(e) => err_response(stream, 400, &e),
+            let requested = body.get("model").and_then(|v| v.as_str()).map(|s| s.to_string());
+            let mut reg = shared.lock().unwrap();
+            match reg.get_or_load(requested.as_deref()) {
+                Ok((lm, _)) => match handle_chat(lm, stream, &body, stream_flag) {
+                    Ok(()) => Ok(()),
+                    Err(e) => err_response(stream, 400, &e),
+                },
+                Err(e) => err_response(stream, if e.starts_with("model not found") { 404 } else { 400 }, &e),
             }
         }
         ("POST", "/v1/completions") => {
@@ -496,11 +579,17 @@ fn handle_conn(shared: &Mutex<Ctx>, info: &ServerInfo, stream: &mut std::net::Tc
                 Some(Json::Arr(a)) if a.len() == 1 => a[0].as_str().unwrap_or("").to_string(),
                 _ => return err_response(stream, 400, "missing prompt"),
             };
-            let mut ctx = shared.lock().unwrap();
-            let prompt_ids = ctx.tok.encode(&prompt, true);
-            match finish_request(&mut ctx, stream, &body, stream_flag, prompt_ids, false) {
-                Ok(()) => Ok(()),
-                Err(e) => err_response(stream, 400, &e),
+            let requested = body.get("model").and_then(|v| v.as_str()).map(|s| s.to_string());
+            let mut reg = shared.lock().unwrap();
+            match reg.get_or_load(requested.as_deref()) {
+                Ok((lm, _)) => {
+                    let prompt_ids = lm.tok.encode(&prompt, true);
+                    match finish_request(lm, stream, &body, stream_flag, prompt_ids, false) {
+                        Ok(()) => Ok(()),
+                        Err(e) => err_response(stream, 400, &e),
+                    }
+                }
+                Err(e) => err_response(stream, if e.starts_with("model not found") { 404 } else { 400 }, &e),
             }
         }
         _ => err_response(stream, 404, "not found"),

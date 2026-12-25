@@ -118,12 +118,18 @@ impl<'a> Tokenizer<'a> {
             Some("llama") => TokKind::Spm,
             _ => TokKind::Bpe,
         };
-        let pre = match m.get_str("tokenizer.ggml.pre") {
-            None | Some("gpt2") | Some("gpt-2") => PreType::Gpt2,
-            Some("qwen2") | Some("qwen35") => PreType::Qwen2, // qwen35 differs only in \p{M} letter class
-            Some("llama3") | Some("llama-v3") | Some("llama-bpe") => PreType::Llama3,
-            Some(other) => return Err(crate::gguf::Error::BadValueType(
-                other.bytes().next().unwrap_or(b'?') as u32)),
+        // `pre` only matters for BPE; SPM GGUFs may carry "default" (llama.cpp
+        // ignores pre for SPM) — accept anything for SPM kind.
+        let pre = if kind == TokKind::Spm {
+            PreType::Gpt2
+        } else {
+            match m.get_str("tokenizer.ggml.pre") {
+                None | Some("gpt2") | Some("gpt-2") | Some("default") => PreType::Gpt2,
+                Some("qwen2") | Some("qwen35") => PreType::Qwen2, // qwen35 differs only in \p{M} letter class
+                Some("llama3") | Some("llama-v3") | Some("llama-bpe") => PreType::Llama3,
+                Some(other) => return Err(crate::gguf::Error::BadValueType(
+                    other.bytes().next().unwrap_or(b'?') as u32)),
+            }
         };
         // llama.cpp defaults: SPM and llama3-BPE add BOS unless the file says otherwise.
         let bos_default = kind == TokKind::Spm || pre == PreType::Llama3;

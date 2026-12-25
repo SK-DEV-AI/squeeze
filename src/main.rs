@@ -57,7 +57,6 @@ fn real_main() -> i32 {
             }
         }
         Some("serve") => {
-            let path = args.get(2).unwrap_or_else(|| usage());
             let opt = |name: &str, default: usize| -> usize {
                 args.iter().position(|a| a == name)
                     .and_then(|i| args.get(i + 1)).and_then(|s| s.parse().ok()).unwrap_or(default)
@@ -66,7 +65,19 @@ fn real_main() -> i32 {
             let ctx = opt("--ctx", 4096);
             let cuda = args.iter().any(|a| a == "--cuda")
                 || std::env::var_os("SQUEEZE_CUDA").is_some_and(|v| v != "0");
-            match squeeze::server::run(std::path::Path::new(path), port, ctx, cuda) {
+            // Positional args (skipping flag values) are model paths; several
+            // may be given for multi-model serving (routed by `model` field).
+            let mut paths: Vec<std::path::PathBuf> = Vec::new();
+            let mut i = 2;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--port" | "--ctx" => { i += 2; }
+                    "--cuda" => { i += 1; }
+                    other => { paths.push(std::path::PathBuf::from(other)); i += 1; }
+                }
+            }
+            if paths.is_empty() { usage(); }
+            match squeeze::server::run(&paths, port, ctx, cuda) {
                 Ok(()) => 0,
                 Err(e) => { eprintln!("error: {e}"); 1 }
             }
