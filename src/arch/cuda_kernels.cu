@@ -1535,14 +1535,14 @@ extern "C" __global__ void q35_sigmoid_mul_kernel(float* __restrict__ x, const f
 
 // Partial rotary (decode, single token): rotate first n_rot elems per head.
 extern "C" __global__ void q35_rope_partial_kernel(float* __restrict__ v, int heads, int stride,
-                                                   int n_rot, int pos, float log_base) {
+                                                   int n_rot, int pos,
+                                                   const float* __restrict__ inv_freqs, float attn_factor) {
     int half = n_rot / 2;
     int idx = blockIdx.x * blockDim.x + threadIdx.x;
     if (idx >= heads * half) return;
     int head = idx / half, i = idx % half;
-    float freq = expf(-(2.0f * (float)i / (float)n_rot) * log_base);
-    float ang = (float)pos * freq;
-    float c = cosf(ang), s = sinf(ang);
+    float ang = (float)pos * inv_freqs[i];
+    float c = cosf(ang) * attn_factor, s = sinf(ang) * attn_factor;
     float* base = v + head * stride;
     float a = base[i], b = base[i + half];
     base[i] = a * c - b * s;
@@ -1551,7 +1551,8 @@ extern "C" __global__ void q35_rope_partial_kernel(float* __restrict__ v, int he
 
 // Partial rotary (batched prefill), mirrors rope_batched_kernel indexing.
 extern "C" __global__ void q35_rope_partial_batched_kernel(float* __restrict__ v, int heads, int hd,
-                                                           int n_rot, int pos0, float log_base,
+                                                           int n_rot, int pos0,
+                                                           const float* __restrict__ inv_freqs, float attn_factor,
                                                            int tok_stride, int total_pairs) {
     int half = n_rot / 2;
     int idx = blockIdx.x * blockDim.x + threadIdx.x;
@@ -1560,9 +1561,8 @@ extern "C" __global__ void q35_rope_partial_batched_kernel(float* __restrict__ v
     int rem = idx % (heads * half);
     int head = rem / half, i = rem % half;
     int pos = pos0 + token;
-    float freq = expf(-(2.0f * (float)i / (float)n_rot) * log_base);
-    float ang = (float)pos * freq;
-    float c = cosf(ang), s = sinf(ang);
+    float ang = (float)pos * inv_freqs[i];
+    float c = cosf(ang) * attn_factor, s = sinf(ang) * attn_factor;
     float* base = v + (size_t)token * tok_stride + head * hd;
     float a = base[i], b = base[i + half];
     base[i] = a * c - b * s;

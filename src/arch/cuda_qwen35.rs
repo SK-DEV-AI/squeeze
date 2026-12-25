@@ -54,6 +54,8 @@ pub struct CudaQwen35 {
     _module: Arc<cudarc::driver::CudaModule>,
     stream: Arc<CudaStream>,
     kv_cap: usize,
+    freqs_dev: CudaSlice<f32>,
+    rope_attn: f32,
     // GDN geometry (dk == dv asserted at load, mirrors CPU module).
     hk: usize,
     hv: usize,
@@ -182,6 +184,8 @@ impl CudaQwen35 {
         if n_rot == 0 || n_rot % 2 != 0 || n_rot > hd {
             return Err(format!("qwen35: rope dimension_count {n_rot} invalid for head_dim {hd}"));
         }
+        let (freqs_host, rope_attn) = cfg.rope_freqs(cfg.rope_freq_base, n_rot);
+        let freqs_dev = stream.clone_htod(&freqs_host[..]).map_err(|e| e.to_string())?;
         let mut kv_slot_of_layer = Vec::with_capacity(layers.len());
         let mut gdn_slot_of_layer = Vec::with_capacity(layers.len());
         let mut n_full = 0usize;
@@ -249,7 +253,7 @@ impl CudaQwen35 {
             output, output_bias: idx_opt("output.bias"),
             tensors_dev, ty_cache: m.tensors().iter().map(|t| t.ty).collect(),
             fns, _module: module, stream, kv_cap,
-            hk, hv, dk, dv, key_dim, value_dim, conv_dim, d_conv, n_rot,
+            hk, hv, dk, dv, key_dim, value_dim, conv_dim, d_conv, n_rot, freqs_dev, rope_attn,
             attn_scale: (hd as f32).sqrt().recip(),
             kv_slot_of_layer, gdn_slot_of_layer,
             x: alloc(embd)?, h: alloc(embd)?, tmp: alloc(embd)?,
@@ -462,15 +466,14 @@ impl CudaQwen35 {
                 self.qknorm(f.attn_q_norm, &self.q, heads, hd, q_dim, 1)?;
                 self.qknorm(f.attn_k_norm, &self.k, kv_heads, hd, kv_dim, 1)?;
                 {
-                    let log_base = (self.cfg.rope_base_for(li) as f32).ln();
                     let (pos_i, nr_i) = (pos as i32, self.n_rot as i32);
                     let (h_i, kh_i, hd_i2) = (heads as i32, kv_heads as i32, hd as i32);
                     let pairs = (heads * self.n_rot / 2) as u32;
                     launch!(self, "q35_rope_partial_kernel", ((pairs + BLOCK - 1) / BLOCK, 1, 1), BLOCK, 0,
-                            [&mut self.q, &h_i, &hd_i2, &nr_i, &pos_i, &log_base]);
+                            [&mut self.q, &h_i, &hd_i2, &nr_i, &pos_i, &self.freqs_dev, &self.rope_attn]);
                     let pairs_k = (kv_heads * self.n_rot / 2) as u32;
                     launch!(self, "q35_rope_partial_kernel", ((pairs_k + BLOCK - 1) / BLOCK, 1, 1), BLOCK, 0,
-                            [&mut self.k, &kh_i, &hd_i2, &nr_i, &pos_i, &log_base]);
+                            [&mut self.k, &kh_i, &hd_i2, &nr_i, &pos_i, &self.freqs_dev, &self.rope_attn]);
                 }
                 let slot = self.kv_slot_of_layer[li].unwrap();
                 {
@@ -688,7 +691,6 @@ impl CudaQwen35 {
         }
         for li in 0..self.layers.len() {
             let l = self.layers[li];
-            let log_base = (self.cfg.rope_base_for(li) as f32).ln();
             {
                 let ty = self.ty_of(l.attn_norm) as i32;
                 let ni = embd as i32;
@@ -714,12 +716,12 @@ impl CudaQwen35 {
                     let (pos_i, nr_i) = (start_pos as i32, self.n_rot as i32);
                     let (h_i, hd_i, sq_i) = (heads as i32, hd as i32, q_dim as i32);
                     launch!(self, "q35_rope_partial_batched_kernel", ((pairs + BLOCK - 1) / BLOCK, 1, 1), BLOCK, 0,
-                            [&mut qbuf, &h_i, &hd_i, &nr_i, &pos_i, &log_base, &sq_i, &pairs_i]);
+                            [&mut qbuf, &h_i, &hd_i, &nr_i, &pos_i, &self.freqs_dev, &self.rope_attn, &sq_i, &pairs_i]);
                     let pairs_k = (t_count * kv_heads * self.n_rot / 2) as u32;
                     let pairs_k_i = pairs_k as i32;
                     let (kh_i, sk_i) = (kv_heads as i32, kv_dim as i32);
                     launch!(self, "q35_rope_partial_batched_kernel", ((pairs_k + BLOCK - 1) / BLOCK, 1, 1), BLOCK, 0,
-                            [&mut kbuf, &kh_i, &hd_i, &nr_i, &pos_i, &log_base, &sk_i, &pairs_k_i]);
+                            [&mut kbuf, &kh_i, &hd_i, &nr_i, &pos_i, &self.freqs_dev, &self.rope_attn, &sk_i, &pairs_k_i]);
                 }
                 let slot = self.kv_slot_of_layer[li].unwrap();
                 {
