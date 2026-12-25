@@ -323,6 +323,17 @@ now render HF-identical token ids (verified vs jinja2+tokenizers, 18/18).
 Also merged: safetensors/SPM converter lanes + AOT cubin build (separate
 commits). Full limitation list: STATUS.md "Debt ledger" (consolidated).
 
+## Milestone 27 — FA2 prefill attention + CUDA graphs (2026-12-25)
+
+FA2-style query-blocked prefill attention (16 queries/block, KV tiles
+staged once, online softmax): prefill 749→1058 tok/s @541 tok and
+307→630 @2161 tok on Qwen3-1.7B. Decode-step CUDA graphs (device
+token/pos buffers, capture on token 2, replay from token 3,
+SQUEEZE_NO_GRAPHS=1 escape): +3.9% (1.7B) / +5.8% (0.5B) decode,
+byte-identical greedy output. Real Gemma-3-1B file verified CPU≡GPU.
+Project charter now pinned at top of CODEMAP.md (most-optimised-for-
+this-box, research-first, test matrix, no untracked debt).
+
 ## Next milestones (audit2 sequencing + user requirements U1-U4)
 
 1. Extensibility R1-R4 (layer_kinds enum, explicit head_dim, shared

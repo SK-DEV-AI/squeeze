@@ -43,7 +43,7 @@ Legend: ✅ built+verified · 🟡 partial · ⬜ not built · 🚫 n/a this har
 | 11 | Sampling | ✅ | greedy/temp/top-k/top-p/repeat-penalty (deterministic RNG; penalty via OpenAI body field, epoch-mark O(n)) |
 | 12 | Chat template | 🟡 | mini-Jinja subset (if/for/set/is-tests/tojson/length/first/last/namespace+set-attr/cond-expr/`in`/slice/methods split-lstrip-rstrip-strip-join), HF-identical ids on Qwen2.5 AND Qwen3 templates (verified vs jinja2+tokenizers). Remaining gaps: macros, other filters/tests (selectattr, cycle...), loopcontrols — loud errors, add per template that needs them |
 | 13 | Server | 🟡 | OpenAI-compat HTTP, SSE streaming, prefix-KV reuse; thread-per-connection + lock-free /health+/v1/models + disconnect cancellation (M24); **multi-model serving (U1 done)**: `model`-field routing (canonical name + stem/filename aliases), lazy load, LRU eviction via SQUEEZE_MAX_MODELS, per-model history/KV. Generations serialise on one mutex (one GPU); continuous batching = U2 phase 2, deferred by decision |
-| 14 | CUDA GPU path | 🟡 | decode dp4a GEMV incl. Q4_K (word-trick unpack) 186/81 tok/s; BF16 MMA prefill 2218/749 tok/s (541 tok); GPU Q8_0 KV + online-softmax attn + shared-staged decode attn; GPU≡CPU argmax verified; **AOT cubin build done** (nvcc sm_86 embedded, SQUEEZE_NVRTC=1 fallback verified). Still ⬜: FA2 query-blocked prefill attn, CUDA graphs (+3-8%), ldmatrix/double-buffered GEMM staging (prefill ~18% of 12.86 TFLOPS tensor peak) |
+| 14 | CUDA GPU path | 🟡 | decode dp4a GEMV incl. Q4_K (word-trick unpack) 186/81 tok/s + CUDA graphs (+3.9% 1.7B / +5.8% 0.5B decode, measured); BF16 MMA prefill + **FA2 query-blocked attention** 2218/1058 tok/s (541 tok), 630 tok/s @2161; GPU Q8_0 KV + online/staged attn; AOT cubin (SQUEEZE_NVRTC=1 fallback). Still ⬜: ldmatrix/double-buffered GEMM staging (prefill ~18-25% of 12.86 TFLOPS peak), graphs for Gemma (port in flight), split-KV decode attention ≥8K ctx |
 | 15 | GPU unlock juice | 🟡 prep only | gpu-unlock-2050 trial prepared (`../unlock-prep/`, nothing installed); BF16 tensor unlock helps CUDA prefill only, decode ≈0. nvdriver = VM-only, not planned on bare metal |
 | 16 | MoE / tiering | ⬜ | experts-in-RAM/SSD streaming (Colibri/Strata/Basalt style), partial layer offload. Matters after 16 GiB dual-channel upgrade + MoE arch module |
 | 17 | Arch modules | 🟡 | qwen2 dense ✅; qwen3-dense ✅ verified on Qwen3-1.7B (QK-norm; SWA pattern+clamp+swa-rope ✅); llama arch ✅ via SPM tokenizer (validated vs sentencepiece lib; tiny-llama forward vs NumPy reference); gemma2/gemma3 ✅ CPU+CUDA (verified vs NumPy reference on synthetic gemma3 + GPU parity; real-file test pending HF access). Qwen3.5/3.8 hybrid GatedDeltaNet ⬜, DeepSeek MLA+MoE ⬜, RWKV/Mamba ⬜ |
@@ -239,8 +239,8 @@ Open items, each with trigger/next step. Closed items are struck by the
 row updates above; this list is the single place to check "did we forget".
 
 **Engine gaps**
-- FA2-style query-blocked prefill attention (audit2 #1): next CUDA item after graphs decision; long-prompt TTFT 1.3-2× at ≥2K tok.
-- CUDA graphs for decode step (+3-8%): device token/pos buffers + bucketed capture; do after AOT (done) — audit2 §2.4 is the blueprint.
+- ~~FA2 query-blocked prefill attention~~ DONE (749→1058 tok/s @541, 307→630 @2161 on 1.7B; scores-index race found via real Gemma file and fixed).
+- ~~CUDA graphs decode~~ DONE for CudaQwen2 (+3.9%/+5.8% measured, device token/pos buffers, single graph all positions, SQUEEZE_NO_GRAPHS escape). Gemma port in flight (wt-graphs-gemma).
 - ldmatrix/cp.async double-buffered MMA staging (audit2 #3): prefill GEMM headroom 2-3×.
 - MTP-head speculation (audit2 #4): needs fitting draft pair in 4 GiB; research per target model.
 - CPU split decode/prefill thread pools (audit2 #8): pool resize between phases; measure on 1.7B, not 0.5B.
