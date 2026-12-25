@@ -1034,30 +1034,12 @@ __device__ __forceinline__ void mma_bf16(float* c, const uint32_t* a, const uint
 
 // Block tile BM rows x BN tokens, BK=32. 256 threads = 8 warps (WM x WN).
 // Shared tiles hold bf16 pairs (stride 17 padded vs bank conflicts).
-template <int BM, int BN, int WM, int WN>
-__device__ __forceinline__ void gemm_mma_impl(const uint8_t* __restrict__ w, const float* __restrict__ x,
-                                              float* __restrict__ y, int rows, int cols, int ty,
-                                              int row_bytes, int t_count) {
-    const int MT = (BM / WM) / 16;
-    const int NT = (BN / WN) / 8;
-    __shared__ uint32_t Ws[BM * 17];
-    __shared__ uint32_t Xs[BN * 17];
-    int r0 = blockIdx.x * BM;
-    int t0 = blockIdx.y * BN;
-    int tid = threadIdx.x;
-    int warp = tid / 32, lane = tid % 32;
-    int gid = lane / 4, tig = lane % 4;
-    int warp_m = warp / WN, warp_n = warp % WN;
-    float acc[MT][NT][4];
-    #pragma unroll
-    for (int i = 0; i < MT; ++i)
-        #pragma unroll
-        for (int j = 0; j < NT; ++j)
-            #pragma unroll
-            for (int k = 0; k < 4; ++k) acc[i][j][k] = 0.0f;
-
-    for (int kbase = 0; kbase < cols; kbase += 32) {
-        int cb = kbase / 32;
+template <int BM, int BN>
+__device__ __forceinline__ void gemm_stage_tile(int kb, uint32_t* Ws, uint32_t* Xs,
+                                                const uint8_t* __restrict__ w, const float* __restrict__ x,
+                                                int r0, int t0, int tid, int rows, int cols, int ty,
+                                                int row_bytes, int t_count) {
+        int cb = kb / 32;
         // --- stage weights -> Ws[rr][pair] bf16 ---
         if (ty == 12) {
             for (int idx = tid; idx < BM * 8; idx += 256) {
@@ -1080,8 +1062,8 @@ __device__ __forceinline__ void gemm_mma_impl(const uint8_t* __restrict__ w, con
                     p0 = pack_bf16_pair(v0, v1);
                     p1 = pack_bf16_pair(v2, v3);
                 }
-                Ws[rr * 17 + 2 * kw] = p0;
-                Ws[rr * 17 + 2 * kw + 1] = p1;
+                Ws[rr * 20 + 2 * kw] = p0;
+                Ws[rr * 20 + 2 * kw + 1] = p1;
             }
         } else if (ty == 14) {
             for (int idx = tid; idx < BM * 8; idx += 256) {
@@ -1111,8 +1093,8 @@ __device__ __forceinline__ void gemm_mma_impl(const uint8_t* __restrict__ w, con
                     p0 = pack_bf16_pair(v0, v1);
                     p1 = pack_bf16_pair(v2, v3);
                 }
-                Ws[rr * 17 + 2 * kw] = p0;
-                Ws[rr * 17 + 2 * kw + 1] = p1;
+                Ws[rr * 20 + 2 * kw] = p0;
+                Ws[rr * 20 + 2 * kw + 1] = p1;
             }
         } else {
             for (int idx = tid; idx < BM * 16; idx += 256) {
@@ -1121,11 +1103,11 @@ __device__ __forceinline__ void gemm_mma_impl(const uint8_t* __restrict__ w, con
                 uint32_t p = 0;
                 if (grow < rows) {
                     const uint8_t* row = w + (size_t)grow * row_bytes;
-                    float v0 = dequant_elem(row, ty, kbase + 2 * pr);
-                    float v1 = dequant_elem(row, ty, kbase + 2 * pr + 1);
+                    float v0 = dequant_elem(row, ty, kb + 2 * pr);
+                    float v1 = dequant_elem(row, ty, kb + 2 * pr + 1);
                     p = pack_bf16_pair(v0, v1);
                 }
-                Ws[rr * 17 + pr] = p;
+                Ws[rr * 20 + pr] = p;
             }
         }
         // --- stage activations -> Xs[tt][pair] bf16 ---
@@ -1134,11 +1116,40 @@ __device__ __forceinline__ void gemm_mma_impl(const uint8_t* __restrict__ w, con
             int gt = t0 + tt;
             uint32_t p = 0;
             if (gt < t_count) {
-                const float* xr = x + (size_t)gt * cols + kbase + 2 * pr;
+                const float* xr = x + (size_t)gt * cols + kb + 2 * pr;
                 p = pack_bf16_pair(xr[0], xr[1]);
             }
             Xs[tt * 17 + pr] = p;
         }
+}
+
+template <int BM, int BN, int WM, int WN>
+__device__ __forceinline__ void gemm_mma_impl(const uint8_t* __restrict__ w, const float* __restrict__ x,
+                                              float* __restrict__ y, int rows, int cols, int ty,
+                                              int row_bytes, int t_count) {
+    const int MT = (BM / WM) / 16;
+    const int NT = (BN / WN) / 8;
+    __shared__ uint32_t Ws[BM * 20]; // stride 20 pairs = 80B: ldmatrix row alignment
+    __shared__ uint32_t Xs[BN * 17];
+    int r0 = blockIdx.x * BM;
+    int t0 = blockIdx.y * BN;
+    int tid = threadIdx.x;
+    int warp = tid / 32, lane = tid % 32;
+    int gid = lane / 4, tig = lane % 4;
+    int warp_m = warp / WN, warp_n = warp % WN;
+    float acc[MT][NT][4];
+    #pragma unroll
+    for (int i = 0; i < MT; ++i)
+        #pragma unroll
+        for (int j = 0; j < NT; ++j)
+            #pragma unroll
+            for (int k = 0; k < 4; ++k) acc[i][j][k] = 0.0f;
+
+    // Serial staging (double-buffering measured WORSE on SM86: doubled
+    // shared memory cuts occupancy more than overlap gains — measured
+    // 964 vs ~1058 tok/s @541 tok prefill; kept serial + ldmatrix loads).
+    for (int kbase = 0; kbase < cols; kbase += 32) {
+        gemm_stage_tile<BM, BN>(kbase, &Ws[0], &Xs[0], w, x, r0, t0, tid, rows, cols, ty, row_bytes, t_count);
         __syncthreads();
         #pragma unroll
         for (int kk = 0; kk < 32; kk += 16) {
@@ -1147,10 +1158,17 @@ __device__ __forceinline__ void gemm_mma_impl(const uint8_t* __restrict__ w, con
             for (int mt = 0; mt < MT; ++mt) {
                 int arow = warp_m * (MT * 16) + mt * 16;
                 uint32_t af[4];
-                af[0] = Ws[(arow + gid) * 17 + kp + tig];
-                af[1] = Ws[(arow + gid + 8) * 17 + kp + tig];
-                af[2] = Ws[(arow + gid) * 17 + kp + 4 + tig];
-                af[3] = Ws[(arow + gid + 8) * 17 + kp + 4 + tig];
+                {
+                    // ldmatrix.x4 A-fragment (empirically verified mapping vs
+                    // CPU matmul): addr = base + (lane&7)*80 + rb*640 + cb*16
+                    const uint32_t* aptr = &Ws[arow * 20 + kp];
+                    uint32_t saddr = (uint32_t)__cvta_generic_to_shared(aptr);
+                    int lrow = lane & 7;
+                    int rb = (lane >> 3) & 1, cb = (lane >> 4) & 1;
+                    uint32_t addr = saddr + (uint32_t)(lrow * 80 + rb * 640 + cb * 16);
+                    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                                 : "=r"(af[0]), "=r"(af[1]), "=r"(af[2]), "=r"(af[3]) : "r"(addr));
+                }
                 #pragma unroll
                 for (int nt = 0; nt < NT; ++nt) {
                     int trow = warp_n * (NT * 8) + nt * 8;
