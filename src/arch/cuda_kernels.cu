@@ -73,6 +73,29 @@ __device__ __forceinline__ float dequant_elem(const uint8_t* __restrict__ row, i
             else nib = (q >> 4) | (int)(((qh >> j) & 1u) << 4); // bit i -> element i
             return (ty == 6) ? (float)(nib - 16) * d : (float)nib * d + m;
         }
+        case 10: { // q2_k: 84B block [scales*16][qs*64][d][dmin]; mirrors CPU dequant_q2_k
+            int blk = idx / 256, e = idx % 256;
+            int base = blk * 84;
+            int g = e / 16, l = e % 16;
+            int c = g / 8, j = (g % 8) / 2, half = g % 2;
+            uint8_t sc = row[base + g];
+            int code = (row[base + 16 + c * 32 + half * 16 + l] >> (2 * j)) & 3;
+            return half_at(row, base + 80) * (float)(sc & 0xF) * (float)code
+                 - half_at(row, base + 82) * (float)(sc >> 4);
+        }
+        case 11: { // q3_k: 110B block [hmask*32][qs*64][scales*12][d]; mirrors CPU dequant_q3_k
+            int blk = idx / 256, e = idx % 256;
+            int base = blk * 110;
+            int g = e / 16, l = e % 16;
+            int c = g / 8, j = (g % 8) / 2, half = g % 2;
+            const uint8_t* sb = row + base + 96;
+            int lo = (g < 8) ? (sb[g] & 0xF) : (sb[g - 8] >> 4);
+            int hi = (sb[8 + (g % 4)] >> (2 * (g / 4))) & 3;
+            float dl = half_at(row, base + 108) * (float)(((hi << 4) | lo) - 32);
+            int code = (row[base + 32 + c * 32 + half * 16 + l] >> (2 * j)) & 3;
+            int adj = ((row[base + half * 16 + l] >> (c * 4 + j)) & 1) ? 0 : 4;
+            return dl * (float)(code - adj);
+        }
         case 12: { // q4_k
             int blk = idx / 256, e = idx % 256;
             int base = blk * 144;
