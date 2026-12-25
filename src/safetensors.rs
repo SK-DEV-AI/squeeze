@@ -30,7 +30,25 @@
 //! Split pattern exists do we fall back to the arch family's canonical
 //! pre-tokeniser (qwen2/qwen3 → `qwen2`, llama BPE → `llama-bpe`, matching
 //! llama.cpp `llama-vocab.h` families) — never a vocab-size guess.
-//! SentencePiece `tokenizer.model` checkpoints are rejected loudly.
+//! SentencePiece `tokenizer.model` (llama-1/2 style) dirs without a
+//! `tokenizer.json` are supported via a minimal protobuf wire reader for
+//! `ModelProto` (pieces field 1 {piece=1, score=2, type=3}; trainer_spec
+//! ids unk/bos/eos/pad = fields 40/41/42/43; normalizer_spec
+//! add_dummy_prefix = field 3 — field numbers verified against
+//! `sentencepiece_model_pb2` and the official `sentencepiece_model.proto`).
+//! Piece types map identity to GGUF token_type (both schemas:
+//! NORMAL1 UNKNOWN2 CONTROL3 USER_DEFINED4 UNUSED5 BYTE6 — verified, not
+//! assumed; note llama.cpp's processor-based extraction collapses
+//! USER_DEFINED to NORMAL, we keep the proto value). `tokenizer.ggml.pre`
+//! is omitted for SPM (llama.cpp writes "default" but ignores `pre` for
+//! SPM vocab; squeeze's loader rejects unknown pre values). Absent
+//! trainer_spec id fields take pb2 defaults (unk 0, bos 1, eos 2, pad -1);
+//! explicit -1 means "none". `add_bos_token` = (effective bos_id present)
+//! unless tokenizer_config says otherwise — engines prepend BOS when
+//! encoding with specials, `SentencePieceProcessor.EncodeAsIds` does not,
+//! so round-trips agree modulo BOS. Precompiled normalization charsmaps
+//! are not applied (warned); squeeze/llama.cpp SPM sessions assume the
+//! identity-ish normalization llama models ship.
 
 use crate::json::Json;
 use std::collections::{HashMap, HashSet};
@@ -485,15 +503,21 @@ const TOKEN_USER: i32 = 4;
 const TOKEN_UNUSED: i32 = 5;
 
 struct TokData {
+    /// GGUF `tokenizer.ggml.model`: "gpt2" (BPE) or "llama" (SPM).
+    model_kind: &'static str,
     tokens: Vec<String>,
     merges: Vec<String>,
+    /// SPM merge scores (empty for BPE).
+    scores: Vec<f32>,
     types: Vec<i32>,
     bos: Option<u64>,
     eos: Option<u64>,
     unk: Option<u64>,
     pad: Option<u64>,
     add_bos: Option<bool>,
-    pre: String,
+    add_space_prefix: Option<bool>,
+    /// GGUF `tokenizer.ggml.pre` (None = omit key; SPM path).
+    pre: Option<String>,
     chat_template: Option<String>,
 }
 
@@ -591,18 +615,297 @@ fn special_content(v: Option<&Json>) -> Option<String> {
     }
 }
 
+// ---------------------------------------------------------------------------
+// SentencePiece .model (ModelProto protobuf) extraction
+// ---------------------------------------------------------------------------
+
+fn pb_varint(b: &[u8], pos: &mut usize) -> Result<u64> {
+    let mut v: u64 = 0;
+    let mut shift = 0u32;
+    loop {
+        let byte = *b.get(*pos).ok_or("truncated protobuf varint")?;
+        *pos += 1;
+        if shift >= 64 { return Err("protobuf varint overflow".into()); }
+        v |= ((byte & 0x7f) as u64) << shift;
+        if byte & 0x80 == 0 { return Ok(v); }
+        shift += 7;
+    }
+}
+fn pb_tag(b: &[u8], pos: &mut usize) -> Result<(u32, u32)> {
+    let v = pb_varint(b, pos)?;
+    let field = (v >> 3) as u32;
+    if field == 0 { return Err("protobuf: field number 0".into()); }
+    Ok((field, (v & 7) as u32))
+}
+fn pb_bytes<'a>(b: &'a [u8], pos: &mut usize) -> Result<&'a [u8]> {
+    let len = pb_varint(b, pos)? as usize;
+    let end = pos.checked_add(len).ok_or("protobuf length overflow")?;
+    if end > b.len() { return Err("truncated protobuf length-delimited field".into()); }
+    let s = &b[*pos..end];
+    *pos = end;
+    Ok(s)
+}
+fn pb_skip(b: &[u8], pos: &mut usize, wire: u32) -> Result<()> {
+    match wire {
+        0 => { pb_varint(b, pos)?; }
+        1 => { if *pos + 8 > b.len() { return Err("truncated protobuf 64-bit field".into()); } *pos += 8; }
+        2 => { pb_bytes(b, pos)?; }
+        5 => { if *pos + 4 > b.len() { return Err("truncated protobuf 32-bit field".into()); } *pos += 4; }
+        w => return Err(format!("unsupported protobuf wire type {w}")),
+    }
+    Ok(())
+}
+
+#[derive(Debug)]
+struct SpmProto {
+    pieces: Vec<(String, f32, i32)>,
+    unk_id: Option<i64>, bos_id: Option<i64>, eos_id: Option<i64>, pad_id: Option<i64>,
+    add_dummy_prefix: Option<bool>,
+    has_charsmap: bool,
+}
+
+/// Parse a sentencepiece ModelProto. Field numbers per
+/// `sentencepiece_model.proto`: pieces=1; SentencePiece piece=1(score=2,
+/// type=3); trainer_spec unk/bos/eos/pad ids = 40/41/42/43 (int32);
+/// normalizer_spec add_dummy_prefix=3, precompiled_charsmap=2.
+fn parse_sentencepiece(bytes: &[u8]) -> Result<SpmProto> {
+    let mut out = SpmProto {
+        pieces: Vec::new(), unk_id: None, bos_id: None, eos_id: None, pad_id: None,
+        add_dummy_prefix: None, has_charsmap: false,
+    };
+    let mut pos = 0usize;
+    while pos < bytes.len() {
+        let (field, wire) = pb_tag(bytes, &mut pos)?;
+        match field {
+            1 => {
+                if wire != 2 { return Err(format!("ModelProto.pieces: wire type {wire}, expected 2")); }
+                let msg = pb_bytes(bytes, &mut pos)?;
+                let (piece, score, ty) = parse_sp_piece(msg)?;
+                out.pieces.push((piece, score, ty));
+            }
+            2 => {
+                if wire != 2 { return Err(format!("ModelProto.trainer_spec: wire type {wire}, expected 2")); }
+                let msg = pb_bytes(bytes, &mut pos)?;
+                parse_sp_trainer_spec(msg, &mut out)?;
+            }
+            3 => {
+                if wire != 2 { return Err(format!("ModelProto.normalizer_spec: wire type {wire}, expected 2")); }
+                let msg = pb_bytes(bytes, &mut pos)?;
+                parse_sp_normalizer_spec(msg, &mut out)?;
+            }
+            _ => pb_skip(bytes, &mut pos, wire)?,
+        }
+    }
+    if out.pieces.is_empty() {
+        return Err("tokenizer.model: no pieces found (not a sentencepiece ModelProto?)".into());
+    }
+    Ok(out)
+}
+
+fn parse_sp_piece(msg: &[u8]) -> Result<(String, f32, i32)> {
+    let mut piece: Option<String> = None;
+    let mut score: f32 = 0.0;
+    let mut ty: i64 = 1; // proto default NORMAL
+    let mut pos = 0usize;
+    while pos < msg.len() {
+        let (field, wire) = pb_tag(msg, &mut pos)?;
+        match field {
+            1 => {
+                if wire != 2 { return Err(format!("SentencePiece.piece: wire type {wire}, expected 2")); }
+                let raw = pb_bytes(msg, &mut pos)?;
+                piece = Some(String::from_utf8(raw.to_vec())
+                    .map_err(|_| "SentencePiece.piece is not valid UTF-8")?);
+            }
+            2 => {
+                if wire != 5 { return Err(format!("SentencePiece.score: wire type {wire}, expected 5 (float)")); }
+                if pos + 4 > msg.len() { return Err("truncated SentencePiece.score".into()); }
+                score = f32::from_le_bytes(msg[pos..pos + 4].try_into().unwrap());
+                pos += 4;
+            }
+            3 => {
+                if wire != 0 { return Err(format!("SentencePiece.type: wire type {wire}, expected 0 (enum)")); }
+                ty = pb_varint(msg, &mut pos)? as i64;
+            }
+            _ => pb_skip(msg, &mut pos, wire)?,
+        }
+    }
+    let piece = piece.ok_or("SentencePiece entry missing piece field")?;
+    // Identity map: SPM Type enum == GGUF TokenType numbering (verified
+    // against sentencepiece_model_pb2 and gguf constants.py).
+    let ty = match ty {
+        1..=6 => ty as i32,
+        other => return Err(format!("SentencePiece {piece:?}: unknown piece type {other}")),
+    };
+    Ok((piece, score, ty))
+}
+
+fn parse_sp_trainer_spec(msg: &[u8], out: &mut SpmProto) -> Result<()> {
+    let mut pos = 0usize;
+    while pos < msg.len() {
+        let (field, wire) = pb_tag(msg, &mut pos)?;
+        match field {
+            40 | 41 | 42 | 43 => {
+                if wire != 0 { return Err(format!("TrainerSpec field {field}: wire type {wire}, expected 0")); }
+                let v = pb_varint(msg, &mut pos)? as i64;
+                match field {
+                    40 => out.unk_id = Some(v),
+                    41 => out.bos_id = Some(v),
+                    42 => out.eos_id = Some(v),
+                    _ => out.pad_id = Some(v),
+                }
+            }
+            _ => pb_skip(msg, &mut pos, wire)?,
+        }
+    }
+    Ok(())
+}
+
+fn parse_sp_normalizer_spec(msg: &[u8], out: &mut SpmProto) -> Result<()> {
+    let mut pos = 0usize;
+    while pos < msg.len() {
+        let (field, wire) = pb_tag(msg, &mut pos)?;
+        match field {
+            2 => {
+                if wire != 2 { return Err(format!("NormalizerSpec.precompiled_charsmap: wire type {wire}")); }
+                if !pb_bytes(msg, &mut pos)?.is_empty() { out.has_charsmap = true; }
+            }
+            3 => {
+                if wire != 0 { return Err(format!("NormalizerSpec.add_dummy_prefix: wire type {wire}")); }
+                out.add_dummy_prefix = Some(pb_varint(msg, &mut pos)? != 0);
+            }
+            _ => pb_skip(msg, &mut pos, wire)?,
+        }
+    }
+    Ok(())
+}
+
+/// Effective trainer id with pb2 semantics: explicit value wins (negative
+/// = none), absent field falls back to the pb2 descriptor default.
+fn spm_effective_id(present: Option<i64>, default: i64, n: usize, fallback: Option<u64>) -> Option<u64> {
+    match present {
+        Some(v) => if v >= 0 && (v as usize) < n { Some(v as u64) } else if v < 0 { None } else { fallback },
+        None => if default >= 0 && (default as usize) < n { Some(default as u64) } else { fallback },
+    }
+}
+
+fn load_spm_tokenizer(dir: &Path, cfg: &Json, vocab_size: Option<u64>) -> Result<TokData> {
+    let path = dir.join("tokenizer.model");
+    let bytes = std::fs::read(&path)
+        .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    let proto = parse_sentencepiece(&bytes)
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    if proto.has_charsmap {
+        eprintln!("warning: tokenizer.model carries a precompiled normalization charsmap; \
+                   squeeze/llama.cpp SPM sessions do not apply it (assumes llama-style identity normalization)");
+    }
+    let n_pieces = proto.pieces.len();
+    let target = vocab_size.unwrap_or(n_pieces as u64);
+    if (n_pieces as u64) > target {
+        return Err(format!(
+            "tokenizer.model has {n_pieces} pieces but config vocab_size is {target}: embedding would be too small"));
+    }
+    let mut tokens: Vec<String> = Vec::with_capacity(target as usize);
+    let mut scores: Vec<f32> = Vec::with_capacity(target as usize);
+    let mut types: Vec<i32> = Vec::with_capacity(target as usize);
+    for (piece, score, ty) in &proto.pieces {
+        tokens.push(piece.clone());
+        scores.push(*score);
+        types.push(*ty);
+    }
+    // Pad to config vocab_size like llama.cpp _create_vocab_sentencepiece
+    // (preallocated [PAD{i}] / UNUSED / score -10000).
+    for id in n_pieces..target as usize {
+        tokens.push(format!("[PAD{id}]"));
+        scores.push(-10000.0);
+        types.push(TOKEN_UNUSED);
+    }
+    let tc_path = dir.join("tokenizer_config.json");
+    let tc: Option<Json> = if tc_path.is_file() { Some(json_file(&tc_path)?) } else { None };
+    // Vendor overlay (base.py): added_tokens.json then added_tokens_decoder
+    // replace slots < target, score -1000; special→CONTROL else USER_DEFINED.
+    if let Some(added) = {
+        let p = dir.join("added_tokens.json");
+        if p.is_file() { Some(json_file(&p)?) } else { None }
+    } {
+        if let Json::Obj(m) = &added {
+            for (content, id_json) in m {
+                let Some(id) = id_json.as_u64() else { continue };
+                if (id as usize) >= target as usize {
+                    eprintln!("warning: ignore added token {content:?} id {id}: out of range (max {})", target - 1);
+                    continue;
+                }
+                tokens[id as usize] = content.clone();
+                scores[id as usize] = -1000.0;
+                types[id as usize] = TOKEN_USER;
+            }
+        }
+    }
+    if let Some(decoder) = tc.as_ref().and_then(|c| c.get("added_tokens_decoder")) {
+        if let Json::Obj(m) = decoder {
+            for (id_str, data) in m {
+                let Ok(id) = id_str.parse::<u64>() else { continue };
+                let Some(content) = data.get("content").and_then(|v| v.as_str()) else { continue };
+                if (id as usize) >= target as usize {
+                    eprintln!("warning: ignore added token {content:?} id {id}: out of range (max {})", target - 1);
+                    continue;
+                }
+                let special = data.get("special").and_then(|v| v.as_bool()).unwrap_or(false);
+                if special {
+                    types[id as usize] = TOKEN_CONTROL;
+                    tokens[id as usize] = content.to_string();
+                } else {
+                    types[id as usize] = TOKEN_USER;
+                    tokens[id as usize] = content.replace("\u{2581}", " ");
+                }
+                scores[id as usize] = -1000.0;
+            }
+        }
+    }
+    let id_of: HashMap<&str, u64> = tokens.iter().enumerate()
+        .map(|(i, t)| (t.as_str(), i as u64)).collect();
+    let tc_content = |key: &str| -> Option<u64> {
+        let content = special_content(tc.as_ref().and_then(|c| c.get(key)))?;
+        id_of.get(content.as_str()).copied()
+    };
+    let cfg_id = |key: &str| -> Option<u64> {
+        match cfg.get(key)? {
+            Json::Arr(a) => a.first().and_then(|v| v.as_u64()),
+            v => v.as_u64(),
+        }
+    };
+    let n = n_pieces;
+    let unk = spm_effective_id(proto.unk_id, 0, n, tc_content("unk_token").or_else(|| cfg_id("unk_token_id")));
+    let bos = spm_effective_id(proto.bos_id, 1, n, tc_content("bos_token").or_else(|| cfg_id("bos_token_id")));
+    let eos = spm_effective_id(proto.eos_id, 2, n, tc_content("eos_token").or_else(|| cfg_id("eos_token_id")));
+    let pad = spm_effective_id(proto.pad_id, -1, n, tc_content("pad_token").or_else(|| cfg_id("pad_token_id")));
+    let add_bos = tc.as_ref().and_then(|c| c.get("add_bos_token")).and_then(|v| v.as_bool())
+        .or(Some(bos.is_some()));
+    // pb2 NormalizerSpec.add_dummy_prefix default is true.
+    let add_space_prefix = Some(proto.add_dummy_prefix.unwrap_or(true));
+    let chat_template = tc.as_ref()
+        .and_then(|c| c.get("chat_template")).and_then(|v| v.as_str()).map(|s| s.to_string())
+        .or_else(|| {
+            let p = dir.join("chat_template.jinja");
+            if p.is_file() { std::fs::read_to_string(&p).ok() } else { None }
+        });
+    Ok(TokData {
+        model_kind: "llama",
+        tokens, merges: Vec::new(), scores, types,
+        bos, eos, unk, pad, add_bos, add_space_prefix,
+        pre: None,
+        chat_template,
+    })
+}
+
 fn load_tokenizer(dir: &Path, arch: &str, cfg: &Json, vocab_size: Option<u64>) -> Result<TokData> {
     let tj_path = dir.join("tokenizer.json");
     if !tj_path.is_file() {
         if dir.join("tokenizer.model").is_file() {
-            return Err(format!(
-                "SentencePiece tokenizer ({}): squeeze convert v1 supports BPE tokenizer.json only; \
-                 convert the checkpoint to a fast BPE tokenizer (or a llama.cpp GGUF) first",
-                dir.join("tokenizer.model").display()));
+            return load_spm_tokenizer(dir, cfg, vocab_size);
         }
         return Err(format!(
-            "no tokenizer.json in {}: squeeze convert v1 does not write tokenizer-less GGUFs \
-             (squeeze run/serve need tokenizer.ggml.*); provide a BPE tokenizer.json",
+            "no tokenizer.json or tokenizer.model in {}: squeeze convert does not write tokenizer-less GGUFs \
+             (squeeze run/serve need tokenizer.ggml.*); provide a BPE tokenizer.json or SentencePiece tokenizer.model",
             dir.display()));
     }
     let tok = json_file(&tj_path)?;
@@ -748,8 +1051,10 @@ fn load_tokenizer(dir: &Path, arch: &str, cfg: &Json, vocab_size: Option<u64>) -
         });
 
     Ok(TokData {
-        tokens, merges, types, bos, eos, unk, pad, add_bos,
-        pre: detect_pre(&tok, arch)?,
+        model_kind: "gpt2",
+        tokens, merges, scores: Vec::new(), types, bos, eos, unk, pad, add_bos,
+        add_space_prefix: None,
+        pre: Some(detect_pre(&tok, arch)?),
         chat_template,
     })
 }
@@ -765,6 +1070,7 @@ enum Meta {
     Str(String),
     StrArr(Vec<String>),
     I32Arr(Vec<i32>),
+    F32Arr(Vec<f32>),
 }
 
 fn w_str(w: &mut impl Write, s: &str) -> Result<()> {
@@ -1023,11 +1329,21 @@ pub fn convert(hf_dir: &Path, out_path: &Path) -> Result<Report> {
         "" => {}
         other => eprintln!("warning: unknown rope_type {other:?}: no scaling metadata written"),
     }
-    meta.push(("tokenizer.ggml.model".into(), Meta::Str("gpt2".into())));
-    meta.push(("tokenizer.ggml.pre".into(), Meta::Str(tok.pre.clone())));
+    meta.push(("tokenizer.ggml.model".into(), Meta::Str(tok.model_kind.into())));
+    if let Some(pre) = &tok.pre {
+        meta.push(("tokenizer.ggml.pre".into(), Meta::Str(pre.clone())));
+    }
     meta.push(("tokenizer.ggml.tokens".into(), Meta::StrArr(tok.tokens.clone())));
-    meta.push(("tokenizer.ggml.merges".into(), Meta::StrArr(tok.merges.clone())));
+    if tok.model_kind == "gpt2" {
+        meta.push(("tokenizer.ggml.merges".into(), Meta::StrArr(tok.merges.clone())));
+    }
+    if !tok.scores.is_empty() {
+        meta.push(("tokenizer.ggml.scores".into(), Meta::F32Arr(tok.scores.clone())));
+    }
     meta.push(("tokenizer.ggml.token_type".into(), Meta::I32Arr(tok.types.clone())));
+    if let Some(b) = tok.add_space_prefix {
+        meta.push(("tokenizer.ggml.add_space_prefix".into(), Meta::Bool(b)));
+    }
     if let Some(b) = tok.bos { meta.push(("tokenizer.ggml.bos_token_id".into(), Meta::U32(b as u32))); }
     if let Some(e) = tok.eos { meta.push(("tokenizer.ggml.eos_token_id".into(), Meta::U32(e as u32))); }
     if let Some(u) = tok.unk { meta.push(("tokenizer.ggml.unknown_token_id".into(), Meta::U32(u as u32))); }
@@ -1121,6 +1437,12 @@ pub fn convert(hf_dir: &Path, out_path: &Path) -> Result<Report> {
             Meta::I32Arr(a) => {
                 put(&mut w, &9u32.to_le_bytes())?;
                 put(&mut w, &5u32.to_le_bytes())?;
+                put(&mut w, &(a.len() as u64).to_le_bytes())?;
+                for x in a { put(&mut w, &x.to_le_bytes())?; }
+            }
+            Meta::F32Arr(a) => {
+                put(&mut w, &9u32.to_le_bytes())?;
+                put(&mut w, &6u32.to_le_bytes())?;
                 put(&mut w, &(a.len() as u64).to_le_bytes())?;
                 for x in a { put(&mut w, &x.to_le_bytes())?; }
             }
@@ -1352,5 +1674,105 @@ mod tests {
         let llama = r#"{"pre_tokenizer":{"type":"Sequence","pretokenizers":[{"type":"Split","pattern":{"Regex":"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?\\p{L}+|\\p{N}{1,3}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+"}}]}}"#;
         let v: Json = crate::json::parse(llama).unwrap();
         assert_eq!(detect_pre(&v, "llama").unwrap(), "llama-bpe");
+    }
+
+    // ---- sentencepiece proto helpers (test-side encoders) ----
+    fn enc_varint(mut v: u64) -> Vec<u8> {
+        let mut out = Vec::new();
+        loop {
+            let byte = (v & 0x7f) as u8;
+            v >>= 7;
+            if v == 0 { out.push(byte); break; }
+            out.push(byte | 0x80);
+        }
+        out
+    }
+    fn fld_bytes(field: u64, data: &[u8]) -> Vec<u8> {
+        let mut o = enc_varint((field << 3) | 2);
+        o.extend(enc_varint(data.len() as u64));
+        o.extend_from_slice(data);
+        o
+    }
+    fn fld_varint(field: u64, v: u64) -> Vec<u8> {
+        let mut o = enc_varint(field << 3);
+        o.extend(enc_varint(v));
+        o
+    }
+    fn fld_f32(field: u64, x: f32) -> Vec<u8> {
+        let mut o = enc_varint((field << 3) | 5);
+        o.extend(x.to_le_bytes());
+        o
+    }
+    fn piece_msg(piece: &str, score: f32, ty: u64) -> Vec<u8> {
+        let mut m = fld_bytes(1, piece.as_bytes());
+        m.extend(fld_f32(2, score));
+        m.extend(fld_varint(3, ty));
+        m
+    }
+
+    #[test]
+    fn spm_proto_parses_pieces_and_specs() {
+        let mut model = Vec::new();
+        model.extend(fld_bytes(1, &piece_msg("<unk>", 0.0, 2)));
+        model.extend(fld_bytes(1, &piece_msg("<s>", 0.0, 3)));
+        model.extend(fld_bytes(1, &piece_msg("\u{2581}hello", -2.5, 1)));
+        model.extend(fld_bytes(1, &piece_msg("<0x41>", 0.0, 6)));
+        model.extend(fld_bytes(1, &piece_msg("<mask>", -1.0, 4)));
+        let mut ts = fld_varint(41, 1); // bos_id
+        ts.extend(fld_varint(43, u64::MAX)); // pad_id = -1 (10-byte varint)
+        model.extend(fld_bytes(2, &ts));
+        model.extend(fld_bytes(3, &fld_varint(3, 0))); // add_dummy_prefix=false
+        let p = parse_sentencepiece(&model).unwrap();
+        assert_eq!(p.pieces.len(), 5);
+        assert_eq!(p.pieces[0], ("<unk>".into(), 0.0, 2));
+        assert_eq!(p.pieces[2].0, "\u{2581}hello");
+        assert_eq!(p.pieces[2].1, -2.5);
+        assert_eq!(p.pieces[2].2, TOKEN_NORMAL);
+        assert_eq!(p.pieces[3].2, 6); // BYTE identity
+        assert_eq!(p.pieces[4].2, TOKEN_USER); // USER_DEFINED preserved
+        assert_eq!(p.bos_id, Some(1));
+        assert_eq!(p.pad_id, Some(-1));
+        assert_eq!(p.eos_id, None); // absent -> pb2 default applies downstream
+        assert_eq!(p.add_dummy_prefix, Some(false));
+        assert!(!p.has_charsmap);
+    }
+
+    #[test]
+    fn spm_proto_rejects_malformed() {
+        // Truncated piece submessage.
+        let mut model = fld_bytes(1, &piece_msg("abc", 0.0, 1));
+        model.truncate(model.len() - 2);
+        assert!(parse_sentencepiece(&model).is_err());
+        // Unknown piece type.
+        let bad = fld_bytes(1, &piece_msg("x", 0.0, 9));
+        assert!(parse_sentencepiece(&bad).unwrap_err().contains("unknown piece type"));
+        // Unknown wire type (6).
+        let bad_wire = enc_varint((9 << 3) | 6);
+        assert!(parse_sentencepiece(&bad_wire).unwrap_err().contains("wire type"));
+        // No pieces.
+        assert!(parse_sentencepiece(&fld_varint(9, 1)).is_err());
+        // Missing piece string.
+        let no_piece = fld_bytes(1, &fld_f32(2, 1.0));
+        assert!(parse_sentencepiece(&no_piece).is_err());
+        // Invalid UTF-8 piece.
+        let mut m = fld_bytes(1, &[0xff, 0xfe]);
+        m.extend(fld_varint(3, 1));
+        assert!(parse_sentencepiece(&fld_bytes(1, &m)).is_err());
+    }
+
+    #[test]
+    fn spm_effective_id_pb2_defaults() {
+        // Absent -> pb2 defaults (unk0 bos1 eos2 pad-1).
+        assert_eq!(spm_effective_id(None, 0, 5, None), Some(0));
+        assert_eq!(spm_effective_id(None, 1, 5, None), Some(1));
+        assert_eq!(spm_effective_id(None, -1, 5, None), None);
+        // Explicit -1 -> none, no fallback.
+        assert_eq!(spm_effective_id(Some(-1), 1, 5, Some(9)), None);
+        // Explicit valid wins; out-of-range falls back.
+        assert_eq!(spm_effective_id(Some(3), 1, 5, None), Some(3));
+        assert_eq!(spm_effective_id(Some(99), 1, 5, Some(2)), Some(2));
+        // Default out of range (tiny vocab) -> fallback/None.
+        assert_eq!(spm_effective_id(None, 2, 2, Some(1)), Some(1));
+        assert_eq!(spm_effective_id(None, 2, 2, None), None);
     }
 }
