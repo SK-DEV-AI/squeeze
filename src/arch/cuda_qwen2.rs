@@ -13,13 +13,7 @@ type Res<T> = Result<T, String>;
 const SRC: &str = include_str!("cuda_kernels.cu");
 const BLOCK: u32 = 256;
 
-#[derive(Clone, Copy)]
-struct LayerIdx {
-    attn_norm: usize, attn_q: usize, attn_q_b: Option<usize>,
-    attn_q_norm: Option<usize>, attn_k_norm: Option<usize>,
-    attn_k: usize, attn_k_b: Option<usize>, attn_v: usize, attn_v_b: Option<usize>,
-    attn_out: usize, ffn_norm: usize, ffn_gate: usize, ffn_up: usize, ffn_down: usize,
-}
+type LayerIdx = crate::config::LayerTensors;
 
 pub struct CudaQwen2 {
     cfg: ArchConfig,
@@ -95,22 +89,7 @@ impl CudaQwen2 {
         let tok_embd = idx("token_embd.weight")?;
         let vocab = m.tensors()[tok_embd].dims[1] as usize;
         let output = idx_opt("output.weight").unwrap_or(tok_embd);
-        let mut layers = Vec::with_capacity(cfg.block_count as usize);
-        for i in 0..cfg.block_count {
-            let p = |s: &str| format!("blk.{i}.{s}");
-            layers.push(LayerIdx {
-                attn_norm: idx(&p("attn_norm.weight"))?,
-                attn_q: idx(&p("attn_q.weight"))?, attn_q_b: idx_opt(&p("attn_q.bias")),
-                attn_q_norm: idx_opt(&p("attn_q_norm.weight")), attn_k_norm: idx_opt(&p("attn_k_norm.weight")),
-                attn_k: idx(&p("attn_k.weight"))?, attn_k_b: idx_opt(&p("attn_k.bias")),
-                attn_v: idx(&p("attn_v.weight"))?, attn_v_b: idx_opt(&p("attn_v.bias")),
-                attn_out: idx(&p("attn_output.weight"))?,
-                ffn_norm: idx(&p("ffn_norm.weight"))?,
-                ffn_gate: idx(&p("ffn_gate.weight"))?,
-                ffn_up: idx(&p("ffn_up.weight"))?,
-                ffn_down: idx(&p("ffn_down.weight"))?,
-            });
-        }
+        let layers = crate::config::resolve_layers(m, cfg.block_count)?;
         let embd = cfg.embedding_length as usize;
         let ff = cfg.feed_forward_length as usize;
         let kv_dim = (cfg.head_count_kv * cfg.head_dim()) as usize;
@@ -348,9 +327,10 @@ impl CudaQwen2 {
                 let vs = self.kv_v_scales.slice(soff..soff + self.kv_cap * (kv_dim / 32));
                 let aname = if hd == 128 { "attn_kernel_q8s128" } else { "attn_kernel_q8" };
                 let swin = self.cfg.layer_window(li).map(|w| w as i32).unwrap_or(0);
+                let softcap0 = 0.0f32;
                 launch!(self, aname, (heads as u32, 1, 1), 128, 0,
                         [&self.q, &kk, &ks, &vv, &vs, &mut self.attn,
-                         &pos_i, &hd_i, &group, &kvd_i, &cap_i, &scale, &swin]);
+                         &pos_i, &hd_i, &group, &kvd_i, &cap_i, &scale, &swin, &softcap0]);
             }
             self.gemv(l_out, &self.attn, &self.tmp, embd, embd)?;
             self.add_inplace(&self.x, &self.tmp, embd)?;
@@ -479,8 +459,9 @@ impl CudaQwen2 {
                 // (staged variant re-loads KV tiles per (head,token) block).
                 let aname = "attn_batched_kernel_q8";
                 let swin = self.cfg.layer_window(li).map(|w| w as i32).unwrap_or(0);
+                let softcap0 = 0.0f32;
                 launch!(self, aname, (heads as u32, t_count as u32, 1), 128, 0,
-                        [&qbuf, &kk, &ks, &vv, &vs, &mut abuf, &pos_i, &hd_i, &group, &kvd_i, &cap_i, &scale, &embd_i, &swin]);
+                        [&qbuf, &kk, &ks, &vv, &vs, &mut abuf, &pos_i, &hd_i, &group, &kvd_i, &cap_i, &scale, &embd_i, &swin, &softcap0]);
             }
             self.gemm_batched(l.attn_out, &abuf, &hbuf, embd, embd, t_count)?;
             self.add_inplace(&xbuf, &hbuf, t_count * embd)?;

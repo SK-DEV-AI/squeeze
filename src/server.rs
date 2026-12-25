@@ -7,6 +7,7 @@
 //! request resumes from the longest common token prefix (KV already cached),
 //! which is the single-user agent-turn optimisation (histories resend whole).
 
+use crate::arch::gemma::Gemma;
 use crate::arch::qwen2::Qwen2;
 use crate::chat::{self, Message};
 use crate::config::ArchConfig;
@@ -46,6 +47,32 @@ impl<'m> Decoder for Qwen2<'m> {
     }
     fn forward_token(&mut self, id: u32, pos: usize) -> Result<Vec<f32>, String> {
         Ok(Qwen2::forward_token(self, id, pos)?.to_vec())
+    }
+}
+
+impl<'m> Decoder for Gemma<'m> {
+    fn vocab(&self) -> usize { self.vocab() }
+    fn forward_prompt(&mut self, ids: &[u32], start_pos: usize) -> Result<Vec<f32>, String> {
+        Ok(Gemma::forward_prompt(self, ids, start_pos)?.to_vec())
+    }
+    fn forward_prompt_all(&mut self, ids: &[u32], start_pos: usize) -> Result<Vec<f32>, String> {
+        Gemma::forward_prompt_all(self, ids, start_pos)
+    }
+    fn forward_token(&mut self, id: u32, pos: usize) -> Result<Vec<f32>, String> {
+        Ok(Gemma::forward_token(self, id, pos)?.to_vec())
+    }
+}
+
+impl Decoder for crate::arch::cuda_gemma::CudaGemma {
+    fn vocab(&self) -> usize { self.vocab() }
+    fn forward_prompt(&mut self, ids: &[u32], start_pos: usize) -> Result<Vec<f32>, String> {
+        self.forward_prompt_cuda(ids, start_pos)
+    }
+    fn forward_prompt_all(&mut self, ids: &[u32], start_pos: usize) -> Result<Vec<f32>, String> {
+        self.forward_prompt_cuda_all(ids, start_pos)
+    }
+    fn forward_token(&mut self, id: u32, pos: usize) -> Result<Vec<f32>, String> {
+        self.forward_token(id, pos)
     }
 }
 
@@ -392,8 +419,13 @@ pub fn run(model_path: &std::path::Path, port: u16, kv_cap: usize, cuda: bool) -
     let model_name = model_file.get_str("general.name").unwrap_or(&cfg.arch).to_string();
     let template = model_file.get_str("tokenizer.chat_template").map(|s| s.to_string());
     let tok = Tokenizer::from_model(model_file).map_err(|e| e.to_string())?;
-    let qmodel: Box<dyn Decoder + 'static> = if cuda {
+    let is_gemma = matches!(cfg.arch.as_str(), "gemma2" | "gemma3");
+    let qmodel: Box<dyn Decoder + 'static> = if cuda && is_gemma {
+        Box::new(crate::arch::cuda_gemma::CudaGemma::new(model_file, cfg, kv_cap)?)
+    } else if cuda {
         Box::new(crate::arch::cuda_qwen2::CudaQwen2::new(model_file, cfg, kv_cap)?)
+    } else if is_gemma {
+        Box::new(Gemma::new(model_file, cfg, kv_cap)?)
     } else {
         Box::new(Qwen2::new(model_file, cfg, kv_cap)?)
     };

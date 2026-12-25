@@ -214,6 +214,16 @@ extern "C" __global__ void silu_mul_kernel(const float* __restrict__ g, const fl
         out[i] = (gv / (1.0f + expf(-gv))) * u[i];
     }
 }
+extern "C" __global__ void gelu_mul_kernel(const float* __restrict__ g, const float* __restrict__ u,
+                                           float* __restrict__ out, int n) {
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x) {
+        float gv = g[i];
+        out[i] = (0.5f * gv * (1.0f + erff(gv * 0.7071067811865476f))) * u[i];
+    }
+}
+extern "C" __global__ void mul_scalar_kernel(float* __restrict__ x, float s, int n) {
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x) x[i] *= s;
+}
 extern "C" __global__ void copy_f32_kernel(const float* __restrict__ src, float* __restrict__ dst, int n) {
     for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x) dst[i] = src[i];
 }
@@ -304,7 +314,7 @@ extern "C" __global__ void quantize_q8_batched_kernel(const float* __restrict__ 
 extern "C" __global__ void attn_kernel_q8(const float* __restrict__ q, const int8_t* __restrict__ kc,
                                           const float* __restrict__ ks, const int8_t* __restrict__ vc,
                                           const float* __restrict__ vs, float* __restrict__ out,
-                                          int pos, int hd, int group, int kv_dim, int cap, float scale, int swa_window) {
+                                          int pos, int hd, int group, int kv_dim, int cap, float scale, int swa_window, float softcap) {
     __shared__ float scores[128];
     __shared__ float red[4];
     int head = blockIdx.x;
@@ -326,7 +336,7 @@ extern "C" __global__ void attn_kernel_q8(const float* __restrict__ q, const int
             // element-indexed scale: correct also for head_dim % 32 != 0
             #pragma unroll 8
             for (int j = 0; j < hd; ++j) s += qh[j] * (float)krow[j] * ksc[(kvh + j) / 32];
-            scores[tid] = s * scale;
+            { float ss = s * scale; scores[tid] = (softcap > 0.0f) ? softcap * tanhf(ss / softcap) : ss; }
         } else {
             scores[tid] = -1e30f;
         }
@@ -361,7 +371,7 @@ extern "C" __global__ void attn_kernel_q8(const float* __restrict__ q, const int
 extern "C" __global__ void attn_batched_kernel_q8(const float* __restrict__ q, const int8_t* __restrict__ kc,
                                                   const float* __restrict__ ks, const int8_t* __restrict__ vc,
                                                   const float* __restrict__ vs, float* __restrict__ out,
-                                                  int pos0, int hd, int group, int kv_dim, int cap, float scale, int embd, int swa_window) {
+                                                  int pos0, int hd, int group, int kv_dim, int cap, float scale, int embd, int swa_window, float softcap) {
     __shared__ float scores[128];
     __shared__ float red[4];
     int head = blockIdx.x;
@@ -394,7 +404,7 @@ extern "C" __global__ void attn_batched_kernel_q8(const float* __restrict__ q, c
                 #pragma unroll 8
                 for (int j = 0; j < hd; ++j) s += qh[j] * (float)krow[j] * ksc[(kvh + j) / 32];
             }
-            scores[tid] = s * scale;
+            { float ss = s * scale; scores[tid] = (softcap > 0.0f) ? softcap * tanhf(ss / softcap) : ss; }
         } else {
             scores[tid] = -1e30f;
         }
@@ -440,7 +450,7 @@ template <int HD>
 __device__ __forceinline__ void attn_q8_staged_impl(
         const float* __restrict__ qh, const int8_t* __restrict__ kc, const float* __restrict__ ks,
         const int8_t* __restrict__ vc, const float* __restrict__ vs, float* __restrict__ outh,
-        int pos, int group_head_offset, int kv_dim, float scale, int swa_window) {
+        int pos, int group_head_offset, int kv_dim, float scale, int swa_window, float softcap) {
     __shared__ uint8_t tile[128][HD + 4];
     __shared__ float sct[128][HD / 32];
     __shared__ float scores[128];
@@ -476,7 +486,7 @@ __device__ __forceinline__ void attn_q8_staged_impl(
                     #pragma unroll
                     for (int j = 0; j < 32; ++j) s += qh[c * 32 + j] * (float)(int8_t)tile[tid][c * 32 + j] * sc;
                 }
-                scores[tid] = s * scale;
+                { float ss = s * scale; scores[tid] = (softcap > 0.0f) ? softcap * tanhf(ss / softcap) : ss; }
             } else {
                 scores[tid] = -1e30f;
             }
@@ -521,9 +531,9 @@ __device__ __forceinline__ void attn_q8_staged_impl(
 extern "C" __global__ void attn_kernel_q8s128(const float* __restrict__ q, const int8_t* __restrict__ kc,
                                               const float* __restrict__ ks, const int8_t* __restrict__ vc,
                                               const float* __restrict__ vs, float* __restrict__ out,
-                                              int pos, int hd, int group, int kv_dim, int cap, float scale, int swa_window) {
+                                              int pos, int hd, int group, int kv_dim, int cap, float scale, int swa_window, float softcap) {
     int head = blockIdx.x;
-    attn_q8_staged_impl<128>(q + head * hd, kc, ks, vc, vs, out + head * hd, pos, (head / group) * hd, kv_dim, scale, swa_window);
+    attn_q8_staged_impl<128>(q + head * hd, kc, ks, vc, vs, out + head * hd, pos, (head / group) * hd, kv_dim, scale, swa_window, softcap);
     (void)cap;
 }
 // Warp-per-row int8 GEMV for q8_0/q5_0/q4_0 with Q8_0 activations (__dp4a).

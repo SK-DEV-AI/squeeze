@@ -9,13 +9,7 @@ use crate::config::ArchConfig;
 use crate::gguf::{Model, TensorInfo};
 use crate::quant;
 
-#[derive(Clone, Copy)]
-struct Layer {
-    attn_norm: usize, attn_q: usize, attn_q_b: Option<usize>,
-    attn_q_norm: Option<usize>, attn_k_norm: Option<usize>,
-    attn_k: usize, attn_k_b: Option<usize>, attn_v: usize, attn_v_b: Option<usize>,
-    attn_out: usize, ffn_norm: usize, ffn_gate: usize, ffn_up: usize, ffn_down: usize,
-}
+type Layer = crate::config::LayerTensors;
 
 pub struct Qwen2<'m> {
     m: &'m Model,
@@ -41,7 +35,7 @@ pub struct Qwen2<'m> {
 
 type Res<T> = Result<T, String>;
 
-fn do_matvec(m: &Model, ti: usize, x: &[f32], dst: &mut [f32], ws: &mut quant::Workspace) -> Res<()> {
+pub(crate) fn do_matvec(m: &Model, ti: usize, x: &[f32], dst: &mut [f32], ws: &mut quant::Workspace) -> Res<()> {
     let t: &TensorInfo = &m.tensors()[ti];
     let cols = t.dims[0] as usize;
     let rows = if t.n_dims > 1 { t.dims[1] as usize } else { 1 };
@@ -49,7 +43,7 @@ fn do_matvec(m: &Model, ti: usize, x: &[f32], dst: &mut [f32], ws: &mut quant::W
         .map_err(|e| format!("matvec {}: {e}", t.name))
 }
 
-fn do_matmat(m: &Model, ti: usize, x: &[f32], t_count: usize, dst: &mut [f32],
+pub(crate) fn do_matmat(m: &Model, ti: usize, x: &[f32], t_count: usize, dst: &mut [f32],
              ws: &mut quant::Workspace) -> Res<()> {
     let t: &TensorInfo = &m.tensors()[ti];
     let cols = t.dims[0] as usize;
@@ -58,14 +52,14 @@ fn do_matmat(m: &Model, ti: usize, x: &[f32], t_count: usize, dst: &mut [f32],
         .map_err(|e| format!("matmat {}: {e}", t.name))
 }
 
-fn do_add_bias(m: &Model, ti: Option<usize>, dst: &mut [f32], scratch: &mut [f32]) -> Res<()> {
+pub(crate) fn do_add_bias(m: &Model, ti: Option<usize>, dst: &mut [f32], scratch: &mut [f32]) -> Res<()> {
     let Some(ti) = ti else { return Ok(()) };
     let t = &m.tensors()[ti];
     quant::add_dequantized(t.ty, m.tensor_bytes(t), dst, scratch)
         .map_err(|e| format!("bias {}: {e}", t.name))
 }
 
-fn do_rmsnorm(m: &Model, ti: usize, eps: f32, x: &[f32], dst: &mut [f32], w: &mut [f32]) -> Res<()> {
+pub(crate) fn do_rmsnorm(m: &Model, ti: usize, eps: f32, x: &[f32], dst: &mut [f32], w: &mut [f32]) -> Res<()> {
     let t = &m.tensors()[ti];
     quant::dequant_row(t.ty, m.tensor_bytes(t), &mut w[..x.len()])
         .map_err(|e| format!("norm {}: {e}", t.name))?;
@@ -85,22 +79,7 @@ impl<'m> Qwen2<'m> {
         let tok_embd = idx("token_embd.weight")?;
         let vocab = m.tensors()[tok_embd].dims[1] as usize;
         let output = idx_opt("output.weight").unwrap_or(tok_embd);
-        let mut layers = Vec::with_capacity(cfg.block_count as usize);
-        for i in 0..cfg.block_count {
-            let p = |s: &str| format!("blk.{i}.{s}");
-            layers.push(Layer {
-                attn_norm: idx(&p("attn_norm.weight"))?,
-                attn_q: idx(&p("attn_q.weight"))?, attn_q_b: idx_opt(&p("attn_q.bias")),
-                attn_q_norm: idx_opt(&p("attn_q_norm.weight")), attn_k_norm: idx_opt(&p("attn_k_norm.weight")),
-                attn_k: idx(&p("attn_k.weight"))?, attn_k_b: idx_opt(&p("attn_k.bias")),
-                attn_v: idx(&p("attn_v.weight"))?, attn_v_b: idx_opt(&p("attn_v.bias")),
-                attn_out: idx(&p("attn_output.weight"))?,
-                ffn_norm: idx(&p("ffn_norm.weight"))?,
-                ffn_gate: idx(&p("ffn_gate.weight"))?,
-                ffn_up: idx(&p("ffn_up.weight"))?,
-                ffn_down: idx(&p("ffn_down.weight"))?,
-            });
-        }
+        let layers = crate::config::resolve_layers(m, cfg.block_count)?;
         let embd = cfg.embedding_length as usize;
         let ff = cfg.feed_forward_length as usize;
         let kv_dim = (cfg.head_count_kv * cfg.head_dim()) as usize;
@@ -478,7 +457,7 @@ impl<'m> Qwen2<'m> {
 /// the full position row (kv_dim codes, kv_dim/32 scales); `kvh_off` is the
 /// head's element offset within the row. Handles head_dim % 32 != 0 (scales
 /// are per-32 over the flattened row, so a head may span partial blocks).
-fn kv_dot(qh: &[f32], codes: &[i8], scales: &[u16], kvh_off: usize, hd: usize) -> f32 {
+pub(crate) fn kv_dot(qh: &[f32], codes: &[i8], scales: &[u16], kvh_off: usize, hd: usize) -> f32 {
     let mut s = 0f32;
     if hd % 32 == 0 {
         for c in 0..hd / 32 {
@@ -497,7 +476,7 @@ fn kv_dot(qh: &[f32], codes: &[i8], scales: &[u16], kvh_off: usize, hd: usize) -
 }
 
 /// dst[j] += p * V_row[kvh_off + j] (Q8_0 dequantised).
-fn kv_accum(dst: &mut [f32], p: f32, codes: &[i8], scales: &[u16], kvh_off: usize, hd: usize) {
+pub(crate) fn kv_accum(dst: &mut [f32], p: f32, codes: &[i8], scales: &[u16], kvh_off: usize, hd: usize) {
     if hd % 32 == 0 {
         for c in 0..hd / 32 {
             let sc = quant::f16_to_f32(scales[kvh_off / 32 + c]);
