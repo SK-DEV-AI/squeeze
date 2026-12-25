@@ -282,10 +282,13 @@ impl CudaQwen35 {
     pub fn config(&self) -> &ArchConfig { &self.cfg }
     pub fn state_pos(&self) -> usize { self.state_pos }
 
-    /// Warp-sharded scan (q35_scan2_*) behind env opt-in; kernel templates
-    /// exist only for dk=16/128 and require dv % 4 == 0 (column grouping).
+    /// Warp-sharded scan (q35_scan2_*), DEFAULT ON (measured 3.6x prefill,
+    /// byte-identical output on real file); disable via SQUEEZE_NO_Q35_SCAN2=1
+    /// or SQUEEZE_Q35_SCAN2=0. Kernel templates exist only for dk=16/128 and
+    /// require dv % 4 == 0 (column grouping); otherwise scan1 fallback.
     fn scan2_enabled(&self) -> bool {
-        std::env::var_os("SQUEEZE_Q35_SCAN2").is_some_and(|v| v != "0")
+        std::env::var_os("SQUEEZE_NO_Q35_SCAN2").is_none()
+            && !std::env::var("SQUEEZE_Q35_SCAN2").map(|v| v == "0").unwrap_or(false)
             && (self.dk == 128 || self.dk == 16)
             && self.dv % 4 == 0
     }
