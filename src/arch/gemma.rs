@@ -291,6 +291,7 @@ impl<'m> Gemma<'m> {
         let mut k = vec![0.0f32; t_count * kv_dim];
         let mut v = vec![0.0f32; t_count * kv_dim];
         let mut a = vec![0.0f32; t_count * q_dim];
+        let mut p = vec![0.0f32; t_count * embd];
         let mut g = vec![0.0f32; t_count * ff];
         let mut u = vec![0.0f32; t_count * ff];
         let mut cos = vec![0.0f32; t_count * half];
@@ -420,12 +421,12 @@ impl<'m> Gemma<'m> {
                 }
             }
             do_matmat(self.m, l.attn_out, &a, t_count, &mut h, &mut self.ws)?;
-            // post-attention norm per token (h -> a reuse), then residual
+            // post-attention norm per token (h -> p), then residual
             for t in 0..t_count {
                 do_rmsnorm(self.m, l.attn_post_norm.unwrap(), eps, &h[t * embd..(t + 1) * embd],
-                           &mut a[t * embd..(t + 1) * embd], &mut self.norm_w)?;
+                           &mut p[t * embd..(t + 1) * embd], &mut self.norm_w)?;
             }
-            for i in 0..t_count * embd { x[i] += a[i]; }
+            for i in 0..t_count * embd { x[i] += p[i]; }
             for t in 0..t_count {
                 do_rmsnorm(self.m, l.ffn_norm, eps, &x[t * embd..(t + 1) * embd],
                            &mut h[t * embd..(t + 1) * embd], &mut self.norm_w)?;
@@ -439,9 +440,9 @@ impl<'m> Gemma<'m> {
             do_matmat(self.m, l.ffn_down, &g, t_count, &mut h, &mut self.ws)?;
             for t in 0..t_count {
                 do_rmsnorm(self.m, l.ffn_post_norm.unwrap(), eps, &h[t * embd..(t + 1) * embd],
-                           &mut a[t * embd..(t + 1) * embd], &mut self.norm_w)?;
+                           &mut p[t * embd..(t + 1) * embd], &mut self.norm_w)?;
             }
-            for i in 0..t_count * embd { x[i] += a[i]; }
+            for i in 0..t_count * embd { x[i] += p[i]; }
         }
         if all_logits {
             for t in 0..t_count {

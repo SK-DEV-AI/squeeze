@@ -1,5 +1,25 @@
 # squeeze CODEMAP — read this first after compaction
 
+## PROJECT CHARTER (persistent — read before any work, survives compaction)
+
+**squeeze = the most optimised LLM inference engine for THIS specific box**
+(Acer A715-76G: i5-12450H AVX2/VNNI no AVX-512/AMX, RTX 2050 GA107 SM86
+4 GiB/55W, DDR4 8 GiB single-channel now → 16 GiB dual-channel later).
+Use EVERY bit of the hardware the user paid for: every core (incl. E-cores
+when they help), every bandwidth byte, every tensor-core flop, lowest
+memory everywhere, fastest startup, least waste. This is NOT a generic
+portable engine and must never drift into one — hardware-specific wins
+beat portability every time. Research the field broadly (web first)
+before implementing, verify against primary sources + measurements on
+this box, take the best-fitting approach (not the first found, not
+llama.cpp-by-default). Test matrix: 0.5B = correctness only; perf claims
+need 1.7B / long-context runs. No half-finished work: every limitation
+goes in STATUS.md's debt ledger with a trigger. Subagents: reuse for
+related follow-ups (context is an asset), fresh only for unrelated
+work; always brief them with this charter + CODEMAP gotchas + the
+research rules. Git worktrees per lane, disjoint owned files, free
+models only for subagents.
+
 Re-entry order: **this file → STATUS.md (audit) → README.md (milestone log)** →
 the specific source file(s) whole. Landscape/research: `../REPORT.md`,
 `../deep-opt-research/REPORT.md`, `../model-lab-digest.md`, `UNLOCKS-EVAL.md`.

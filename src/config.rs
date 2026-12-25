@@ -49,8 +49,10 @@ pub fn resolve_layers(m: &Model, block_count: u64) -> Result<Vec<LayerTensors>, 
             ffn_gate: idx(&p("ffn_gate.weight"))?,
             ffn_up: idx(&p("ffn_up.weight"))?,
             ffn_down: idx(&p("ffn_down.weight"))?,
-            attn_post_norm: idx_opt(&p("attn_post_norm.weight")),
-            ffn_post_norm: idx_opt(&p("ffn_post_norm.weight")),
+            // Gemma converters differ: llama.cpp tn() names vs ggml-org files
+            // (post_attention_norm / post_ffw_norm) — accept both.
+            attn_post_norm: idx_opt(&p("attn_post_norm.weight")).or_else(|| idx_opt(&p("post_attention_norm.weight"))),
+            ffn_post_norm: idx_opt(&p("ffn_post_norm.weight")).or_else(|| idx_opt(&p("post_ffw_norm.weight"))),
         });
     }
     Ok(layers)
@@ -162,7 +164,11 @@ impl ArchConfig {
             layer_kinds,
             head_dim_override: get("attention.key_length"),
             value_length: get("attention.value_length"),
-            rope_freq_base_swa: m.get_f64(&format!("{arch}.rope.freq_base_swa")),
+            // Gemma3 converters omit freq_base_swa; HF default local theta is
+            // 10000 (llama.cpp hparams default likewise) — supply it so local
+            // layers don't inherit the global 1e6 base.
+            rope_freq_base_swa: m.get_f64(&format!("{arch}.rope.freq_base_swa"))
+                .or(if arch == "gemma3" && sliding.is_some() { Some(10_000.0) } else { None }),
             attn_logit_softcap: m.get_f64(&format!("{arch}.attn_logit_softcapping")),
             final_logit_softcap: m.get_f64(&format!("{arch}.final_logit_softcapping")),
             expert_count: get("expert_count").unwrap_or(1),

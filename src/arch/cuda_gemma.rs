@@ -512,7 +512,7 @@ impl CudaGemma {
                 // Batched (prefill) attention: FA2 query-blocked kernel for
                 // hd 128/256; direct kernel fallback for other head dims.
                 let swin = self.cfg.layer_window(li).map(|w| w as i32).unwrap_or(0);
-                if hd == 128 || hd == 256 {
+                if (hd == 128 || hd == 256) && std::env::var_os("SQUEEZE_NO_FA2").is_none() {
                     let fa2name = if hd == 128 { "attn_fa2_kernel_q8_128" } else { "attn_fa2_kernel_q8_256" };
                     let t_i = t_count as i32;
                     let grid_y = ((t_count as u32) + 15) / 16;

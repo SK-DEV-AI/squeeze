@@ -522,7 +522,7 @@ __device__ __forceinline__ void attn_fa2_impl(
             sct[tl][c] = (tt <= pos_max) ? ks[(size_t)tt * nps + kvh / 32 + c] : 0.0f;
         }
         __syncthreads();
-        // scores for this warp's 4 queries into shared scores[qi][kt]
+        // scores for this warp's 4 queries into shared scores[warp * 4 + qi][kt]
         #pragma unroll
         for (int qi = 0; qi < 4; ++qi) {
             int gt = t0 + warp + 4 * qi;
@@ -544,11 +544,11 @@ __device__ __forceinline__ void attn_fa2_impl(
                     float ss = s * scale;
                     if (softcap > 0.0f) ss = softcap * tanhf(ss / softcap);
                     if (lane == 0) {
-                        scores[qi][kt] = ss;
+                        scores[warp * 4 + qi][kt] = ss;
                         if (ss > tile_max) tile_max = ss;
                     }
                 } else if (lane == 0) {
-                    scores[qi][kt] = -1e30f;
+                    scores[warp * 4 + qi][kt] = -1e30f;
                 }
             }
             float tmax = __shfl_sync(0xffffffffu, tile_max, 0);
@@ -561,8 +561,8 @@ __device__ __forceinline__ void attn_fa2_impl(
                 m_st[qi] = newm;
                 float psum = 0.0f;
                 for (int idx = lane; idx < 128; idx += 32) {
-                    float p = expf(scores[qi][idx] - newm);
-                    scores[qi][idx] = p;
+                    float p = expf(scores[warp * 4 + qi][idx] - newm);
+                    scores[warp * 4 + qi][idx] = p;
                     psum += p;
                 }
                 for (int o = 16; o > 0; o >>= 1) psum += __shfl_down_sync(0xffffffffu, psum, o);
@@ -587,7 +587,7 @@ __device__ __forceinline__ void attn_fa2_impl(
             int gt = t0 + warp + 4 * qi;
             if (gt >= t_count) continue;
             for (int kt = 0; kt < 128; ++kt) {
-                float p = scores[qi][kt];
+                float p = scores[warp * 4 + qi][kt];
                 if (p == 0.0f) continue;
                 #pragma unroll
                 for (int d = 0; d < DPTH; ++d) {

@@ -6,6 +6,7 @@
 
 use crate::gguf::{Model, Result as GResult};
 use std::collections::HashMap;
+use unicode_normalization::UnicodeNormalization;
 
 /// Pre-tokeniser families (llama.cpp LLAMA_VOCAB_PRE_TYPE_*). Selected by
 /// `tokenizer.ggml.pre`; unknown values are an error, never silently GPT-2.
@@ -305,6 +306,17 @@ impl<'a> Tokenizer<'a> {
                 prepend_space = self.add_prefix && !prepend_first;
             } else {
                 let raw = &text[a..b];
+                // SentencePiece default-normalizer approximation: NFKC (the
+                // precompiled charsmap also does a few extra removals —
+                // documented residual divergence; identity on ASCII).
+                // SQUEEZE_NO_NFKC=1 restores llama.cpp-style identity.
+                let owned: String;
+                let raw: &str = if std::env::var_os("SQUEEZE_NO_NFKC").is_some() {
+                    raw
+                } else {
+                    owned = raw.nfkc().collect();
+                    &owned
+                };
                 let mut escaped = raw.replace(' ', "\u{2581}");
                 if prepend_space && (!prepend_first || !escaped.starts_with('\u{2581}')) {
                     escaped.insert(0, '\u{2581}');
