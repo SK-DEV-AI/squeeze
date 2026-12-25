@@ -334,16 +334,38 @@ byte-identical greedy output. Real Gemma-3-1B file verified CPU≡GPU.
 Project charter now pinned at top of CODEMAP.md (most-optimised-for-
 this-box, research-first, test matrix, no untracked debt).
 
+## Milestones 28-30 — rope scaling, GDN hybrid (CPU+CUDA), scan2 (2026-12-25)
+
+RoPE linear/YaRN/Llama3 formulas (CPU+CUDA inv_freqs buffers, oracle-tested).
+Qwen3.5 hybrid GDN module CPU+CUDA: real 0.8B file CPU≡CUDA byte-identical;
+warp-sharded scan default-on (prefill 469→1700 tok/s on the real file).
+GPU decode ~113-141 tok/s on the 0.8B.
+
+## Milestone 31 — split-KV decode attention (2026-12-25)
+
+At ≥4096 positions, decode attention splits the KV range across blocks
+(partials + combine): Qwen3-1.7B @8641 tokens decode 27.4 vs 9.8 tok/s
+(2.8×), text byte-identical; neutral at 2161 (weights dominate).
+`SQUEEZE_NO_SPLITKV=1` escape; graphs bypassed past the threshold.
+
+## Milestone 32 — U4 partial offload v1 (2026-12-25)
+
+Layer-split CPU/GPU hybrid for qwen-family: `SQUEEZE_GPU_LAYERS=k` runs
+the first k layers on CPU, the rest (eager) on GPU with one hidden-state
+handoff per token/prompt. Server + CLI. Verified byte-identical to
+full-GPU at split 12/24 on Qwen2.5-0.5B.
+
+## Milestone 33 — converter Gemma support + GDN CUDA graphs (2026-12-25)
+
+`squeeze convert` now handles gemma2/gemma3 text-only (sandwich-norm
+mapping, +1 norm fold, explicit head_dim, softcaps, nested text_config,
+language_model stripping) — tensor-exact and llama-cli-greedy-identical
+on tiny fixtures. CudaQwen35 decode CUDA graphs: +4.7%, byte-identical.
+
 ## Next milestones (audit2 sequencing + user requirements U1-U4)
 
-1. Extensibility R1-R4 (layer_kinds enum, explicit head_dim, shared
-   LayerTensors::resolve, arch factory) → Gemma arch module →
-   hybrid GDN (Qwen3.5-class) → DeepSeek MLA/MoE post-16 GiB.
-2. **U1 multi-model serving** (one process, `model`-field routing,
-   load-on-demand + eviction) — next server work.
-3. CUDA: FA2-style query-blocked prefill attention, ldmatrix/double-
-   buffered MMA staging, AOT cubin, CUDA graphs; then gpu-unlock trial
-   (needs user present, isolated boot entry).
-4. **U4 partial offload** (layer split CPU/GPU) after MoE; **U3
-   safetensors loader** last of the four. Multimodal after Decoder v2;
-   q4_0 KV flag ≥32K contexts.
+1. MoE (qwen3moe CPU module in flight) → DeepSeek MLA post-16 GiB.
+2. MTP-head speculation research (needs fitting draft pair in 4 GiB).
+3. GPU-unlock trial (needs user present, isolated boot entry).
+4. Multimodal after Decoder v2; q4_0 KV flag ≥32K contexts;
+   U4 experts-in-RAM after the 16 GiB dual-channel upgrade.
