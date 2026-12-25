@@ -746,7 +746,7 @@ mod avx {
     }
 }
 
-use crate::pool::{thread_count, Job};
+use crate::pool::Job;
 
 /// y[row] = dot(W[row, :], x) for every row. `weight` is the raw tensor
 /// bytes (row-major, GGUF ne[0] contiguous). No allocation.
@@ -756,7 +756,7 @@ pub fn matvec(ty: u32, weight: &[u8], rows: usize, cols: usize, x: &[f32], y: &m
               ws: &mut Workspace)
     -> Result<(), &'static str>
 {
-    let n = thread_count();
+    let n = crate::pool::decode_threads();
     if n > 1 && rows >= n && (rows as u64) * (cols as u64) >= 1 << 16 {
         let per = rows.div_ceil(n);
         let (_, bb, _) = crate::gguf::type_block(ty).ok_or(ERR)?;
@@ -846,7 +846,7 @@ pub fn matmat(ty: u32, weight: &[u8], rows: usize, cols: usize, x: &[f32], t_cou
               y: &mut [f32], ws: &mut Workspace) -> Result<(), &'static str> {
     if x.len() != t_count * cols || y.len() != t_count * rows { return Err("matmat shape mismatch"); }
     if t_count == 0 { return Ok(()); }
-    let n = thread_count();
+    let n = crate::pool::prefill_threads();
     let work = (rows as u64) * (cols as u64) * (t_count as u64);
     if n > 1 && rows >= n && work >= 1 << 19 {
         // Row-split across threads. Y is token-major, so thread row-ranges

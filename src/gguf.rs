@@ -195,11 +195,33 @@ pub struct Model {
     tensors: Vec<TensorInfo>,
 }
 
+/// MADV_HUGEPAGE on the model mmap, env-gated (audit2 #9, measure-first):
+/// `SQUEEZE_HUGEPAGE=1` opts in, `SQUEEZE_NO_HUGEPAGE=1` always disables.
+/// Default is decided by A/B measurement on this box (see hugepage_enabled).
+/// Best-effort: kernel refusals (THP=never, file-backed ranges the kernel
+/// won't collapse) are ignored — the mapping stays valid either way.
+fn maybe_madvise_hugepage(map: &Mmap) {
+    if !hugepage_enabled() || map.is_empty() { return; }
+    // SAFETY: addr/len describe our own read-only mapping; madvise with
+    // MADV_HUGEPAGE does not change permissions or contents.
+    unsafe {
+        libc::madvise(map.as_ptr() as *mut libc::c_void, map.len(), libc::MADV_HUGEPAGE);
+    }
+}
+
+fn hugepage_enabled() -> bool {
+    // Default-off until/unless measurement on this hardware shows a gain;
+    // SQUEEZE_NO_HUGEPAGE is the permanent escape if it ever defaults on.
+    if std::env::var_os("SQUEEZE_NO_HUGEPAGE").is_some_and(|v| v != "0") { return false; }
+    std::env::var("SQUEEZE_HUGEPAGE").map(|v| v == "1").unwrap_or(false)
+}
+
 impl Model {
     pub fn open(path: &std::path::Path) -> Result<Self> {
         let file = std::fs::File::open(path)?;
         // SAFETY: file is a regular model file opened read-only; we never write through the map.
         let map = unsafe { memmap2::Mmap::map(&file)? };
+        maybe_madvise_hugepage(&map);
         Self::parse(map)
     }
 
