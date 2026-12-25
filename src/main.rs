@@ -189,6 +189,9 @@ fn run_generate_cuda(path: &std::path::Path, prompt: &str, max_tokens: usize)
     if matches!(cfg.arch.as_str(), "gemma2" | "gemma3") {
         return run_generate_cuda_gemma(&m, cfg, tok, prompt_ids, max_tokens);
     }
+    if cfg.arch == "qwen35" {
+        return Err("qwen35 CUDA not implemented yet (CPU only; CUDA is a follow-up lane)".into());
+    }
     let mut model = CudaQwen2::new(&m, cfg, total_ctx)?;
     eprintln!("loaded {:?} prompt_tokens={} (greedy, CUDA SM86)", t0.elapsed(), prompt_ids.len());
     let t_pre = Instant::now();
@@ -226,6 +229,43 @@ fn run_generate_cuda(path: &std::path::Path, prompt: &str, max_tokens: usize)
             eprintln!("peak_rss: {}", line);
         }
     }
+    Ok(())
+}
+
+fn run_generate_qwen35(m: &gguf::Model, cfg: ArchConfig, mut tok: Tokenizer<'_>, prompt_ids: Vec<u32>, max_tokens: usize)
+    -> Result<(), Box<dyn std::error::Error>>
+{
+    use squeeze::arch::qwen35::Qwen35;
+    use std::io::Write;
+    let total_ctx = prompt_ids.len() + max_tokens + 1;
+    let mut model = Qwen35::new(m, cfg, total_ctx)?;
+    eprintln!("loaded prompt_tokens={} (greedy, CPU qwen35/GDN)", prompt_ids.len());
+    let t_pre = Instant::now();
+    let mut pos = prompt_ids.len();
+    let mut next_id: u32 = {
+        let logits = model.forward_prompt(&prompt_ids, 0)?;
+        argmax(logits)
+    };
+    let prefill_s = t_pre.elapsed().as_secs_f64();
+    eprintln!("prefill: {:.3}s ({:.1} tok/s)", prefill_s, prompt_ids.len() as f64 / prefill_s.max(1e-9));
+    let t_gen = Instant::now();
+    let mut generated = 0usize;
+    print!("{}", tok.decode(&prompt_ids));
+    let stdout = std::io::stdout();
+    for _ in 0..max_tokens {
+        let text = tok.decode(&[next_id]);
+        print!("{text}");
+        stdout.lock().flush().ok();
+        generated += 1;
+        if Some(next_id) == tok.eos_id { break; }
+        let logits = model.forward_token(next_id, pos)?;
+        pos += 1;
+        next_id = argmax(logits);
+    }
+    let gen_s = t_gen.elapsed().as_secs_f64();
+    println!();
+    eprintln!("decode: {} tokens in {:.3}s ({:.2} tok/s, incl. first sampled token)",
+        generated, gen_s, generated as f64 / gen_s.max(1e-9));
     Ok(())
 }
 
@@ -283,6 +323,9 @@ fn run_generate(path: &std::path::Path, prompt: &str, max_tokens: usize)
     if total_ctx > cfg.context_length as usize { return Err("prompt+gen exceeds context".into()); }
     if matches!(cfg.arch.as_str(), "gemma2" | "gemma3") {
         return run_generate_gemma(&m, cfg, tok, prompt_ids, max_tokens);
+    }
+    if cfg.arch == "qwen35" {
+        return run_generate_qwen35(&m, cfg, tok, prompt_ids, max_tokens);
     }
     let mut model = Qwen2::new(&m, cfg, total_ctx)?;
     eprintln!("loaded {:?} prompt_tokens={} (greedy, CPU scalar)", t0.elapsed(), prompt_ids.len());

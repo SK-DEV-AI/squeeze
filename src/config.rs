@@ -5,7 +5,7 @@
 //! `src/arch/`. Quantisation is orthogonal: kernels dispatch on tensor
 //! ggml_type, never on arch.
 
-use crate::gguf::Model;
+use crate::gguf::{MetaValue, Model};
 
 /// Per-layer attention kind. `Gdn` is reserved for hybrid GatedDeltaNet
 /// layers (Qwen3.5-class) — parsed here so arch modules can branch on kind
@@ -15,6 +15,18 @@ pub enum LayerKind {
     Full,
     Sliding,
     Gdn,
+}
+
+/// GatedDeltaNet (linear-attention) geometry from `{arch}.ssm.*` metadata
+/// (Qwen3.5-class hybrid archs). `dt_rank` is Hv (value-head count) despite
+/// the GGUF key name; `d_inner = Hv·dv`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GdnCfg {
+    pub d_conv: u64,
+    pub d_state: u64,
+    pub n_group: u64,
+    pub dt_rank: u64,
+    pub d_inner: u64,
 }
 
 /// Resolved tensor indices for one dense decoder layer (shared by CPU and
@@ -89,6 +101,19 @@ pub struct ArchConfig {
     /// Final-logit softcapping (`{arch}.final_logit_softcapping`, Gemma2: 30).
     pub final_logit_softcap: Option<f64>,
     pub expert_count: u64,
+    /// Trunk (executed) layer count: `block_count - nextn_predict_layers`.
+    /// Equals `block_count` for archs without MTP blocks.
+    pub trunk_layers: u64,
+    /// MTP/NextN blocks appended past the trunk (`{arch}.nextn_predict_layers`).
+    pub nextn_predict_layers: u64,
+    /// Partial-rotary width (`{arch}.rope.dimension_count`); None = full hd.
+    pub rope_dim_count: Option<u64>,
+    /// MRoPE section lengths (`{arch}.rope.dimension_sections`), as written.
+    pub rope_sections: Option<Vec<i32>>,
+    /// Full-attention interval for hybrid archs (`{arch}.full_attention_interval`).
+    pub full_attention_interval: Option<u64>,
+    /// GDN geometry for hybrid archs (None on dense archs).
+    pub gdn: Option<GdnCfg>,
 }
 
 /// Resolve per-layer SWA flags. Sources, in priority order:
@@ -127,6 +152,147 @@ pub fn resolve_layer_kinds(
     }
 }
 
+/// Decode a bool-array metadata entry tolerantly (GGUF writers have emitted
+/// BOOL, U8, I32 and U32 element types for layer-pattern arrays; llama.cpp
+/// conversion writes Python bools). None when absent or undecodable.
+fn bool_array(m: &Model, key: &str) -> Option<Vec<bool>> {
+    let (elem, len, range) = match m.meta(key)? {
+        MetaValue::Array { elem_type, len, range } => (*elem_type, *len as usize, range.clone()),
+        _ => return None,
+    };
+    let bytes = m.bytes();
+    let mut out = Vec::with_capacity(len);
+    match elem {
+        7 | 0 => { // BOOL / U8: one byte per element
+            for i in 0..len { out.push(bytes[range.start + i] != 0); }
+        }
+        5 | 4 => { // I32 / U32
+            for i in 0..len {
+                let s = range.start + i * 4;
+                out.push(u32::from_le_bytes(bytes[s..s + 4].try_into().ok()?) != 0);
+            }
+        }
+        _ => return None,
+    }
+    Some(out)
+}
+
+/// Qwen3.5 hybrid layer kinds. Priority (mirrors llama qwen35 loader):
+/// `attention.recurrent_layers[]` (already normalised to trunk length by
+/// the caller) → else `(i+1) % full_attention_interval != 0` is GDN.
+/// Neither source present is a hard error: silently assuming all-Full
+/// (the dense-arch fallback) would run recurrent weights as attention.
+pub fn resolve_qwen35_kinds(
+    trunk: usize,
+    recurrent: Option<Vec<bool>>,
+    interval: Option<u64>,
+) -> Result<Vec<LayerKind>, String> {
+    if let Some(p) = recurrent {
+        if p.len() != trunk {
+            return Err(format!("qwen35 recurrent_layers len {} != trunk layers {trunk}", p.len()));
+        }
+        return Ok(p.iter().map(|&r| if r { LayerKind::Gdn } else { LayerKind::Full }).collect());
+    }
+    match interval {
+        Some(iv) if iv > 0 => Ok((0..trunk)
+            .map(|i| if (i as u64 + 1) % iv == 0 { LayerKind::Full } else { LayerKind::Gdn })
+            .collect()),
+        _ => Err("qwen35: missing attention.recurrent_layers and full_attention_interval metadata".into()),
+    }
+}
+
+/// Full-attention tensors of one hybrid trunk layer.
+#[derive(Debug, Clone, Copy)]
+pub struct FullTensors {
+    pub attn_q: usize, pub attn_k: usize, pub attn_v: usize, pub attn_out: usize,
+    pub attn_q_norm: Option<usize>, pub attn_k_norm: Option<usize>,
+}
+
+/// GDN tensors of one hybrid trunk layer. Fused-vs-split projection forms
+/// are both resolved to named options (exactly one form per pair):
+/// qkvz (fused qkv+gate) XOR (qkv + gate_z); beta_alpha XOR (beta + alpha).
+#[derive(Debug, Clone, Copy)]
+pub struct GdnTensors {
+    /// Fused `attn_qkv_gate` (rows [q|k|v|z]); z is its trailing rows.
+    pub qkvz: Option<usize>,
+    pub qkv: Option<usize>, pub gate_z: Option<usize>,
+    pub beta_alpha: Option<usize>, pub beta: Option<usize>, pub alpha: Option<usize>,
+    pub conv1d: usize, pub dt_bias: usize, pub a: usize, pub norm: usize, pub out: usize,
+}
+
+/// Resolved tensors for one hybrid (qwen35 trunk) layer. Common fields on
+/// every layer; exactly one of `full`/`gdn` is Some, per layer kind.
+#[derive(Debug, Clone, Copy)]
+pub struct HybridLayerTensors {
+    pub attn_norm: usize, pub post_norm: usize,
+    pub ffn_gate: usize, pub ffn_up: usize, pub ffn_down: usize,
+    pub full: Option<FullTensors>,
+    pub gdn: Option<GdnTensors>,
+}
+
+/// Resolve hybrid trunk-layer tensors (mirrors `resolve_layers`).
+pub fn resolve_hybrid_layers(m: &Model, cfg: &ArchConfig) -> Result<Vec<HybridLayerTensors>, String> {
+    let idx = |name: &str| -> Result<usize, String> {
+        m.tensors().iter().position(|t| t.name == name).ok_or_else(|| format!("missing tensor {name}"))
+    };
+    let idx_opt = |name: &str| m.tensors().iter().position(|t| t.name == name);
+    let mut layers = Vec::with_capacity(cfg.trunk_layers as usize);
+    for i in 0..cfg.trunk_layers as usize {
+        let p = |s: &str| format!("blk.{i}.{s}");
+        let mut layer = HybridLayerTensors {
+            attn_norm: idx(&p("attn_norm.weight"))?,
+            post_norm: idx_opt(&p("post_attention_norm.weight"))
+                .or_else(|| idx_opt(&p("attn_post_norm.weight")))
+                .ok_or_else(|| format!("missing tensor {}", p("post_attention_norm.weight")))?,
+            ffn_gate: idx(&p("ffn_gate.weight"))?,
+            ffn_up: idx(&p("ffn_up.weight"))?,
+            ffn_down: idx(&p("ffn_down.weight"))?,
+            full: None,
+            gdn: None,
+        };
+        match cfg.layer_kind(i) {
+            LayerKind::Gdn => {
+                let qkvz = idx_opt(&p("attn_qkv_gate.weight"));
+                let (qkv, gate_z) = if qkvz.is_some() {
+                    (None, None)
+                } else {
+                    (Some(idx(&p("attn_qkv.weight"))?), Some(idx(&p("attn_gate.weight"))?))
+                };
+                let beta_alpha = idx_opt(&p("ssm_beta_alpha.weight"));
+                let (beta, alpha) = if beta_alpha.is_some() {
+                    (None, None)
+                } else {
+                    (Some(idx(&p("ssm_beta.weight"))?), Some(idx(&p("ssm_alpha.weight"))?))
+                };
+                layer.gdn = Some(GdnTensors {
+                    qkvz, qkv, gate_z,
+                    beta_alpha, beta, alpha,
+                    conv1d: idx(&p("ssm_conv1d.weight"))?,
+                    dt_bias: idx(&p("ssm_dt.bias"))?,
+                    a: idx(&p("ssm_a"))?,
+                    norm: idx(&p("ssm_norm.weight"))?,
+                    out: idx(&p("ssm_out.weight"))?,
+                });
+            }
+            _ => {
+                if idx_opt(&p("attn_q.weight")).is_none() && idx_opt(&p("attn_qkv.weight")).is_some() {
+                    return Err(format!("{}: fused attn_qkv without separate attn_q is not supported (v1)", p("attn_qkv.weight")));
+                }
+                layer.full = Some(FullTensors {
+                    attn_q: idx(&p("attn_q.weight"))?,
+                    attn_k: idx(&p("attn_k.weight"))?,
+                    attn_v: idx(&p("attn_v.weight"))?,
+                    attn_out: idx(&p("attn_output.weight"))?,
+                    attn_q_norm: idx_opt(&p("attn_q_norm.weight")),
+                    attn_k_norm: idx_opt(&p("attn_k_norm.weight")),
+                });
+            }
+        }
+        layers.push(layer);
+    }
+    Ok(layers)
+}
+
 impl ArchConfig {
     pub fn from_model(m: &Model) -> Result<Self, String> {
         let arch = m.get_str("general.architecture")
@@ -147,8 +313,45 @@ impl ArchConfig {
         let sliding = m.get_u64(&format!("{arch}.attention.sliding_window"))
             .or_else(|| m.get_u64(&format!("{arch}.sliding_window_size")));
         let block_count = req("block_count")?;
-        let gguf_pattern = m.i32_array(&format!("{arch}.attention.sliding_window_pattern"));
-        let layer_kinds = resolve_layer_kinds(&arch, block_count, sliding, gguf_pattern);
+        let nextn_predict_layers = get("nextn_predict_layers").unwrap_or(0);
+        let trunk_layers = block_count.saturating_sub(nextn_predict_layers);
+        let (layer_kinds, rope_dim_count, rope_sections, full_attention_interval, gdn) = if arch == "qwen35" {
+            if trunk_layers == 0 {
+                return Err("qwen35: trunk_layers == 0 (nextn_predict_layers >= block_count)".into());
+            }
+            let interval = get("full_attention_interval");
+            // Conversion pads recurrent_layers to block_count (MTP entries
+            // false); llama reads n_layer_all entries. Accept both lengths.
+            let recurrent = bool_array(m, &format!("{arch}.attention.recurrent_layers")).map(|mut v| {
+                if v.len() as u64 == block_count && block_count != trunk_layers {
+                    v.truncate(trunk_layers as usize);
+                }
+                v
+            });
+            let kinds = resolve_qwen35_kinds(trunk_layers as usize, recurrent, interval)?;
+            let dim_count = get("rope.dimension_count");
+            let sections = m.i32_array(&format!("{arch}.rope.dimension_sections"));
+            if let (Some(dc), Some(sec)) = (dim_count, &sections) {
+                let sum: i32 = sec.iter().sum();
+                if sum as u64 * 2 != dc {
+                    return Err(format!("qwen35: rope.dimension_sections sum {sum} != dimension_count/2 ({})", dc / 2));
+                }
+            }
+            let gdn_cfg = GdnCfg {
+                d_conv: get("ssm.conv_kernel").ok_or("qwen35: missing ssm.conv_kernel")?,
+                d_state: get("ssm.state_size").ok_or("qwen35: missing ssm.state_size")?,
+                n_group: get("ssm.group_count").ok_or("qwen35: missing ssm.group_count")?,
+                dt_rank: get("ssm.time_step_rank").ok_or("qwen35: missing ssm.time_step_rank")?,
+                d_inner: get("ssm.inner_size").ok_or("qwen35: missing ssm.inner_size")?,
+            };
+            (kinds, dim_count, sections, interval, Some(gdn_cfg))
+        } else {
+            let gguf_pattern = m.i32_array(&format!("{arch}.attention.sliding_window_pattern"));
+            let kinds = resolve_layer_kinds(&arch, block_count, sliding, gguf_pattern);
+            (kinds, get("rope.dimension_count"),
+             m.i32_array(&format!("{arch}.rope.dimension_sections")),
+             get("full_attention_interval"), None)
+        };
         Ok(ArchConfig {
             arch: arch.clone(),
             context_length: req("context_length")?,
@@ -172,6 +375,12 @@ impl ArchConfig {
             attn_logit_softcap: m.get_f64(&format!("{arch}.attn_logit_softcapping")),
             final_logit_softcap: m.get_f64(&format!("{arch}.final_logit_softcapping")),
             expert_count: get("expert_count").unwrap_or(1),
+            trunk_layers,
+            nextn_predict_layers,
+            rope_dim_count,
+            rope_sections,
+            full_attention_interval,
+            gdn,
         })
     }
     pub fn head_dim(&self) -> u64 {
@@ -220,5 +429,25 @@ mod tests {
                    vec![Sliding, Sliding, Sliding, Sliding, Sliding, Full, Sliding, Sliding]);
         assert_eq!(resolve_layer_kinds("gemma2", 4, Some(4096), None),
                    vec![Sliding, Full, Sliding, Full]);
+    }
+    #[test]
+    fn qwen35_kind_resolution() {
+        use LayerKind::{Full, Gdn};
+        // Pattern array wins over interval.
+        assert_eq!(
+            resolve_qwen35_kinds(4, Some(vec![true, true, false, true]), Some(2)).unwrap(),
+            vec![Gdn, Gdn, Full, Gdn]);
+        // Interval fallback: (i+1)%4==0 full.
+        assert_eq!(
+            resolve_qwen35_kinds(8, None, Some(4)).unwrap(),
+            vec![Gdn, Gdn, Gdn, Full, Gdn, Gdn, Gdn, Full]);
+        assert_eq!(
+            resolve_qwen35_kinds(4, None, Some(2)).unwrap(),
+            vec![Gdn, Full, Gdn, Full]);
+        // Neither source: hard error (never silently all-Full).
+        assert!(resolve_qwen35_kinds(4, None, None).is_err());
+        assert!(resolve_qwen35_kinds(4, None, Some(0)).is_err());
+        // Malformed pattern length.
+        assert!(resolve_qwen35_kinds(4, Some(vec![true, false]), Some(4)).is_err());
     }
 }
