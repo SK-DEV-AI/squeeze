@@ -70,6 +70,16 @@ pub fn resolve_layers(m: &Model, block_count: u64) -> Result<Vec<LayerTensors>, 
     Ok(layers)
 }
 
+/// RoPE frequency scaling (`{arch}.rope.scaling.*` GGUF keys). Formulas
+/// follow HF transformers modeling_rope_utils (linear/yarn/llama3).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum RopeScaling {
+    None,
+    Linear { factor: f64 },
+    Yarn { factor: f64, orig_ctx: u64, attn_factor: f64, beta_fast: f64, beta_slow: f64 },
+    Llama3 { factor: f64, low: f64, high: f64, orig_ctx: u64 },
+}
+
 #[derive(Debug, Clone)]
 pub struct ArchConfig {
     pub arch: String,
@@ -96,6 +106,7 @@ pub struct ArchConfig {
     pub value_length: Option<u64>,
     /// Separate RoPE freq base for SWA layers (`{arch}.rope.freq_base_swa`), if written.
     pub rope_freq_base_swa: Option<f64>,
+    pub rope_scaling: RopeScaling,
     /// Attention-logit softcapping (`{arch}.attn_logit_softcapping`, Gemma2: 50).
     pub attn_logit_softcap: Option<f64>,
     /// Final-logit softcapping (`{arch}.final_logit_softcapping`, Gemma2: 30).
@@ -313,6 +324,44 @@ impl ArchConfig {
         let sliding = m.get_u64(&format!("{arch}.attention.sliding_window"))
             .or_else(|| m.get_u64(&format!("{arch}.sliding_window_size")));
         let block_count = req("block_count")?;
+        let context_length = req("context_length")?;
+        // Rope scaling (GGUF keys per llama-arch.cpp). Dynamic/longrope are
+        // loud errors (not silently mis-computed); llama3-scaled GGUFs from
+        // llama.cpp conversion encode as yarn, "llama3" accepted for others.
+        let scaling_type = m.get_str(&format!("{arch}.rope.scaling.type")).unwrap_or("none");
+        let scaling_factor = m.get_f64(&format!("{arch}.rope.scaling.factor")).unwrap_or(1.0);
+        let scaling_orig = m.get_u64(&format!("{arch}.rope.scaling.original_context_length")).unwrap_or(context_length);
+        let mscale = |factor: f64, ms: f64| if factor <= 1.0 { 1.0 } else { 0.1 * ms * factor.ln() + 1.0 };
+        let rope_scaling = match scaling_type {
+            "none" | "" => RopeScaling::None,
+            "linear" => RopeScaling::Linear { factor: scaling_factor },
+            "yarn" => {
+                let ext = m.get_f64(&format!("{arch}.rope.scaling.yarn_ext_factor")).unwrap_or(0.0);
+                let yarn_attn = m.get_f64(&format!("{arch}.rope.scaling.yarn_attn_factor"));
+                let log_mul = m.get_f64(&format!("{arch}.rope.scaling.yarn_log_multiplier")).unwrap_or(0.0);
+                let attn_factor = if ext == 0.0 {
+                    yarn_attn.unwrap_or_else(|| mscale(scaling_factor, 1.0))
+                } else if log_mul > 0.0 {
+                    mscale(scaling_factor, 1.0) / mscale(scaling_factor, log_mul)
+                } else {
+                    mscale(scaling_factor, 1.0)
+                };
+                RopeScaling::Yarn {
+                    factor: scaling_factor,
+                    orig_ctx: scaling_orig,
+                    attn_factor,
+                    beta_fast: m.get_f64(&format!("{arch}.rope.scaling.yarn_beta_fast")).unwrap_or(32.0),
+                    beta_slow: m.get_f64(&format!("{arch}.rope.scaling.yarn_beta_slow")).unwrap_or(1.0),
+                }
+            }
+            "llama3" => RopeScaling::Llama3 {
+                factor: scaling_factor,
+                low: m.get_f64(&format!("{arch}.rope.scaling.low_freq_factor")).unwrap_or(1.0),
+                high: m.get_f64(&format!("{arch}.rope.scaling.high_freq_factor")).unwrap_or(4.0),
+                orig_ctx: scaling_orig,
+            },
+            other => return Err(format!("unsupported rope scaling type: {other}")),
+        };
         let nextn_predict_layers = get("nextn_predict_layers").unwrap_or(0);
         let trunk_layers = block_count.saturating_sub(nextn_predict_layers);
         let (layer_kinds, rope_dim_count, rope_sections, full_attention_interval, gdn) = if arch == "qwen35" {
@@ -354,7 +403,7 @@ impl ArchConfig {
         };
         Ok(ArchConfig {
             arch: arch.clone(),
-            context_length: req("context_length")?,
+            context_length,
             embedding_length: req("embedding_length")?,
             block_count,
             feed_forward_length: get("feed_forward_length").unwrap_or(0),
@@ -370,6 +419,7 @@ impl ArchConfig {
             // Gemma3 converters omit freq_base_swa; HF default local theta is
             // 10000 (llama.cpp hparams default likewise) — supply it so local
             // layers don't inherit the global 1e6 base.
+            rope_scaling,
             rope_freq_base_swa: m.get_f64(&format!("{arch}.rope.freq_base_swa"))
                 .or(if arch == "gemma3" && sliding.is_some() { Some(10_000.0) } else { None }),
             attn_logit_softcap: m.get_f64(&format!("{arch}.attn_logit_softcapping")),
@@ -396,6 +446,55 @@ impl ArchConfig {
     pub fn layer_window(&self, layer: usize) -> Option<u64> {
         if self.is_swa(layer) { self.sliding_window } else { None }
     }
+    /// Inverse rope frequencies (len rotary_dim/2) + cos/sin attention
+    /// factor for a given freq base, per self.rope_scaling. Formulas follow
+    /// HF modeling_rope_utils (linear/yarn/llama3), cross-checked numerically.
+    pub fn rope_freqs(&self, base: f64, rotary_dim: usize) -> (Vec<f32>, f32) {
+        let dim = rotary_dim as f64;
+        let half = rotary_dim / 2;
+        let inv: Vec<f64> = (0..half).map(|i| base.powf(-((2 * i) as f64) / dim)).collect();
+        match self.rope_scaling {
+            RopeScaling::None => (inv.iter().map(|&v| v as f32).collect(), 1.0),
+            RopeScaling::Linear { factor } => {
+                (inv.iter().map(|&v| (v / factor) as f32).collect(), 1.0)
+            }
+            RopeScaling::Yarn { factor, orig_ctx, attn_factor, beta_fast, beta_slow } => {
+                let corr_dim = |rot: f64| -> f64 {
+                    (dim * (orig_ctx as f64 / (rot * 2.0 * std::f64::consts::PI)).ln()) / (2.0 * base.ln())
+                };
+                let mut low = corr_dim(beta_fast).floor().max(0.0);
+                let mut high = corr_dim(beta_slow).ceil().min(dim - 1.0);
+                if high == low { high += 0.001; }
+                let mut out = Vec::with_capacity(half);
+                for i in 0..half {
+                    let pos_freq = base.powf((2 * i) as f64 / dim);
+                    let inv_extra = 1.0 / pos_freq;
+                    let inv_interp = 1.0 / (factor * pos_freq);
+                    let ramp = ((i as f64 - low) / (high - low)).clamp(0.0, 1.0);
+                    out.push((inv_interp * ramp + inv_extra * (1.0 - ramp)) as f32);
+                }
+                (out, attn_factor as f32)
+            }
+            RopeScaling::Llama3 { factor, low, high, orig_ctx } => {
+                let low_wl = orig_ctx as f64 / low;
+                let high_wl = orig_ctx as f64 / high;
+                let mut out = Vec::with_capacity(half);
+                for &f in &inv {
+                    let wavelen = 2.0 * std::f64::consts::PI / f;
+                    let v = if wavelen > low_wl {
+                        f / factor
+                    } else if wavelen < high_wl {
+                        f
+                    } else {
+                        let sm = (orig_ctx as f64 / wavelen - low) / (high - low);
+                        (1.0 - sm) * (f / factor) + sm * f
+                    };
+                    out.push(v as f32);
+                }
+                (out, 1.0)
+            }
+        }
+    }
     pub fn rope_base_for(&self, layer: usize) -> f64 {
         if self.is_swa(layer) {
             if let Some(b) = self.rope_freq_base_swa { return b; }
@@ -406,6 +505,40 @@ impl ArchConfig {
 
 #[cfg(test)]
 mod tests {
+    fn cfg_with(scaling: RopeScaling) -> ArchConfig {
+        ArchConfig {
+            arch: "test".into(), context_length: 131072, embedding_length: 512,
+            block_count: 4, feed_forward_length: 1024, head_count: 8, head_count_kv: 8,
+            rope_freq_base: 10000.0, norm_rms_eps: 1e-6, attn_bias: false,
+            sliding_window: None, layer_kinds: vec![], head_dim_override: None,
+            value_length: None, rope_freq_base_swa: None, rope_scaling: scaling,
+            attn_logit_softcap: None, final_logit_softcap: None, expert_count: 1,
+            trunk_layers: 4, nextn_predict_layers: 0, rope_dim_count: None,
+            rope_sections: None, full_attention_interval: None, gdn: None,
+        }
+    }
+    #[test]
+    fn rope_scaling_formulas() {
+        // Expected values computed independently in Python from HF
+        // modeling_rope_utils formulas (dim=128).
+        let (f, a) = cfg_with(RopeScaling::Linear { factor: 4.0 }).rope_freqs(10000.0, 128);
+        assert_eq!(a, 1.0);
+        assert!((f[0] - 0.25).abs() < 1e-6 && (f[1] - 0.21649108).abs() < 1e-6, "{f:?}");
+        let (f, a) = cfg_with(RopeScaling::Yarn {
+            factor: 8.0, orig_ctx: 8192, attn_factor: 1.207944, beta_fast: 32.0, beta_slow: 1.0,
+        }).rope_freqs(10000.0, 128);
+        assert!((a - 1.207944).abs() < 1e-5, "{a}");
+        assert!((f[0] - 1.0).abs() < 1e-6 && (f[1] - 0.86596432).abs() < 1e-6, "{f:?}");
+        assert!((f[16] - 0.1).abs() < 1e-6 && (f[63] - 0.00001443).abs() < 1e-7, "{f:?}");
+        let (f, a) = cfg_with(RopeScaling::Llama3 {
+            factor: 8.0, low: 1.0, high: 4.0, orig_ctx: 8192,
+        }).rope_freqs(500000.0, 128);
+        assert_eq!(a, 1.0);
+        assert!((f[1] - 0.81461723).abs() < 1e-6 && (f[32] - 0.00052485).abs() < 1e-7, "{f:?}");
+        let (f, a) = cfg_with(RopeScaling::None).rope_freqs(10000.0, 128);
+        assert_eq!(a, 1.0);
+        assert!((f[0] - 1.0).abs() < 1e-6 && (f[1] - 0.86596432).abs() < 1e-6, "{f:?}");
+    }
     use super::*;
     #[test]
     fn swa_pattern_resolution() {

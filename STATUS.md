@@ -248,7 +248,7 @@ row updates above; this list is the single place to check "did we forget".
 - CPU small-T (<8) Q4_K matmat generic path (quant lane follow-up; T≥8 tiled ✓).
 - Unigram-SPM models: merge-based SPM cannot reproduce Viterbi tokenisation (squeeze + llama.cpp alike); real llama vocabs are BPE-trained — accept.
 - SPM precompiled_charsmap: NFKC approximation shipped in SPM encode (validated 10/10 vs default-normalizer sentencepiece model; SQUEEZE_NO_NFKC=1 escape). Residual: charsmap extras beyond NFKC. Unigram-SPM models unsupported by merge-based SPM (llama.cpp same) — accept until a target needs UGM.
-- Rope scaling modes (linear/yarn/llama3) not applied at runtime (converter writes metadata + warns); needed only for long-context-scaled checkpoints.
+- Rope scaling: DONE for linear/yarn/llama3 formulas (CPU+CUDA inv_freqs buffers, attn factors; unit-tested vs Python HF-formula oracle; yarn tiny-model CPU≡GPU verified). Remaining: dynamic/longrope types error loudly at load; llama3-type GGUFs from llama.cpp conversion encode as yarn (covered) or precomputed rope_freqs tensors (ignored — computed freqs must match params).
 - qwen35 pre-type aliased to qwen2 pattern (\p{M} combining-mark approximation, audit2 §2.1/R7).
 - Gemma softcap paths (attn/final) implemented but only synthetic-tested (softcap=None fixture); real Gemma3-1B file verified CPU≡GPU (post-norm name variants + local-rope default fixed from it). Gemma2 arch string untested on a real file; softcap-active configs untested end-to-end.
 - 0.5B decode ~5% slower at default 12 threads than at 4 (trade-off for 1.7B-optimal defaults; SQUEEZE_THREADS=4 restores). Revisit with size-adaptive defaults if pool limits become runtime-adjustable.

@@ -59,6 +59,10 @@ pub struct CudaGemma {
     _module: Arc<cudarc::driver::CudaModule>,
     stream: Arc<CudaStream>,
     kv_cap: usize,
+    freqs_main_dev: CudaSlice<f32>,
+    freqs_swa_dev: Option<CudaSlice<f32>>,
+    attn_main: f32,
+    attn_swa: f32,
     attn_scale: f32,
     attn_softcap: f32,
     final_softcap: f32,
@@ -145,6 +149,15 @@ impl CudaGemma {
         let kv_dim = (cfg.head_count_kv * cfg.head_dim()) as usize;
         let q_dim = cfg.head_count as usize * cfg.head_dim() as usize;
         let nl = cfg.block_count as usize;
+        let (freqs_main, attn_main) = cfg.rope_freqs(cfg.rope_freq_base, cfg.head_dim() as usize);
+        let freqs_main_dev = stream.clone_htod(&freqs_main[..]).map_err(|e| e.to_string())?;
+        let (freqs_swa_dev, attn_swa) = match cfg.rope_freq_base_swa {
+            Some(base_swa) => {
+                let (fs, a) = cfg.rope_freqs(base_swa, cfg.head_dim() as usize);
+                (Some(stream.clone_htod(&fs[..]).map_err(|e| e.to_string())?), a)
+            }
+            None => (None, 1.0),
+        };
         let is_27b = (cfg.arch == "gemma3" && cfg.block_count == 62)
             || (cfg.arch == "gemma2" && cfg.block_count == 46);
         let attn_scale = if is_27b {
@@ -161,7 +174,7 @@ impl CudaGemma {
             output_norm: idx("output_norm.weight")?,
             output, output_bias: idx_opt("output.bias"),
             tensors_dev, ty_cache: m.tensors().iter().map(|t| t.ty).collect(),
-            fns, _module: module, stream, kv_cap, attn_scale, attn_softcap, final_softcap,
+            fns, _module: module, stream, kv_cap, freqs_main_dev, freqs_swa_dev, attn_main, attn_swa, attn_scale, attn_softcap, final_softcap,
             x: alloc(embd)?, h: alloc(embd)?, tmp: alloc(embd)?,
             q: alloc(q_dim)?, k: alloc(kv_dim)?, v: alloc(kv_dim)?, attn: alloc(q_dim)?,
             gate: alloc(ff)?, up: alloc(ff)?, mid: alloc(ff)?,
@@ -484,22 +497,24 @@ impl CudaGemma {
             self.qknorm(l_kn, &self.k, kv_heads, hd, kv_dim, 1)?;
             // rope q,k
             {
-                let log_base = (self.cfg.rope_base_for(li) as f32).ln();
-                let (h_i, pos_i, hd_i, lb) = (heads as i32, pos as i32, hd as i32, log_base);
+                let use_swa = self.cfg.rope_freq_base_swa.is_some() && self.cfg.is_swa(li);
+                let freqs_dev: &CudaSlice<f32> = if use_swa { self.freqs_swa_dev.as_ref().unwrap() } else { &self.freqs_main_dev };
+                let attn_f = if use_swa { self.attn_swa } else { self.attn_main };
+                let (h_i, pos_i, hd_i) = (heads as i32, pos as i32, hd as i32);
                 let pairs = (heads * hd / 2) as u32;
                 if graph_mode {
                     let pos_view = self.dev_state.slice(1..2);
                     launch!(self, "rope_kernel_graph", ((pairs + BLOCK - 1) / BLOCK, 1, 1), BLOCK, 0,
-                            [&mut self.q, &h_i, &hd_i, &pos_view, &lb]);
+                            [&mut self.q, &h_i, &hd_i, &pos_view, freqs_dev, &attn_f]);
                     let (kh_i, pairs_k) = (kv_heads as i32, (kv_heads * hd / 2) as u32);
                     launch!(self, "rope_kernel_graph", ((pairs_k + BLOCK - 1) / BLOCK, 1, 1), BLOCK, 0,
-                            [&mut self.k, &kh_i, &hd_i, &pos_view, &lb]);
+                            [&mut self.k, &kh_i, &hd_i, &pos_view, freqs_dev, &attn_f]);
                 } else {
                     launch!(self, "rope_kernel", ((pairs + BLOCK - 1) / BLOCK, 1, 1), BLOCK, 0,
-                            [&mut self.q, &h_i, &hd_i, &pos_i, &lb]);
+                            [&mut self.q, &h_i, &hd_i, &pos_i, freqs_dev, &attn_f]);
                     let (kh_i, pairs_k) = (kv_heads as i32, (kv_heads * hd / 2) as u32);
                     launch!(self, "rope_kernel", ((pairs_k + BLOCK - 1) / BLOCK, 1, 1), BLOCK, 0,
-                            [&mut self.k, &kh_i, &hd_i, &pos_i, &lb]);
+                            [&mut self.k, &kh_i, &hd_i, &pos_i, freqs_dev, &attn_f]);
                 }
             }
             // kv store (Q8_0 quantize)
@@ -628,7 +643,9 @@ impl CudaGemma {
         }
         for li in 0..self.layers.len() {
             let l = self.layers[li];
-            let log_base = (self.cfg.rope_base_for(li) as f32).ln();
+            let use_swa_rope = self.cfg.rope_freq_base_swa.is_some() && self.cfg.is_swa(li);
+            let freqs_dev: &CudaSlice<f32> = if use_swa_rope { self.freqs_swa_dev.as_ref().unwrap() } else { &self.freqs_main_dev };
+            let attn_f = if use_swa_rope { self.attn_swa } else { self.attn_main };
             // rmsnorm batched x -> h
             {
                 let ty = self.ty_of(l.attn_norm) as i32;
@@ -651,12 +668,12 @@ impl CudaGemma {
                 let pairs = (t_count * heads * hd / 2) as u32;
                 let pairs_i = pairs as i32;
                 launch!(self, "rope_batched_kernel", ((pairs + BLOCK - 1) / BLOCK, 1, 1), BLOCK, 0,
-                        [&mut qbuf, &h_i, &hd_i, &pos_i, &log_base, &stride_q, &pairs_i]);
+                        [&mut qbuf, &h_i, &hd_i, &pos_i, freqs_dev, &attn_f, &stride_q, &pairs_i]);
                 let (kh_i, stride_k) = (kv_heads as i32, kv_dim as i32);
                 let pairs_k = (t_count * kv_heads * hd / 2) as u32;
                 let pairs_k_i = pairs_k as i32;
                 launch!(self, "rope_batched_kernel", ((pairs_k + BLOCK - 1) / BLOCK, 1, 1), BLOCK, 0,
-                        [&mut kbuf, &kh_i, &hd_i, &pos_i, &log_base, &stride_k, &pairs_k_i]);
+                        [&mut kbuf, &kh_i, &hd_i, &pos_i, freqs_dev, &attn_f, &stride_k, &pairs_k_i]);
             }
             // kv store batched (Q8_0 quantize)
             {

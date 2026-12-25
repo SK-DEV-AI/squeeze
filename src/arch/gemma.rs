@@ -170,17 +170,18 @@ impl<'m> Gemma<'m> {
         }
         let need_swa_rope = self.cfg.rope_freq_base_swa.is_some()
             && (0..self.layers.len()).any(|li| self.cfg.is_swa(li));
+        let (freqs_main, attn_main) = self.cfg.rope_freqs(self.cfg.rope_freq_base, hd);
+        let (freqs_swa, attn_swa) = if need_swa_rope {
+            self.cfg.rope_freqs(self.cfg.rope_freq_base_swa.unwrap(), hd)
+        } else { (Vec::new(), 1.0) };
         for i in 0..hd / 2 {
-            let freq = self.cfg.rope_freq_base.powf(-((2 * i) as f64) / hd as f64) as f32;
-            let ang = pos as f32 * freq;
-            self.rope_cos[i] = ang.cos();
-            self.rope_sin[i] = ang.sin();
+            let ang = pos as f32 * freqs_main[i];
+            self.rope_cos[i] = ang.cos() * attn_main;
+            self.rope_sin[i] = ang.sin() * attn_main;
             if need_swa_rope {
-                let base_swa = self.cfg.rope_freq_base_swa.unwrap();
-                let freq_s = base_swa.powf(-((2 * i) as f64) / hd as f64) as f32;
-                let ang_s = pos as f32 * freq_s;
-                self.rope_cos_swa[i] = ang_s.cos();
-                self.rope_sin_swa[i] = ang_s.sin();
+                let ang_s = pos as f32 * freqs_swa[i];
+                self.rope_cos_swa[i] = ang_s.cos() * attn_swa;
+                self.rope_sin_swa[i] = ang_s.sin() * attn_swa;
             }
         }
 
@@ -298,6 +299,10 @@ impl<'m> Gemma<'m> {
         let mut sin = vec![0.0f32; t_count * half];
         let need_swa_rope = self.cfg.rope_freq_base_swa.is_some()
             && (0..self.layers.len()).any(|li| self.cfg.is_swa(li));
+        let (freqs_main, attn_main) = self.cfg.rope_freqs(self.cfg.rope_freq_base, hd);
+        let (freqs_swa, attn_swa) = if need_swa_rope {
+            self.cfg.rope_freqs(self.cfg.rope_freq_base_swa.unwrap(), hd)
+        } else { (Vec::new(), 1.0) };
         let mut cos_swa = vec![0.0f32; t_count * half];
         let mut sin_swa = vec![0.0f32; t_count * half];
         {
@@ -313,16 +318,13 @@ impl<'m> Gemma<'m> {
                 for val in x[idx * embd..(idx + 1) * embd].iter_mut() { *val *= emb_scale; }
                 let pos = start_pos + idx;
                 for i in 0..half {
-                    let freq = self.cfg.rope_freq_base.powf(-((2 * i) as f64) / hd as f64) as f32;
-                    let ang = pos as f32 * freq;
-                    cos[idx * half + i] = ang.cos();
-                    sin[idx * half + i] = ang.sin();
+                    let ang = pos as f32 * freqs_main[i];
+                    cos[idx * half + i] = ang.cos() * attn_main;
+                    sin[idx * half + i] = ang.sin() * attn_main;
                     if need_swa_rope {
-                        let base_swa = self.cfg.rope_freq_base_swa.unwrap();
-                        let freq_s = base_swa.powf(-((2 * i) as f64) / hd as f64) as f32;
-                        let ang_s = pos as f32 * freq_s;
-                        cos_swa[idx * half + i] = ang_s.cos();
-                        sin_swa[idx * half + i] = ang_s.sin();
+                        let ang_s = pos as f32 * freqs_swa[i];
+                        cos_swa[idx * half + i] = ang_s.cos() * attn_swa;
+                        sin_swa[idx * half + i] = ang_s.sin() * attn_swa;
                     }
                 }
             }

@@ -383,13 +383,12 @@ impl<'m> Qwen35<'m> {
     }
 
     fn rope_tables(&mut self, pos: usize) {
-        let base = self.cfg.rope_freq_base;
         let n_rot = self.n_rot;
+        let (freqs, attn) = self.cfg.rope_freqs(self.cfg.rope_freq_base, n_rot);
         for i in 0..n_rot / 2 {
-            let freq = base.powf(-((2 * i) as f64) / n_rot as f64) as f32;
-            let ang = pos as f32 * freq;
-            self.rope_cos[i] = ang.cos();
-            self.rope_sin[i] = ang.sin();
+            let ang = pos as f32 * freqs[i];
+            self.rope_cos[i] = ang.cos() * attn;
+            self.rope_sin[i] = ang.sin() * attn;
         }
     }
 
@@ -627,6 +626,7 @@ impl<'m> Qwen35<'m> {
                 let (per, bb, _) = crate::gguf::type_block(t.ty).unwrap();
                 let rb = embd / per as usize * bb as usize;
                 let bytes = self.m.tensor_bytes(t);
+                let (freqs_main, attn_main) = self.cfg.rope_freqs(self.cfg.rope_freq_base, n_rot);
                 for (idx, &id) in ids[offset..offset + bt].iter().enumerate() {
                     if id as usize >= self.vocab { return Err("token id out of vocab".into()); }
                     let row = &bytes[id as usize * rb..(id as usize + 1) * rb];
@@ -634,10 +634,9 @@ impl<'m> Qwen35<'m> {
                         .map_err(|e| e.to_string())?;
                     let pos = bstart + idx;
                     for i in 0..n_rot / 2 {
-                        let freq = self.cfg.rope_freq_base.powf(-((2 * i) as f64) / n_rot as f64) as f32;
-                        let ang = pos as f32 * freq;
-                        cosbuf[idx * (n_rot / 2) + i] = ang.cos();
-                        sinbuf[idx * (n_rot / 2) + i] = ang.sin();
+                        let ang = pos as f32 * freqs_main[i];
+                        cosbuf[idx * (n_rot / 2) + i] = ang.cos() * attn_main;
+                        sinbuf[idx * (n_rot / 2) + i] = ang.sin() * attn_main;
                     }
                 }
             }

@@ -250,14 +250,14 @@ extern "C" __global__ void mul_scalar_kernel(float* __restrict__ x, float s, int
 extern "C" __global__ void copy_f32_kernel(const float* __restrict__ src, float* __restrict__ dst, int n) {
     for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x) dst[i] = src[i];
 }
-extern "C" __global__ void rope_kernel(float* __restrict__ v, int heads, int hd, int pos, float log_base) {
+extern "C" __global__ void rope_kernel(float* __restrict__ v, int heads, int hd, int pos,
+                                       const float* __restrict__ inv_freqs, float attn_factor) {
     int half = hd / 2;
     int idx = blockIdx.x * blockDim.x + threadIdx.x;
     if (idx >= heads * half) return;
     int head = idx / half, i = idx % half;
-    float freq = expf(-(2.0f * (float)i / (float)hd) * log_base);
-    float ang = (float)pos * freq;
-    float c = cosf(ang), s = sinf(ang);
+    float ang = (float)pos * inv_freqs[i];
+    float c = cosf(ang) * attn_factor, s = sinf(ang) * attn_factor;
     float* base = v + head * hd;
     float a = base[i], b = base[i + half];
     base[i] = a * c - b * s;
@@ -1233,7 +1233,8 @@ extern "C" __global__ void add_bias_batched_kernel(float* __restrict__ dst, cons
 }
 
 extern "C" __global__ void rope_batched_kernel(float* __restrict__ v, int heads, int hd,
-                                               int pos0, float log_base, int stride, int total_pairs) {
+                                               int pos0, const float* __restrict__ inv_freqs, float attn_factor,
+                                               int stride, int total_pairs) {
     int half = hd / 2;
     int idx = blockIdx.x * blockDim.x + threadIdx.x;
     if (idx >= total_pairs) return;
@@ -1241,9 +1242,8 @@ extern "C" __global__ void rope_batched_kernel(float* __restrict__ v, int heads,
     int rem = idx % (heads * half);
     int head = rem / half, i = rem % half;
     int pos = pos0 + token;
-    float freq = expf(-(2.0f * (float)i / (float)hd) * log_base);
-    float ang = (float)pos * freq;
-    float c = cosf(ang), s = sinf(ang);
+    float ang = (float)pos * inv_freqs[i];
+    float c = cosf(ang) * attn_factor, s = sinf(ang) * attn_factor;
     float* base = v + (size_t)token * stride + head * hd;
     float a = base[i], b = base[i + half];
     base[i] = a * c - b * s;
@@ -1276,15 +1276,15 @@ extern "C" __global__ void copy_dequant_token_graph_kernel(const uint8_t* __rest
 }
 
 extern "C" __global__ void rope_kernel_graph(float* __restrict__ v, int heads, int hd,
-                                             const int* __restrict__ pos_ptr, float log_base) {
+                                             const int* __restrict__ pos_ptr,
+                                             const float* __restrict__ inv_freqs, float attn_factor) {
     int pos = *pos_ptr;
     int half = hd / 2;
     int idx = blockIdx.x * blockDim.x + threadIdx.x;
     if (idx >= heads * half) return;
     int head = idx / half, i = idx % half;
-    float freq = expf(-(2.0f * (float)i / (float)hd) * log_base);
-    float ang = (float)pos * freq;
-    float c = cosf(ang), s = sinf(ang);
+    float ang = (float)pos * inv_freqs[i];
+    float c = cosf(ang) * attn_factor, s = sinf(ang) * attn_factor;
     float* base = v + head * hd;
     float a = base[i], b = base[i + half];
     base[i] = a * c - b * s;
