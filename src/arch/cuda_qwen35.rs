@@ -152,7 +152,7 @@ impl CudaQwen35 {
                      "attn_kernel_q8", "attn_batched_kernel_q8", "attn_fa2_kernel_q8_128", "attn_fa2_kernel_q8_256", "attn_kernel_q8s128", "quantize_q8_batched_kernel", "quantize_q8_kernel", "gemv_int8_kernel", "gemv_q6k_int8_kernel",
                      "rmsnorm_batched_kernel", "gemm_tiled_kernel", "gemm_mma_kernel", "gemm_mma_128x64", "gemm_mma_64x128", "gemm_mma_128x128", "add_bias_batched_kernel", "qknorm_kernel", "gemv_q4k_int8_kernel",
                      "copy_rows_dequant_kernel",
-                     "q35_conv_kernel", "q35_beta_alpha_kernel", "q35_l2norm_kernel", "q35_scan_kernel",
+                     "q35_conv_kernel", "q35_beta_alpha_kernel", "q35_l2norm_kernel", "q35_scan_kernel", "q35_scan2_dk128_kernel", "q35_scan2_dk16_kernel",
                      "q35_gated_norm_kernel", "q35_qgate_split_kernel", "q35_sigmoid_mul_kernel",
                      "q35_rope_partial_kernel", "q35_rope_partial_batched_kernel"] {
             let f = module.load_function(name).map_err(|e| e.to_string())?;
@@ -281,6 +281,14 @@ impl CudaQwen35 {
     pub fn vocab(&self) -> usize { self.vocab }
     pub fn config(&self) -> &ArchConfig { &self.cfg }
     pub fn state_pos(&self) -> usize { self.state_pos }
+
+    /// Warp-sharded scan (q35_scan2_*) behind env opt-in; kernel templates
+    /// exist only for dk=16/128 and require dv % 4 == 0 (column grouping).
+    fn scan2_enabled(&self) -> bool {
+        std::env::var_os("SQUEEZE_Q35_SCAN2").is_some_and(|v| v != "0")
+            && (self.dk == 128 || self.dk == 16)
+            && self.dv % 4 == 0
+    }
 
     pub fn reset_state(&mut self) -> Res<()> {
         let zero = 0.0f32;
@@ -586,9 +594,18 @@ impl CudaQwen35 {
                     let (t_i, c_i, hk_i, hv_i, dk_i, dv_i, kd_i, vd_i) =
                         (1i32, conv_dim as i32, hk as i32, hv as i32, self.dk as i32, self.dv as i32,
                          key_dim as i32, value_dim as i32);
-                    launch!(self, "q35_scan_kernel", (hv as u32, 1, 1), 128, 0,
-                            [&state, &self.qkv_post, &self.beta_buf, &self.alpha_buf, &mut self.o_buf,
-                             &t_i, &c_i, &hk_i, &hv_i, &dk_i, &dv_i, &kd_i, &vd_i]);
+                    if self.scan2_enabled() {
+                        let col_groups = ((self.dv as u32) + 3) / 4;
+                        let grid = (hv as u32 * col_groups + 3) / 4;
+                        let sname = if self.dk == 128 { "q35_scan2_dk128_kernel" } else { "q35_scan2_dk16_kernel" };
+                        launch!(self, sname, (grid, 1, 1), 128, 0,
+                                [&state, &self.qkv_post, &self.beta_buf, &self.alpha_buf, &mut self.o_buf,
+                                 &t_i, &c_i, &hk_i, &hv_i, &dk_i, &dv_i, &kd_i, &vd_i]);
+                    } else {
+                        launch!(self, "q35_scan_kernel", (hv as u32, 1, 1), 128, 0,
+                                [&state, &self.qkv_post, &self.beta_buf, &self.alpha_buf, &mut self.o_buf,
+                                 &t_i, &c_i, &hk_i, &hv_i, &dk_i, &dv_i, &kd_i, &vd_i]);
+                    }
                 }
                 // gated norm
                 {
@@ -846,9 +863,18 @@ impl CudaQwen35 {
                     let (t_i, c_i, hk_i, hv_i, dk_i, dv_i, kd_i, vd_i) =
                         (t_count as i32, conv_dim as i32, hk as i32, hv as i32, self.dk as i32, self.dv as i32,
                          key_dim as i32, value_dim as i32);
-                    launch!(self, "q35_scan_kernel", (hv as u32, 1, 1), 128, 0,
-                            [&state, &postbuf, &betabuf, &alphabuf, &mut obuf,
-                             &t_i, &c_i, &hk_i, &hv_i, &dk_i, &dv_i, &kd_i, &vd_i]);
+                    if self.scan2_enabled() {
+                        let col_groups = ((self.dv as u32) + 3) / 4;
+                        let grid = (hv as u32 * col_groups + 3) / 4;
+                        let sname = if self.dk == 128 { "q35_scan2_dk128_kernel" } else { "q35_scan2_dk16_kernel" };
+                        launch!(self, sname, (grid, 1, 1), 128, 0,
+                                [&state, &postbuf, &betabuf, &alphabuf, &mut obuf,
+                                 &t_i, &c_i, &hk_i, &hv_i, &dk_i, &dv_i, &kd_i, &vd_i]);
+                    } else {
+                        launch!(self, "q35_scan_kernel", (hv as u32, 1, 1), 128, 0,
+                                [&state, &postbuf, &betabuf, &alphabuf, &mut obuf,
+                                 &t_i, &c_i, &hk_i, &hv_i, &dk_i, &dv_i, &kd_i, &vd_i]);
+                    }
                 }
                 // gated norm
                 {
