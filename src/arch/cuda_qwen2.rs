@@ -87,7 +87,7 @@ impl CudaQwen2 {
         let mut fns = HashMap::new();
         for name in ["gemv_kernel", "copy_dequant_kernel", "rmsnorm_kernel", "add_bias_kernel",
                      "add_inplace_kernel", "silu_mul_kernel", "copy_f32_kernel", "rope_kernel",
-                     "attn_kernel_q8", "attn_batched_kernel_q8", "attn_kernel_q8s128", "quantize_q8_batched_kernel", "quantize_q8_kernel", "gemv_int8_kernel", "gemv_q6k_int8_kernel",
+                     "attn_kernel_q8", "attn_batched_kernel_q8", "attn_fa2_kernel_q8_128", "attn_fa2_kernel_q8_256", "attn_kernel_q8s128", "quantize_q8_batched_kernel", "quantize_q8_kernel", "gemv_int8_kernel", "gemv_q6k_int8_kernel",
                      "rmsnorm_batched_kernel", "gemm_tiled_kernel", "gemm_mma_kernel", "gemm_mma_128x64", "gemm_mma_64x128", "gemm_mma_128x128", "add_bias_batched_kernel", "qknorm_kernel", "gemv_q4k_int8_kernel",
                      "rope_batched_kernel", "copy_rows_dequant_kernel"] {
             let f = module.load_function(name).map_err(|e| e.to_string())?;
@@ -472,13 +472,21 @@ impl CudaQwen2 {
                 let (pos_i, hd_i, kvd_i, cap_i, embd_i) =
                     (start_pos as i32, hd as i32, kv_dim as i32, self.kv_cap as i32, embd as i32);
                 let scale = (hd as f32).sqrt().recip();
-                // Batched (prefill) attention: direct kernel measured faster at large T
-                // (staged variant re-loads KV tiles per (head,token) block).
-                let aname = "attn_batched_kernel_q8";
+                // Batched (prefill) attention: FA2 query-blocked kernel for
+                // hd 128/256 (KV tiles staged once per 16-query block); direct
+                // kernel fallback for other head dims.
                 let swin = self.cfg.layer_window(li).map(|w| w as i32).unwrap_or(0);
                 let softcap0 = 0.0f32;
-                launch!(self, aname, (heads as u32, t_count as u32, 1), 128, 0,
-                        [&qbuf, &kk, &ks, &vv, &vs, &mut abuf, &pos_i, &hd_i, &group, &kvd_i, &cap_i, &scale, &embd_i, &swin, &softcap0]);
+                if hd == 128 || hd == 256 {
+                    let fa2name = if hd == 128 { "attn_fa2_kernel_q8_128" } else { "attn_fa2_kernel_q8_256" };
+                    let t_i = t_count as i32;
+                    let grid_y = ((t_count as u32) + 15) / 16;
+                    launch!(self, fa2name, (heads as u32, grid_y, 1), 128, 0,
+                            [&qbuf, &kk, &ks, &vv, &vs, &mut abuf, &pos_i, &t_i, &group, &kvd_i, &scale, &softcap0, &swin, &embd_i]);
+                } else {
+                    launch!(self, "attn_batched_kernel_q8", (heads as u32, t_count as u32, 1), 128, 0,
+                            [&qbuf, &kk, &ks, &vv, &vs, &mut abuf, &pos_i, &hd_i, &group, &kvd_i, &cap_i, &scale, &embd_i, &swin, &softcap0]);
+                }
             }
             self.gemm_batched(l.attn_out, &abuf, &hbuf, embd, embd, t_count)?;
             self.add_inplace(&xbuf, &hbuf, t_count * embd)?;
