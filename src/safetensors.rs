@@ -1,7 +1,9 @@
 //! HuggingFace safetensors → GGUF converter (`squeeze convert`).
 //!
-//! Scope v1: architectures `llama`, `qwen2`, `qwen3` (dense, from
-//! `config.json` `model_type`); dtypes F32/F16/BF16 passed through to ggml
+//! Scope v1: architectures `llama`, `qwen2`, `qwen3`, `gemma2`, `gemma3`
+//! (dense text-only, from `config.json` `model_type`; gemma3 multimodal
+//! checkpoints contribute their `text_config` + `model.language_model.*`
+//! tensors, vision tensors are skipped); dtypes F32/F16/BF16 passed through to ggml
 //! types 0/1/30 with tensor bytes copied as-is and dims reversed into ggml
 //! order (ggml `dims[0]` = safetensors last dim = contiguous) — with one
 //! llama.cpp-mandated exception: 1-D tensors (norms, biases) are written as
@@ -277,12 +279,7 @@ fn load_tensors(dir: &Path) -> Result<(Vec<Shard>, HashMap<String, SrcTensor>)> 
 // HF config.json → architecture params
 // ---------------------------------------------------------------------------
 
-fn req_u64(cfg: &Json, keys: &[&str], what: &str) -> Result<u64> {
-    for k in keys {
-        if let Some(v) = cfg.get(k).and_then(|v| v.as_u64()) { return Ok(v); }
-    }
-    Err(format!("config.json: missing {what} (tried keys {keys:?})"))
-}
+
 fn opt_u64(cfg: &Json, keys: &[&str]) -> Option<u64> {
     keys.iter().find_map(|k| cfg.get(k).and_then(|v| v.as_u64()))
 }
@@ -312,8 +309,11 @@ struct RopeCfg {
 fn rope_cfg(cfg: &Json) -> RopeCfg {
     // Sources mirror llama.cpp base.py: rope_parameters.full_attention (or the
     // flat rope_parameters dict), else legacy rope_scaling; rope_theta also
-    // lives at top level in older configs.
-    let rp = cfg.get("rope_parameters");
+    // lives at top level in older configs. Gemma3 multimodal checkpoints nest
+    // rope_parameters inside text_config (llama.cpp merges text_config over
+    // the root config) — look there first.
+    let tc = cfg.get("text_config").filter(|v| matches!(v, Json::Obj(_)));
+    let rp = tc.and_then(|t| t.get("rope_parameters")).or_else(|| cfg.get("rope_parameters"));
     let full = rp.and_then(|r| r.get("full_attention")).or(rp);
     let scaling = cfg.get("rope_scaling");
     let pick = |keys: &[&str]| -> Option<f64> {
@@ -321,7 +321,9 @@ fn rope_cfg(cfg: &Json) -> RopeCfg {
             .or_else(|| scaling.and_then(|v| opt_f64(v, keys)))
     };
     let mut r = RopeCfg::default();
-    r.theta = pick(&["rope_theta"]).or_else(|| opt_f64(cfg, &["rope_theta"]));
+    r.theta = pick(&["rope_theta"])
+        .or_else(|| tc.and_then(|t| opt_f64(t, &["rope_theta"])))
+        .or_else(|| opt_f64(cfg, &["rope_theta"]));
     r.rope_type = full.and_then(|v| opt_str(v, &["rope_type"]))
         .or_else(|| scaling.and_then(|v| opt_str(v, &["rope_type"])));
     r.factor = pick(&["factor"]);
@@ -355,47 +357,96 @@ struct ArchParams {
     sliding_window: Option<u64>,
     sliding_pattern: Option<Vec<i32>>,
     vocab_size: Option<u64>,
+    /// Gemma2 attention-logit softcap (HF default 50.0).
+    attn_logit_softcapping: Option<f64>,
+    /// Final-logit softcap (Gemma2 HF default 30.0; Gemma3 optional).
+    final_logit_softcapping: Option<f64>,
+    /// Fold +1 into every norm weight at conversion (Gemma RMSNorm semantics:
+    /// HF computes x * (1 + w); GGUF/squeeze runtime stores w' = w + 1).
+    norm_shift: bool,
+}
+
+fn is_gemma_arch(arch: &str) -> bool {
+    matches!(arch, "gemma2" | "gemma3")
 }
 
 fn parse_config(cfg: &Json) -> Result<ArchParams> {
     let arch = cfg.get("model_type").and_then(|v| v.as_str())
         .ok_or("config.json: missing model_type")?.to_string();
-    if !matches!(arch.as_str(), "llama" | "qwen2" | "qwen3") {
+    if !matches!(arch.as_str(), "llama" | "qwen2" | "qwen3" | "gemma2" | "gemma3") {
         return Err(format!(
-            "unsupported arch {arch:?}: squeeze convert v1 supports llama, qwen2, qwen3"));
+            "unsupported arch {arch:?}: squeeze convert v1 supports llama, qwen2, qwen3, gemma2, gemma3"));
     }
-    let embedding_length = req_u64(cfg, &["hidden_size", "n_embd", "dim"], "hidden_size")?;
-    let head_count = req_u64(cfg, &["num_attention_heads", "n_head", "n_heads"], "num_attention_heads")?;
-    let head_dim = embedding_length / head_count.max(1);
-    if let Some(hd) = opt_u64(cfg, &["head_dim"]) {
-        if hd != head_dim {
-            return Err(format!(
-                "config.json head_dim {hd} != hidden_size/num_attention_heads ({head_dim}): \
-                 squeeze derives head_dim from embedding/heads and has no key_length override"));
+    let gemma = is_gemma_arch(&arch);
+    // Gemma3 multimodal checkpoints nest the text config (llama.cpp base.py
+    // merges text_config over the root): text_config fields win.
+    let tc = cfg.get("text_config").filter(|v| matches!(v, Json::Obj(_)));
+    let eff_u64 = |keys: &[&str]| -> Option<u64> {
+        tc.and_then(|t| opt_u64(t, keys)).or_else(|| opt_u64(cfg, keys))
+    };
+    let eff_f64 = |keys: &[&str]| -> Option<f64> {
+        tc.and_then(|t| opt_f64(t, keys)).or_else(|| opt_f64(cfg, keys))
+    };
+    let req_eff = |keys: &[&str], what: &str| -> Result<u64> {
+        eff_u64(keys).ok_or_else(|| format!("config.json: missing {what} (tried keys {keys:?})"))
+    };
+    let embedding_length = req_eff(&["hidden_size", "n_embd", "dim"], "hidden_size")?;
+    let head_count = req_eff(&["num_attention_heads", "n_head", "n_heads"], "num_attention_heads")?;
+    let derived_hd = embedding_length / head_count.max(1);
+    // Gemma-family checkpoints carry an explicit head_dim that may differ
+    // from hidden/heads (written as attention.key_length; the squeeze
+    // runtime honours the override). Other archs must agree with derived.
+    let head_dim = match eff_u64(&["head_dim"]) {
+        Some(hd) => {
+            if hd != derived_hd && !gemma {
+                return Err(format!(
+                    "config.json head_dim {hd} != hidden_size/num_attention_heads ({derived_hd}): \
+                     squeeze derives head_dim from embedding/heads for non-gemma archs"));
+            }
+            hd
         }
-    }
-    let block_count = req_u64(cfg, &["num_hidden_layers", "n_layer", "num_layers"], "num_hidden_layers")?;
-    let context_length = req_u64(cfg,
-        &["max_position_embeddings", "n_ctx", "n_positions", "max_length",
+        None => derived_hd,
+    };
+    let block_count = req_eff(&["num_hidden_layers", "n_layer", "num_layers"], "num_hidden_layers")?;
+    let context_length = req_eff(&["max_position_embeddings", "n_ctx", "n_positions", "max_length",
           "max_sequence_length", "model_max_length"], "max_position_embeddings")?;
     // HF class defaults when the checkpoint omits the field (Qwen2/3Config
-    // rms_norm_eps=1e-6, rope_theta qwen2=1e4/qwen3=1e6; LlamaConfig 1e-5/1e4).
-    let rms_eps = opt_f64(cfg, &["rms_norm_eps", "norm_eps"])
+    // rms_norm_eps=1e-6, rope_theta qwen2=1e4/qwen3=1e6; LlamaConfig 1e-5/1e4;
+    // Gemma3TextConfig global theta 1e6, Gemma2 1e4).
+    let rms_eps = eff_f64(&["rms_norm_eps", "norm_eps"])
         .unwrap_or(if arch == "llama" { 1e-5 } else { 1e-6 });
     let rope = rope_cfg(cfg);
-    let rope_theta = rope.theta.unwrap_or(if arch == "qwen3" { 1_000_000.0 } else { 10_000.0 });
+    let rope_theta = rope.theta.unwrap_or(if arch == "qwen3" || arch == "gemma3" { 1_000_000.0 } else { 10_000.0 });
     // Sliding window: gated on use_sliding_window (HF configs carry a window
-    // value even when disabled) or on an explicit layer_types list.
-    let layer_types: Option<Vec<String>> = cfg.get("layer_types").and_then(|v| v.as_arr())
+    // value even when disabled) or on an explicit layer_types list. Gemma2
+    // always slides (alternating); Gemma3 slides unless pattern == 1
+    // (llama.cpp Gemma3Model.set_gguf_parameters).
+    let layer_types: Option<Vec<String>> = tc.and_then(|t| t.get("layer_types")).or_else(|| cfg.get("layer_types"))
+        .and_then(|v| v.as_arr())
         .map(|a| a.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect());
-    let use_swa = cfg.get("use_sliding_window").and_then(|v| v.as_bool()).unwrap_or(false)
-        || layer_types.as_ref().map(|lt| lt.iter().any(|t| t == "sliding_attention")).unwrap_or(false);
+    let swa_period = eff_u64(&["sliding_window_pattern"]);
+    let use_swa = tc.and_then(|t| t.get("use_sliding_window")).or_else(|| cfg.get("use_sliding_window"))
+            .and_then(|v| v.as_bool()).unwrap_or(false)
+        || layer_types.as_ref().map(|lt| lt.iter().any(|t| t == "sliding_attention")).unwrap_or(false)
+        || arch == "gemma2"
+        || (arch == "gemma3" && swa_period.unwrap_or(6) != 1);
     let (sliding_window, sliding_pattern) = if use_swa {
-        match opt_u64(cfg, &["sliding_window", "sliding_window_size"]) {
+        // HF defaults: Gemma2/Gemma3TextConfig sliding_window = 4096.
+        let win = eff_u64(&["sliding_window", "sliding_window_size"])
+            .or(if gemma { Some(4096) } else { None });
+        match win {
             Some(w) if w > 0 => {
                 let pat = layer_types.as_ref()
                     .filter(|lt| lt.len() as u64 == block_count)
-                    .map(|lt| lt.iter().map(|t| if t == "sliding_attention" { 1 } else { 0 }).collect());
+                    .map(|lt| lt.iter().map(|t| if t == "sliding_attention" { 1 } else { 0 }).collect())
+                    .or_else(|| if gemma {
+                        // HF period rule: layer i slides iff (i+1) % period != 0
+                        // (gemma2 period 2 alternating from layer 0; gemma3 period 6).
+                        let period = swa_period.unwrap_or(if arch == "gemma2" { 2 } else { 6 });
+                        if period > 1 {
+                            Some((0..block_count).map(|i| if (i + 1) % period != 0 { 1 } else { 0 }).collect())
+                        } else { None }
+                    } else { None });
                 (Some(w), pat)
             }
             _ => {
@@ -404,23 +455,42 @@ fn parse_config(cfg: &Json) -> Result<ArchParams> {
             }
         }
     } else { (None, None) };
+    // Logit softcapping (llama.cpp Gemma2Model/Gemma3Model): Gemma2 defaults
+    // attn 50 / final 30; Gemma3 removed attn softcapping (asserted absent
+    // upstream) and keeps an optional final softcap.
+    let attn_logit_softcapping = eff_f64(&["attn_logit_softcapping"]);
+    let final_logit_softcapping = eff_f64(&["final_logit_softcapping"]);
+    let (attn_logit_softcapping, final_logit_softcapping) = match arch.as_str() {
+        "gemma2" => (Some(attn_logit_softcapping.unwrap_or(50.0)),
+                     Some(final_logit_softcapping.unwrap_or(30.0))),
+        "gemma3" => {
+            if attn_logit_softcapping.is_some() {
+                return Err("gemma3 config carries attn_logit_softcapping: Gemma3 removed \
+                            attention-logit softcapping (llama.cpp asserts it absent)".into());
+            }
+            (None, final_logit_softcapping)
+        }
+        _ => (attn_logit_softcapping, final_logit_softcapping),
+    };
     Ok(ArchParams {
-        arch,
+        arch: arch.clone(),
         context_length,
         embedding_length,
         block_count,
-        feed_forward_length: opt_u64(cfg,
-            &["intermediate_size", "n_inner", "hidden_dim", "ffn_dim"]),
+        feed_forward_length: eff_u64(&["intermediate_size", "n_inner", "hidden_dim", "ffn_dim"]),
         head_count,
-        head_count_kv: opt_u64(cfg, &["num_key_value_heads", "n_kv_heads", "num_kv_heads"])
-            .unwrap_or(head_count),
+        head_count_kv: eff_u64(&["num_key_value_heads", "n_kv_heads", "num_kv_heads"])
+            .unwrap_or(if arch == "gemma3" { 4 } else { head_count }),
         head_dim,
         rms_eps,
         rope,
         rope_theta,
         sliding_window,
         sliding_pattern,
-        vocab_size: opt_u64(cfg, &["vocab_size"]),
+        vocab_size: eff_u64(&["vocab_size"]),
+        attn_logit_softcapping,
+        final_logit_softcapping,
+        norm_shift: gemma,
     })
 }
 
@@ -428,7 +498,7 @@ fn parse_config(cfg: &Json) -> Result<ArchParams> {
 // Tensor name mapping (HF → GGUF), per llama.cpp TensorNameMap
 // ---------------------------------------------------------------------------
 
-fn map_tensor_name(hf: &str, block_count: u64) -> Result<Option<String>> {
+fn map_tensor_name(hf: &str, block_count: u64, gemma: bool) -> Result<Option<String>> {
     let (base, suffix) = if let Some(b) = hf.strip_suffix(".weight") {
         (b, ".weight")
     } else if let Some(b) = hf.strip_suffix(".bias") {
@@ -436,7 +506,10 @@ fn map_tensor_name(hf: &str, block_count: u64) -> Result<Option<String>> {
     } else {
         return Ok(None);
     };
+    // llama.cpp TextModel.filter_tensors strips "language_model." anywhere
+    // (Gemma3 multimodal checkpoints nest the text model under it).
     let b = base.strip_prefix("model.").unwrap_or(base);
+    let b = b.strip_prefix("language_model.").unwrap_or(b);
     let mapped: String = if b == "embed_tokens" {
         "token_embd".into()
     } else if b == "norm" {
@@ -459,7 +532,12 @@ fn map_tensor_name(hf: &str, block_count: u64) -> Result<Option<String>> {
             "self_attn.o_proj" => "attn_output",
             "self_attn.q_norm" => "attn_q_norm",
             "self_attn.k_norm" => "attn_k_norm",
-            "post_attention_layernorm" => "ffn_norm",
+            // Gemma sandwich norms (llama.cpp tensor_mapping: ATTN_POST_NORM /
+            // FFN_PRE_NORM / FFN_POST_NORM, GGUF names as in ggml-org files).
+            // Dense llama/qwen keep post_attention_layernorm as the pre-FFN norm.
+            "post_attention_layernorm" => if gemma { "post_attention_norm" } else { "ffn_norm" },
+            "pre_feedforward_layernorm" => if gemma { "ffn_norm" } else { return Ok(None); },
+            "post_feedforward_layernorm" => if gemma { "post_ffw_norm" } else { return Ok(None); },
             "mlp.gate_proj" => "ffn_gate",
             "mlp.up_proj" => "ffn_up",
             "mlp.down_proj" => "ffn_down",
@@ -1095,7 +1173,9 @@ impl<W: Write> Write for CountingWriter<W> {
 
 enum TensorData {
     Shard { shard: usize, start: u64, end: u64, permute_heads: Option<u64>,
-            upcast_f32: bool, dtype: String },
+            upcast_f32: bool, dtype: String,
+            /// Gemma norm fold: write elementwise (x + 1) as f32.
+            norm_shift: bool },
     Generated(Vec<u8>),
 }
 
@@ -1141,13 +1221,16 @@ pub fn convert(hf_dir: &Path, out_path: &Path) -> Result<Report> {
     let (shards, by_hf) = load_tensors(hf_dir)?;
 
     // HF name -> GGUF name, detecting collisions.
+    let gemma = is_gemma_arch(&params.arch);
     let mut gguf_of: HashMap<String, String> = HashMap::new(); // gguf -> hf
     for hf in by_hf.keys() {
-        if let Some(g) = map_tensor_name(hf, params.block_count)? {
+        if let Some(g) = map_tensor_name(hf, params.block_count, gemma)? {
             if let Some(prev) = gguf_of.insert(g.clone(), hf.clone()) {
                 return Err(format!("tensors {prev:?} and {hf:?} both map to GGUF tensor {g:?}"));
             }
-        } else {
+        } else if !(gemma && (hf.contains("vision_tower") || hf.contains("multi_modal_projector")
+            || hf.contains("vision_model"))) {
+            // Text-only converter: Gemma3 vision tensors are expected here.
             eprintln!("warning: skipping unmapped tensor {hf}");
         }
     }
@@ -1187,6 +1270,12 @@ pub fn convert(hf_dir: &Path, out_path: &Path) -> Result<Report> {
                   "ffn_up.weight", "ffn_down.weight"] {
             required.push(format!("blk.{i}.{k}"));
         }
+        if gemma {
+            // Gemma sandwich norms are mandatory (runtime rejects layers
+            // without post-norm tensors).
+            required.push(format!("blk.{i}.post_attention_norm.weight"));
+            required.push(format!("blk.{i}.post_ffw_norm.weight"));
+        }
     }
     let missing: Vec<&str> = required.iter()
         .filter(|g| src(g).is_none())
@@ -1223,11 +1312,16 @@ pub fn convert(hf_dir: &Path, out_path: &Path) -> Result<Report> {
         check(&format!("{p}.attn_q.weight"), &[q_rows, embd])?;
         check(&format!("{p}.attn_k.weight"), &[kv_rows, embd])?;
         check(&format!("{p}.attn_v.weight"), &[kv_rows, embd])?;
-        check(&format!("{p}.attn_output.weight"), &[embd, embd])?;
+        // [embd, heads*hd]: == [embd, embd] except Gemma explicit head_dim.
+        check(&format!("{p}.attn_output.weight"), &[embd, q_rows])?;
         check(&format!("{p}.ffn_norm.weight"), &[embd])?;
         check(&format!("{p}.ffn_gate.weight"), &[ff, embd])?;
         check(&format!("{p}.ffn_up.weight"), &[ff, embd])?;
         check(&format!("{p}.ffn_down.weight"), &[embd, ff])?;
+        if gemma {
+            check(&format!("{p}.post_attention_norm.weight"), &[embd])?;
+            check(&format!("{p}.post_ffw_norm.weight"), &[embd])?;
+        }
         if src(&format!("{p}.attn_q.bias")).is_some() {
             check(&format!("{p}.attn_q.bias"), &[q_rows])?;
         }
@@ -1246,7 +1340,11 @@ pub fn convert(hf_dir: &Path, out_path: &Path) -> Result<Report> {
     }
 
     // Tokenizer (loud failure — no fake tokenizer).
-    let tok = load_tokenizer(hf_dir, &params.arch, &cfg, params.vocab_size)?;
+    let mut tok = load_tokenizer(hf_dir, &params.arch, &cfg, params.vocab_size)?;
+    if gemma && tok.model_kind == "llama" {
+        // llama.cpp Gemma/Gemma2/Gemma3 set_vocab: add_add_space_prefix(False).
+        tok.add_space_prefix = Some(false);
+    }
 
     // ---- metadata ----
     let arch = params.arch.clone();
@@ -1280,9 +1378,22 @@ pub fn convert(hf_dir: &Path, out_path: &Path) -> Result<Report> {
     if let Some(t) = params.rope.swa_theta {
         meta.push((get("rope.freq_base_swa"), Meta::F32(t as f32)));
     }
-    // Rope scaling metadata mirrors llama.cpp base.py; note squeeze currently
-    // applies plain RoPE (freq_base only) and ignores scaling/rope_freqs, so
-    // scaled checkpoints run here but diverge from HF at long positions.
+    if gemma {
+        // llama.cpp writes explicit key/value lengths for the Gemma family;
+        // the runtime's head_dim_override needs them when head_dim was
+        // carried explicitly in config (e.g. 256 with hidden/heads = 288).
+        meta.push((get("attention.key_length"), Meta::U32(hd as u32)));
+        meta.push((get("attention.value_length"), Meta::U32(hd as u32)));
+    }
+    if let Some(sc) = params.attn_logit_softcapping {
+        meta.push((get("attn_logit_softcapping"), Meta::F32(sc as f32)));
+    }
+    if let Some(sc) = params.final_logit_softcapping {
+        meta.push((get("final_logit_softcapping"), Meta::F32(sc as f32)));
+    }
+    // Rope scaling metadata mirrors llama.cpp base.py; the squeeze runtime
+    // applies linear/yarn/llama3 scaling from these keys (config.rs
+    // rope_freqs). Longrope is written but rejected at load (loud error).
     let rope_type_l = params.rope.rope_type.as_deref().unwrap_or("").to_ascii_lowercase();
     let gen_rope_freqs = params.arch == "llama" && rope_type_l == "llama3";
     match rope_type_l.as_str() {
@@ -1290,7 +1401,6 @@ pub fn convert(hf_dir: &Path, out_path: &Path) -> Result<Report> {
             if let Some(f) = params.rope.factor {
                 meta.push((get("rope.scaling.type"), Meta::Str("linear".into())));
                 meta.push((get("rope.scaling.factor"), Meta::F32(f as f32)));
-                eprintln!("warning: rope_type linear: squeeze ignores rope scaling (plain RoPE)");
             }
         }
         "yarn" => {
@@ -1315,18 +1425,16 @@ pub fn convert(hf_dir: &Path, out_path: &Path) -> Result<Report> {
                 if let Some(x) = params.rope.beta_slow {
                     meta.push((get("rope.scaling.yarn_beta_slow"), Meta::F32(x as f32)));
                 }
-                eprintln!("warning: rope_type yarn: squeeze ignores rope scaling (plain RoPE)");
             }
         }
         "su" | "longrope" => {
             meta.push((get("rope.scaling.type"), Meta::Str("longrope".into())));
-            eprintln!("warning: rope_type {rope_type_l}: squeeze ignores rope scaling (plain RoPE)");
+            eprintln!("warning: rope_type {rope_type_l}: written, but squeeze rejects longrope at load");
         }
         "llama3" => {
-            eprintln!("warning: rope_type llama3: rope_freqs tensor written for llama.cpp; \
-                       squeeze ignores it (plain RoPE) and diverges from HF at long positions");
+            eprintln!("warning: rope_type llama3: rope_freqs tensor written for llama.cpp compatibility");
         }
-        "" => {}
+        "" | "default" => {}
         other => eprintln!("warning: unknown rope_type {other:?}: no scaling metadata written"),
     }
     meta.push(("tokenizer.ggml.model".into(), Meta::Str(tok.model_kind.into())));
@@ -1366,6 +1474,10 @@ pub fn convert(hf_dir: &Path, out_path: &Path) -> Result<Report> {
                   "ffn_norm.weight", "ffn_gate.weight", "ffn_up.weight", "ffn_down.weight"] {
             order.push(format!("{p}.{k}"));
         }
+        if gemma {
+            order.push(format!("{p}.post_attention_norm.weight"));
+            order.push(format!("{p}.post_ffw_norm.weight"));
+        }
     }
     let is_llama = params.arch == "llama";
     let mut out_tensors: Vec<OutTensor> = Vec::new();
@@ -1383,7 +1495,12 @@ pub fn convert(hf_dir: &Path, out_path: &Path) -> Result<Report> {
             Some(params.head_count_kv)
         } else { None };
         let upcast_f32 = s.entry.shape.len() <= 1 && s.entry.dtype != "F32";
-        let size_bytes = if upcast_f32 {
+        // Gemma RMSNorm fold (+1) applies to every *_norm.weight tensor
+        // (attn/q/k norms, ffn_norm, post norms, output_norm) — all 1-D.
+        let norm_shift = params.norm_shift && gname.ends_with("_norm.weight");
+        debug_assert!(!norm_shift || permute_heads.is_none(),
+                      "norm-shift and Q/K permute must not coincide ({gname})");
+        let size_bytes = if upcast_f32 || norm_shift {
             s.entry.shape.iter().product::<u64>() * 4
         } else {
             s.entry.end - s.entry.start
@@ -1394,7 +1511,7 @@ pub fn convert(hf_dir: &Path, out_path: &Path) -> Result<Report> {
             ty,
             data: TensorData::Shard {
                 shard: s.shard, start: s.entry.start, end: s.entry.end, permute_heads,
-                upcast_f32, dtype: s.entry.dtype.clone(),
+                upcast_f32, dtype: s.entry.dtype.clone(), norm_shift,
             },
             size_bytes,
         });
@@ -1477,12 +1594,13 @@ pub fn convert(hf_dir: &Path, out_path: &Path) -> Result<Report> {
         }
         debug_assert_eq!(w.n, want);
         match &t.data {
-            TensorData::Shard { shard, start, end, permute_heads, upcast_f32, dtype } => {
+            TensorData::Shard { shard, start, end, permute_heads, upcast_f32, dtype, norm_shift } => {
                 let shard_ref = &shards[*shard];
                 let a = shard_ref.data_start + *start as usize;
                 let b = shard_ref.data_start + *end as usize;
                 let slice = &shard_ref.map[a..b];
                 match *permute_heads {
+                    None if *norm_shift => write_upcast_shifted(&mut w, slice, dtype)?,
                     None if *upcast_f32 => write_upcast(&mut w, slice, dtype)?,
                     None => put(&mut w, slice)?,
                     Some(heads) => {
@@ -1521,6 +1639,24 @@ fn write_upcast(w: &mut impl Write, src: &[u8], dtype: &str) -> Result<()> {
             n = 0;
         }
         buf[n..n + 4].copy_from_slice(&elem_to_f32(chunk, dtype).to_le_bytes());
+        n += 4;
+    }
+    if n > 0 { w.write_all(&buf[..n]).map_err(|e| e.to_string())?; }
+    Ok(())
+}
+
+/// Gemma norm fold: elementwise (x + 1) written as f32 (1-D tensors are
+/// always f32 in GGUF, so this also covers the F16/BF16 upcast).
+fn write_upcast_shifted(w: &mut impl Write, src: &[u8], dtype: &str) -> Result<()> {
+    let eb = dtype_size(dtype).ok_or_else(|| format!("norm-shift: unknown dtype {dtype}"))? as usize;
+    let mut buf = [0u8; 4 * 1024];
+    let mut n = 0usize;
+    for chunk in src.chunks_exact(eb) {
+        if n + 4 > buf.len() {
+            w.write_all(&buf[..n]).map_err(|e| e.to_string())?;
+            n = 0;
+        }
+        buf[n..n + 4].copy_from_slice(&(elem_to_f32(chunk, dtype) + 1.0).to_le_bytes());
         n += 4;
     }
     if n > 0 { w.write_all(&buf[..n]).map_err(|e| e.to_string())?; }
@@ -1623,23 +1759,122 @@ mod tests {
 
     #[test]
     fn tensor_name_mapping() {
-        assert_eq!(map_tensor_name("model.embed_tokens.weight", 2).unwrap().as_deref(),
+        assert_eq!(map_tensor_name("model.embed_tokens.weight", 2, false).unwrap().as_deref(),
                    Some("token_embd.weight"));
-        assert_eq!(map_tensor_name("model.layers.1.self_attn.q_proj.bias", 2).unwrap().as_deref(),
+        assert_eq!(map_tensor_name("model.layers.1.self_attn.q_proj.bias", 2, false).unwrap().as_deref(),
                    Some("blk.1.attn_q.bias"));
-        assert_eq!(map_tensor_name("model.layers.0.self_attn.k_norm.weight", 2).unwrap().as_deref(),
+        assert_eq!(map_tensor_name("model.layers.0.self_attn.k_norm.weight", 2, false).unwrap().as_deref(),
                    Some("blk.0.attn_k_norm.weight"));
-        assert_eq!(map_tensor_name("model.layers.0.mlp.down_proj.weight", 2).unwrap().as_deref(),
+        assert_eq!(map_tensor_name("model.layers.0.mlp.down_proj.weight", 2, false).unwrap().as_deref(),
                    Some("blk.0.ffn_down.weight"));
-        assert_eq!(map_tensor_name("layers.0.mlp.gate_proj.weight", 2).unwrap().as_deref(),
+        assert_eq!(map_tensor_name("layers.0.mlp.gate_proj.weight", 2, false).unwrap().as_deref(),
                    Some("blk.0.ffn_gate.weight"));
-        assert_eq!(map_tensor_name("model.norm.weight", 2).unwrap().as_deref(),
+        assert_eq!(map_tensor_name("model.norm.weight", 2, false).unwrap().as_deref(),
                    Some("output_norm.weight"));
-        assert_eq!(map_tensor_name("lm_head.weight", 2).unwrap().as_deref(),
+        assert_eq!(map_tensor_name("lm_head.weight", 2, false).unwrap().as_deref(),
                    Some("output.weight"));
-        assert_eq!(map_tensor_name("model.rotary_emb.inv_freq", 2).unwrap(), None);
-        assert!(map_tensor_name("model.layers.5.attn_norm.weight", 2).is_err());
-        assert!(map_tensor_name("model.layers.x.self_attn.q_proj.weight", 2).is_err());
+        assert_eq!(map_tensor_name("model.rotary_emb.inv_freq", 2, false).unwrap(), None);
+        assert!(map_tensor_name("model.layers.5.attn_norm.weight", 2, false).is_err());
+        assert!(map_tensor_name("model.layers.x.self_attn.q_proj.weight", 2, false).is_err());
+        // Dense archs: post_attention_layernorm IS the pre-FFN norm.
+        assert_eq!(map_tensor_name("model.layers.0.post_attention_layernorm.weight", 2, false).unwrap().as_deref(),
+                   Some("blk.0.ffn_norm.weight"));
+        assert_eq!(map_tensor_name("model.layers.0.pre_feedforward_layernorm.weight", 2, false).unwrap(), None);
+    }
+
+    #[test]
+    fn tensor_name_mapping_gemma() {
+        // Gemma sandwich norms map to the ggml-org GGUF names.
+        assert_eq!(map_tensor_name("model.layers.1.post_attention_layernorm.weight", 2, true).unwrap().as_deref(),
+                   Some("blk.1.post_attention_norm.weight"));
+        assert_eq!(map_tensor_name("model.layers.1.pre_feedforward_layernorm.weight", 2, true).unwrap().as_deref(),
+                   Some("blk.1.ffn_norm.weight"));
+        assert_eq!(map_tensor_name("model.layers.1.post_feedforward_layernorm.weight", 2, true).unwrap().as_deref(),
+                   Some("blk.1.post_ffw_norm.weight"));
+        assert_eq!(map_tensor_name("model.layers.0.self_attn.q_norm.weight", 2, true).unwrap().as_deref(),
+                   Some("blk.0.attn_q_norm.weight"));
+        // Gemma3 multimodal nesting: language_model. stripped anywhere.
+        assert_eq!(map_tensor_name("model.language_model.embed_tokens.weight", 2, true).unwrap().as_deref(),
+                   Some("token_embd.weight"));
+        assert_eq!(map_tensor_name("model.language_model.layers.0.mlp.up_proj.weight", 2, true).unwrap().as_deref(),
+                   Some("blk.0.ffn_up.weight"));
+        assert_eq!(map_tensor_name("model.language_model.norm.weight", 2, true).unwrap().as_deref(),
+                   Some("output_norm.weight"));
+        // Vision tensors stay unmapped (skipped by the caller).
+        assert_eq!(map_tensor_name("model.vision_tower.vision_model.encoder.layers.0.self_attn.q_proj.weight", 2, true).unwrap(), None);
+        assert_eq!(map_tensor_name("model.multi_modal_projector.mm_input_projection_weight", 2, true).unwrap(), None);
+    }
+
+    #[test]
+    fn gemma_config_parsing() {
+        // Gemma3 multimodal: text_config wins; explicit head_dim differs
+        // from hidden/heads (1152/4=288 vs 256) and must be honoured.
+        let v: Json = crate::json::parse(r#"{
+            "model_type": "gemma3",
+            "architectures": ["Gemma3ForConditionalGeneration"],
+            "text_config": {
+                "hidden_size": 1152, "intermediate_size": 4304,
+                "num_hidden_layers": 26, "num_attention_heads": 4,
+                "num_key_value_heads": 1, "head_dim": 256,
+                "max_position_embeddings": 131072, "rms_norm_eps": 1e-6,
+                "sliding_window": 512, "sliding_window_pattern": 6,
+                "vocab_size": 262208,
+                "rope_parameters": {
+                    "full_attention": {"rope_type": "default", "rope_theta": 1000000.0},
+                    "sliding_attention": {"rope_type": "default", "rope_theta": 10000.0}
+                }
+            }
+        }"#).unwrap();
+        let p = parse_config(&v).unwrap();
+        assert_eq!(p.arch, "gemma3");
+        assert_eq!(p.head_dim, 256);
+        assert_eq!(p.head_count_kv, 1);
+        assert_eq!(p.rope_theta, 1_000_000.0);
+        assert_eq!(p.rope.swa_theta, Some(10_000.0));
+        assert_eq!(p.sliding_window, Some(512));
+        let pat = p.sliding_pattern.unwrap();
+        assert_eq!(pat.len(), 26);
+        assert_eq!(pat[..5], [1, 1, 1, 1, 1]);
+        assert_eq!(pat[5], 0); // every 6th layer is full attention
+        assert!(p.norm_shift);
+        assert_eq!(p.final_logit_softcapping, None);
+
+        // Gemma2 flat config: softcap HF defaults, alternating pattern,
+        // explicit head_dim (2304/8=288 vs 256) honoured.
+        let v: Json = crate::json::parse(r#"{
+            "model_type": "gemma2", "hidden_size": 2304, "intermediate_size": 9216,
+            "num_hidden_layers": 4, "num_attention_heads": 8, "num_key_value_heads": 4,
+            "head_dim": 256, "max_position_embeddings": 8192, "rms_norm_eps": 1e-6,
+            "sliding_window": 4096, "vocab_size": 256000, "rope_theta": 10000.0
+        }"#).unwrap();
+        let p = parse_config(&v).unwrap();
+        assert_eq!(p.head_dim, 256);
+        assert_eq!(p.attn_logit_softcapping, Some(50.0));
+        assert_eq!(p.final_logit_softcapping, Some(30.0));
+        assert_eq!(p.sliding_pattern.as_deref(), Some([1, 0, 1, 0].as_slice()));
+        assert!(p.norm_shift);
+
+        // Non-gemma explicit head_dim mismatch still rejected.
+        let v: Json = crate::json::parse(r#"{
+            "model_type": "qwen3", "hidden_size": 256, "intermediate_size": 1024,
+            "num_hidden_layers": 2, "num_attention_heads": 4, "head_dim": 32,
+            "max_position_embeddings": 4096
+        }"#).unwrap();
+        assert!(parse_config(&v).is_err());
+    }
+
+    #[test]
+    fn norm_shift_writer_adds_one() {
+        // F32 input [0.5, -1.0, 2.0] -> [1.5, 0.0, 3.0]; BF16 0.5 -> 1.5.
+        let src_f32: Vec<u8> = [0.5f32, -1.0, 2.0].iter().flat_map(|x| x.to_le_bytes()).collect();
+        let mut out: Vec<u8> = Vec::new();
+        write_upcast_shifted(&mut out, &src_f32, "F32").unwrap();
+        let got: Vec<f32> = out.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
+        assert_eq!(got, vec![1.5, 0.0, 3.0]);
+        let src_bf16: Vec<u8> = 0x3f00u16.to_le_bytes().to_vec(); // bf16 0.5
+        let mut out: Vec<u8> = Vec::new();
+        write_upcast_shifted(&mut out, &src_bf16, "BF16").unwrap();
+        assert_eq!(f32::from_le_bytes(out[..4].try_into().unwrap()), 1.5);
     }
 
     #[test]

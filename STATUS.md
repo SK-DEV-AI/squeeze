@@ -219,14 +219,16 @@ requirements to REMOVE, phased:
   serialise on the model mutex. Phase 2 (continuous batching, parallel
   KV sequences) only when multi-client use is real — it is a large
   rewrite with zero single-user gain (audit2 §6 concurred).
-- **U3 Beyond GGUF** ⬜ later: safetensors loader (mmap + HF
-  `config.json` → ArchConfig + per-arch tensor-name mapping). Lowest
-  priority of the four: local practical models ship GGUF (llama.cpp is
-  GGUF-only too); HF bf16 checkpoints mostly exceed 4 GiB VRAM anyway.
-- **U4 Bigger-than-memory models** ⬜ later: partial layer offload
-  (CPU/GPU split with activation transfer, `--n-gpu-layers` style) +
-  MoE experts-in-RAM after the 16 GiB upgrade. CPU mmap already
-  tolerates oversubscription slowly via page cache.
+- **U3 Beyond GGUF** 🟡 phase 1 DONE: `squeeze convert` HF-dir →
+  GGUF for llama/qwen2/qwen3/gemma2/gemma3 (text-only; gemma3 multimodal
+  text_config + language_model tensors, +1 norm fold, explicit head_dim,
+  softcaps; verified tensor-exact vs HF source + llama-cli greedy-identical
+  on tiny fixtures). Remaining: MoE archs in converter, quantized
+  safetensors (rejected by decision).
+- **U4 Bigger-than-memory models** 🟡 v1 DONE (M32): layer-split CPU/GPU
+  hybrid via `SQUEEZE_GPU_LAYERS=k` (qwen-family, eager). MoE
+  experts-in-RAM after the 16 GiB upgrade. CPU mmap already tolerates
+  oversubscription slowly via page cache.
 
 Explicit non-goal: **training/fine-tuning** — never in scope (inference
 engine; llama.cpp same). Everything else from the "cannot do" list is
@@ -240,7 +242,7 @@ row updates above; this list is the single place to check "did we forget".
 
 **Engine gaps**
 - ~~FA2 query-blocked prefill attention~~ DONE (749→1058 tok/s @541, 307→630 @2161 on 1.7B; scores-index race found via real Gemma file and fixed).
-- ~~CUDA graphs decode~~ DONE for CudaQwen2 (+3.9%/+5.8% measured, device token/pos buffers, single graph all positions, SQUEEZE_NO_GRAPHS escape). Gemma port in flight (wt-graphs-gemma).
+- ~~CUDA graphs decode~~ DONE for CudaQwen2 (+3.9%/+5.8%), CudaGemma (+2.8%), CudaQwen35 (+4.7% measured, byte-identical; device token/pos buffers, SQUEEZE_NO_GRAPHS escape).
 - ldmatrix/cp.async double-buffered MMA staging (audit2 #3): prefill GEMM headroom 2-3×.
 - MTP-head speculation (audit2 #4): needs fitting draft pair in 4 GiB; research per target model.
 - CPU split decode/prefill thread pools (audit2 #8): pool resize between phases; measure on 1.7B, not 0.5B.
@@ -253,7 +255,7 @@ row updates above; this list is the single place to check "did we forget".
 - Gemma softcap paths (attn/final) implemented but only synthetic-tested (softcap=None fixture); real Gemma3-1B file verified CPU≡GPU (post-norm name variants + local-rope default fixed from it). Gemma2 arch string untested on a real file; softcap-active configs untested end-to-end.
 - 0.5B decode ~5% slower at default 12 threads than at 4 (trade-off for 1.7B-optimal defaults; SQUEEZE_THREADS=4 restores). Revisit with size-adaptive defaults if pool limits become runtime-adjustable.
 - MMA staging experiments concluded: A-ldmatrix neutral (kept, mapping verified), double-buffering worse (occupancy, reverted), B-ldmatrix.trans modes failed empirical tests (manual loads kept). Remaining prefill headroom needs a different shape (persistent-kernel or Marlin-style repack — both deferred by decision).
-- Converter: MoE archs, head_dim≠hidden/heads HF dirs, quantised safetensors (AWQ/GPTQ — rejected by decision), tokenizer-less dirs — all loud errors today.
+- Converter: MoE archs (after qwen3moe runtime), quantised safetensors (AWQ/GPTQ — rejected by decision), tokenizer-less dirs — all loud errors today. Gemma2/Gemma3 DONE (incl. explicit head_dim, softcaps, +1 norm fold) — tiny-fixture + llama-cli verified; real-file end-to-end pending a downloadable Gemma2 HF dir (gated upstream).
 - Server: `model` routing done; per-model ctx clamped to model context ✓; load failure mid-request returns 400 (no retry/backoff needed single-user).
 - inspect advertises tensor types kernels may reject (audit2 §2.1): add support column when convenient.
 
