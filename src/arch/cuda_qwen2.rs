@@ -11,7 +11,31 @@ use std::sync::Arc;
 
 type Res<T> = Result<T, String>;
 const SRC: &str = include_str!("cuda_kernels.cu");
+/// sm_86 cubin produced by build.rs (nvcc at build time); empty when nvcc was
+/// unavailable at build time — then the runtime NVRTC path below is used.
+const CUBIN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/cuda_kernels.cubin"));
 const BLOCK: u32 = 256;
+
+/// Load the kernel module: AOT cubin by default (build.rs), runtime NVRTC when
+/// SQUEEZE_NVRTC is set (dev path), the cubin is empty, or cubin load fails
+/// (e.g. driver/toolkit mismatch — PTX JIT via NVRTC is more portable).
+fn load_kernel_module(ctx: &Arc<CudaContext>) -> Res<Arc<cudarc::driver::CudaModule>> {
+    let force_nvrtc = std::env::var("SQUEEZE_NVRTC").map(|v| v != "0" && !v.is_empty()).unwrap_or(false);
+    if !force_nvrtc && !CUBIN.is_empty() {
+        match ctx.load_module(cudarc::nvrtc::Ptx::from_binary(CUBIN.to_vec())) {
+            Ok(m) => return Ok(m),
+            Err(e) => eprintln!("squeeze: cubin load failed ({e}), falling back to runtime NVRTC"),
+        }
+    }
+    let cuda_home = std::env::var("CUDA_HOME").unwrap_or_else(|_| "/opt/cuda".into());
+    let opts = cudarc::nvrtc::CompileOptions {
+        arch: Some("sm_86"),
+        include_paths: vec![format!("{cuda_home}/include")],
+        ..Default::default()
+    };
+    let ptx = cudarc::nvrtc::compile_ptx_with_opts(SRC, opts).map_err(|e| e.to_string())?;
+    ctx.load_module(ptx).map_err(|e| e.to_string())
+}
 
 type LayerIdx = crate::config::LayerTensors;
 
@@ -59,14 +83,7 @@ impl CudaQwen2 {
         }
         let ctx = CudaContext::new(0).map_err(|e| e.to_string())?;
         let stream = ctx.default_stream();
-        let cuda_home = std::env::var("CUDA_HOME").unwrap_or_else(|_| "/opt/cuda".into());
-        let opts = cudarc::nvrtc::CompileOptions {
-            arch: Some("sm_86"),
-            include_paths: vec![format!("{cuda_home}/include")],
-            ..Default::default()
-        };
-        let ptx = cudarc::nvrtc::compile_ptx_with_opts(SRC, opts).map_err(|e| e.to_string())?;
-        let module = ctx.load_module(ptx).map_err(|e| e.to_string())?;
+        let module = load_kernel_module(&ctx)?;
         let mut fns = HashMap::new();
         for name in ["gemv_kernel", "copy_dequant_kernel", "rmsnorm_kernel", "add_bias_kernel",
                      "add_inplace_kernel", "silu_mul_kernel", "copy_f32_kernel", "rope_kernel",
@@ -553,9 +570,7 @@ mod tests {
     fn rmsnorm_gpu() {
         let ctx = CudaContext::new(0).unwrap();
         let stream = ctx.default_stream();
-        let opts = cudarc::nvrtc::CompileOptions { arch: Some("sm_86"), ..Default::default() };
-        let ptx = cudarc::nvrtc::compile_ptx_with_opts(SRC, opts).unwrap();
-        let module = ctx.load_module(ptx).unwrap();
+        let module = load_kernel_module(&ctx).unwrap();
         let f = module.load_function("rmsnorm_kernel").unwrap();
         let x = [1.0f32, 2.0, 3.0, 4.0];
         let w = [1.0f32, 1.0, 1.0, 1.0];
