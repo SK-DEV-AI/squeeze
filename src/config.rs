@@ -80,6 +80,49 @@ pub enum RopeScaling {
     Llama3 { factor: f64, low: f64, high: f64, orig_ctx: u64 },
 }
 
+/// Router gating function (`{arch}.expert_gating_func` GGUF U32 enum,
+/// verified in llama-arch.cpp / gguf constants ExpertGatingFuncType).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExpertGating {
+    Softmax,
+    Sigmoid,
+    SqrtSoftplus,
+}
+
+/// Read a U32 metadata entry that writers may emit as a scalar or a
+/// uniform per-layer array (llama.cpp `get_key_or_arr`); a non-uniform
+/// array is a loud error (v1 assumes one value for all layers).
+fn moe_u32(m: &Model, key: &str) -> Result<Option<u64>, String> {
+    match m.meta(key) {
+        None => Ok(None),
+        Some(v) => {
+            if let Some(x) = v.as_u64() { return Ok(Some(x)); }
+            if let MetaValue::Array { elem_type, len, range } = v {
+                let (et, ln, rg) = (*elem_type, *len as usize, range.clone());
+                let bytes = m.bytes();
+                let mut first: Option<u64> = None;
+                for i in 0..ln {
+                    let x = match et {
+                        4 => u32::from_le_bytes(bytes[rg.start + i * 4..rg.start + i * 4 + 4].try_into().map_err(|_| format!("{key}: truncated"))?) as u64,
+                        5 => i32::from_le_bytes(bytes[rg.start + i * 4..rg.start + i * 4 + 4].try_into().map_err(|_| format!("{key}: truncated"))?) as u64,
+                        0 => bytes[rg.start + i] as u64,
+                        10 => u64::from_le_bytes(bytes[rg.start + i * 8..rg.start + i * 8 + 8].try_into().map_err(|_| format!("{key}: truncated"))?),
+                        other => return Err(format!("{key}: unsupported array elem type {other}")),
+                    };
+                    match first {
+                        None => first = Some(x),
+                        Some(f) if f != x => return Err(format!("{key}: non-uniform per-layer values unsupported in v1")),
+                        _ => {}
+                    }
+                }
+                Ok(first)
+            } else {
+                Ok(None)
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct ArchConfig {
     pub arch: String,
@@ -112,6 +155,22 @@ pub struct ArchConfig {
     /// Final-logit softcapping (`{arch}.final_logit_softcapping`, Gemma2: 30).
     pub final_logit_softcap: Option<f64>,
     pub expert_count: u64,
+    /// Experts routed per token (`{arch}.expert_used_count`); 0 = unset.
+    pub num_experts_per_tok: u64,
+    /// Shared experts per layer (`{arch}.expert_shared_count`); 0 = none.
+    pub expert_shared_count: u64,
+    /// Per-expert FFN intermediate size (`{arch}.expert_feed_forward_length`).
+    pub expert_ff_length: Option<u64>,
+    /// Shared-expert FFN intermediate size, when written.
+    pub expert_shared_ff_length: Option<u64>,
+    /// Router weight scale (`{arch}.expert_weights_scale`); 0.0 or 1.0 = no-op
+    /// (llama.cpp hparams default 0.0, graph applies only when != 0 and != 1).
+    pub expert_weights_scale: f64,
+    /// Router renorm epsilon (`{arch}.expert_weights_norm`); >0 selects
+    /// weights/(sum+eps), else llama.cpp clamps the sum to f16 min-normal.
+    pub expert_weights_norm_eps: f64,
+    /// Router gating function (`{arch}.expert_gating_func`, U32 enum).
+    pub expert_gating: ExpertGating,
     /// Trunk (executed) layer count: `block_count - nextn_predict_layers`.
     /// Equals `block_count` for archs without MTP blocks.
     pub trunk_layers: u64,
@@ -152,7 +211,7 @@ pub fn resolve_layer_kinds(
         }
     }
     match arch {
-        "qwen2" | "qwen3" => (0..n).map(|i| if i >= 28 { LayerKind::Sliding } else { LayerKind::Full }).collect(),
+        "qwen2" | "qwen3" | "qwen3moe" => (0..n).map(|i| if i >= 28 { LayerKind::Sliding } else { LayerKind::Full }).collect(),
         // HF Gemma3Config default: sliding iff (i+1) % 6 != 0 (5 local : 1 global);
         // llama.cpp load_swa_pattern(ml, 6) agrees.
         "gemma3" => (0..n).map(|i| if (i + 1) % 6 != 0 { LayerKind::Sliding } else { LayerKind::Full }).collect(),
@@ -425,6 +484,18 @@ impl ArchConfig {
             attn_logit_softcap: m.get_f64(&format!("{arch}.attn_logit_softcapping")),
             final_logit_softcap: m.get_f64(&format!("{arch}.final_logit_softcapping")),
             expert_count: get("expert_count").unwrap_or(1),
+            num_experts_per_tok: moe_u32(m, &format!("{arch}.expert_used_count"))?.unwrap_or(0),
+            expert_shared_count: moe_u32(m, &format!("{arch}.expert_shared_count"))?.unwrap_or(0),
+            expert_ff_length: moe_u32(m, &format!("{arch}.expert_feed_forward_length"))?,
+            expert_shared_ff_length: moe_u32(m, &format!("{arch}.expert_shared_feed_forward_length"))?,
+            expert_weights_scale: m.get_f64(&format!("{arch}.expert_weights_scale")).unwrap_or(0.0),
+            expert_weights_norm_eps: m.get_f64(&format!("{arch}.expert_weights_norm")).unwrap_or(0.0),
+            expert_gating: match get("expert_gating_func").unwrap_or(1) {
+                1 => ExpertGating::Softmax,
+                2 => ExpertGating::Sigmoid,
+                4 => ExpertGating::SqrtSoftplus,
+                other => return Err(format!("unsupported expert_gating_func {other} (1=softmax, 2=sigmoid, 4=sqrt_softplus)")),
+            },
             trunk_layers,
             nextn_predict_layers,
             rope_dim_count,
@@ -513,6 +584,9 @@ mod tests {
             sliding_window: None, layer_kinds: vec![], head_dim_override: None,
             value_length: None, rope_freq_base_swa: None, rope_scaling: scaling,
             attn_logit_softcap: None, final_logit_softcap: None, expert_count: 1,
+            num_experts_per_tok: 0, expert_shared_count: 0, expert_ff_length: None,
+            expert_shared_ff_length: None, expert_weights_scale: 0.0,
+            expert_weights_norm_eps: 0.0, expert_gating: ExpertGating::Softmax,
             trunk_layers: 4, nextn_predict_layers: 0, rope_dim_count: None,
             rope_sections: None, full_attention_interval: None, gdn: None,
         }
