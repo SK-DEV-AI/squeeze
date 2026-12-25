@@ -9,7 +9,7 @@
 
 use crate::config::{ArchConfig, GdnCfg, HybridLayerTensors, LayerKind};
 use crate::gguf::{Model, TensorInfo};
-use cudarc::driver::{CudaContext, CudaFunction, CudaSlice, CudaStream, LaunchConfig, PushKernelArg};
+use cudarc::driver::{CudaContext, CudaFunction, CudaGraph, CudaSlice, CudaStream, LaunchConfig, PushKernelArg};
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -39,6 +39,13 @@ fn load_kernel_module(ctx: &Arc<CudaContext>) -> Res<Arc<cudarc::driver::CudaMod
     let ptx = cudarc::nvrtc::compile_ptx_with_opts(SRC, opts).map_err(|e| e.to_string())?;
     ctx.load_module(ptx).map_err(|e| e.to_string())
 }
+
+/// `CudaGraph` holds raw CUgraph pointers and is not `Send`, but `CudaQwen35`
+/// must be (server `Decoder: Send`). Sending is safe here: the graph is only
+/// ever touched under `&mut CudaQwen35` (capture/launch/drop are exclusive),
+/// which is the external serialization cudarc's graph docs require.
+struct GraphHandle(Option<CudaGraph>);
+unsafe impl Send for GraphHandle {}
 
 pub struct CudaQwen35 {
     cfg: ArchConfig,
@@ -91,6 +98,15 @@ pub struct CudaQwen35 {
     state_pos: usize,
     // Host snapshot slot (dtoh round-trip; rare path, mirrors CPU module).
     state_snap: Option<(Vec<f32>, Vec<f32>, usize)>,
+    // CUDA-graph decode state (mirrors CudaQwen2/CudaGemma): dev_state[0]=
+    // token_id, dev_state[1]=pos, updated per replay (one 8-byte async htod
+    // on the decode stream). Single graph covers [0, kv_cap). GDN kernels
+    // are capture-constant as-is (state in persistent device buffers);
+    // only embedding/rope/KV-store/attention need *_graph variants.
+    dev_state: CudaSlice<i32>,
+    graph: GraphHandle,
+    graph_stage: u8,
+    graphs_enabled: bool,
 }
 
 macro_rules! launch {
@@ -154,7 +170,9 @@ impl CudaQwen35 {
                      "copy_rows_dequant_kernel",
                      "q35_conv_kernel", "q35_beta_alpha_kernel", "q35_l2norm_kernel", "q35_scan_kernel", "q35_scan2_dk128_kernel", "q35_scan2_dk16_kernel",
                      "q35_gated_norm_kernel", "q35_qgate_split_kernel", "q35_sigmoid_mul_kernel",
-                     "q35_rope_partial_kernel", "q35_rope_partial_batched_kernel"] {
+                     "q35_rope_partial_kernel", "q35_rope_partial_batched_kernel",
+                     "copy_dequant_token_graph_kernel", "quantize_q8_kv_graph_kernel",
+                     "attn_kernel_q8_graph", "attn_kernel_q8s128_graph", "q35_rope_partial_kernel_graph"] {
             let f = module.load_function(name).map_err(|e| e.to_string())?;
             fns.insert(name, f);
         }
@@ -275,6 +293,12 @@ impl CudaQwen35 {
             conv_hist: alloc(n_gdn * (d_conv - 1) * conv_dim)?,
             state_pos: 0,
             state_snap: None,
+            dev_state: alloc_stream.alloc_zeros::<i32>(2).map_err(|e| e.to_string())?,
+            graph: GraphHandle(None),
+            graph_stage: 0,
+            // Escape hatch SQUEEZE_NO_GRAPHS=1; debug dtoh paths bypass graphs.
+            graphs_enabled: std::env::var("SQUEEZE_NO_GRAPHS").map(|v| v == "0" || v.is_empty()).unwrap_or(true)
+                && std::env::var_os("SQUEEZE_DEBUG_LOGITS").is_none(),
         })
     }
 
@@ -431,11 +455,102 @@ impl CudaQwen35 {
         Ok(())
     }
 
+    /// Enqueue the device-side [token_id, pos] pair graph kernels read.
+    fn update_dev_state(&mut self, token_id: u32, pos: usize) -> Res<()> {
+        let vals = [token_id as i32, pos as i32];
+        self.stream.memcpy_htod(&vals[..], &mut self.dev_state).map_err(|e| e.to_string())
+    }
+
+    /// Capture the decode step (graph-kernel launches only, no execution, no
+    /// host syncs) into `self.graph`. Any failure disables graphs permanently
+    /// for this instance; the caller has already produced correct logits
+    /// eagerly for the current token, so failure only costs future speed.
+    fn try_capture_graph(&mut self, token_id: u32, pos: usize) {
+        use cudarc::driver::sys;
+        if self.update_dev_state(token_id, pos).is_err() {
+            self.graphs_enabled = false;
+            return;
+        }
+        if let Err(e) = self.stream.begin_capture(sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL) {
+            eprintln!("squeeze: cuda graph begin_capture failed ({e}); continuing eager");
+            self.graphs_enabled = false;
+            return;
+        }
+        let launched = self.forward_token_launch(token_id, pos, true);
+        if let Err(e) = launched {
+            eprintln!("squeeze: cuda graph capture launch failed ({e}); continuing eager");
+            let _ = self.stream.end_capture(sys::CUgraphInstantiate_flags(0));
+            let _ = self.stream.synchronize();
+            self.graphs_enabled = false;
+            return;
+        }
+        match self.stream.end_capture(sys::CUgraphInstantiate_flags(0)) {
+            Ok(Some(g)) => {
+                if let Err(e) = g.upload() {
+                    eprintln!("squeeze: cuda graph upload failed ({e}); continuing eager");
+                    self.graphs_enabled = false;
+                    return;
+                }
+                self.graph.0 = Some(g);
+            }
+            Ok(None) => {
+                eprintln!("squeeze: cuda graph capture produced no graph; continuing eager");
+                self.graphs_enabled = false;
+            }
+            Err(e) => {
+                eprintln!("squeeze: cuda graph end_capture failed ({e}); continuing eager");
+                self.graphs_enabled = false;
+            }
+        }
+    }
+
     pub fn forward_token(&mut self, token_id: u32, pos: usize) -> Res<Vec<f32>> {
         if pos >= self.kv_cap { return Err("kv cap exceeded".into()); }
         if pos != self.state_pos {
             return Err(format!("qwen35 state_pos mismatch: pos {pos} != state_pos {} (reset_state first)", self.state_pos));
         }
+        if self.graphs_enabled {
+            if self.graph.0.is_some() {
+                self.update_dev_state(token_id, pos)?;
+                let g = self.graph.0.as_ref().unwrap();
+                if let Err(e) = g.launch() {
+                    eprintln!("squeeze: cuda graph launch failed ({e}); falling back to eager");
+                    self.graph.0 = None;
+                    self.graphs_enabled = false;
+                } else {
+                    let logits = self.stream.clone_dtoh(&self.logits).map_err(|e| e.to_string())?;
+                    self.state_pos += 1;
+                    return Ok(logits);
+                }
+            } else if self.graph_stage == 0 {
+                // Warm token 1: classic eager kernels (loads every kernel).
+                self.forward_token_launch(token_id, pos, false)?;
+                let logits = self.stream.clone_dtoh(&self.logits).map_err(|e| e.to_string())?;
+                self.state_pos += 1;
+                self.graph_stage = 1;
+                return Ok(logits);
+            } else if self.graph_stage == 1 {
+                // Warm token 2: graph-kernel variants eagerly, then capture.
+                self.update_dev_state(token_id, pos)?;
+                self.forward_token_launch(token_id, pos, true)?;
+                let logits = self.stream.clone_dtoh(&self.logits).map_err(|e| e.to_string())?;
+                self.state_pos += 1;
+                self.try_capture_graph(token_id, pos);
+                self.graph_stage = 2;
+                return Ok(logits);
+            }
+        }
+        self.forward_token_launch(token_id, pos, false)?;
+        let logits = self.stream.clone_dtoh(&self.logits).map_err(|e| e.to_string())?;
+        self.state_pos += 1;
+        Ok(logits)
+    }
+
+    /// All decode launches, no dtoh. `graph_mode` selects variants whose
+    /// token/pos inputs live in device memory; GDN q35_* kernels are already
+    /// capture-constant (recurrent state in persistent device buffers) and
+    /// run identically in both modes.
+    fn forward_token_launch(&mut self, token_id: u32, pos: usize, graph_mode: bool) -> Res<()> {
         let embd = self.cfg.embedding_length as usize;
         let ff = self.cfg.feed_forward_length as usize;
         let hd = self.cfg.head_dim() as usize;
@@ -453,10 +568,17 @@ impl CudaQwen35 {
             let rb = self.row_bytes(self.tok_embd, embd);
             let cols_i = embd as i32;
             let grid = ((embd as u32) + BLOCK - 1) / BLOCK;
-            let row = self.tensors_dev[self.tok_embd].slice(
-                token_id as usize * rb..(token_id as usize + 1) * rb);
-            launch!(self, "copy_dequant_kernel", (grid, 1, 1), BLOCK, 0,
-                    [&row, &mut self.x, &ty, &cols_i]);
+            if graph_mode {
+                let tok_view = self.dev_state.slice(0..1);
+                let rb_i = rb as i32;
+                launch!(self, "copy_dequant_token_graph_kernel", (grid, 1, 1), BLOCK, 0,
+                        [&self.tensors_dev[self.tok_embd], &tok_view, &mut self.x, &ty, &cols_i, &rb_i]);
+            } else {
+                let row = self.tensors_dev[self.tok_embd].slice(
+                    token_id as usize * rb..(token_id as usize + 1) * rb);
+                launch!(self, "copy_dequant_kernel", (grid, 1, 1), BLOCK, 0,
+                        [&row, &mut self.x, &ty, &cols_i]);
+            }
         }
         for li in 0..self.layers.len() {
             let l = self.layers[li];
@@ -480,24 +602,42 @@ impl CudaQwen35 {
                     let (pos_i, nr_i) = (pos as i32, self.n_rot as i32);
                     let (h_i, kh_i, hd_i2) = (heads as i32, kv_heads as i32, hd as i32);
                     let pairs = (heads * self.n_rot / 2) as u32;
-                    launch!(self, "q35_rope_partial_kernel", ((pairs + BLOCK - 1) / BLOCK, 1, 1), BLOCK, 0,
-                            [&mut self.q, &h_i, &hd_i2, &nr_i, &pos_i, &self.freqs_dev, &self.rope_attn]);
                     let pairs_k = (kv_heads * self.n_rot / 2) as u32;
-                    launch!(self, "q35_rope_partial_kernel", ((pairs_k + BLOCK - 1) / BLOCK, 1, 1), BLOCK, 0,
-                            [&mut self.k, &kh_i, &hd_i2, &nr_i, &pos_i, &self.freqs_dev, &self.rope_attn]);
+                    if graph_mode {
+                        let pos_view = self.dev_state.slice(1..2);
+                        launch!(self, "q35_rope_partial_kernel_graph", ((pairs + BLOCK - 1) / BLOCK, 1, 1), BLOCK, 0,
+                                [&mut self.q, &h_i, &hd_i2, &nr_i, &pos_view, &self.freqs_dev, &self.rope_attn]);
+                        launch!(self, "q35_rope_partial_kernel_graph", ((pairs_k + BLOCK - 1) / BLOCK, 1, 1), BLOCK, 0,
+                                [&mut self.k, &kh_i, &hd_i2, &nr_i, &pos_view, &self.freqs_dev, &self.rope_attn]);
+                    } else {
+                        launch!(self, "q35_rope_partial_kernel", ((pairs + BLOCK - 1) / BLOCK, 1, 1), BLOCK, 0,
+                                [&mut self.q, &h_i, &hd_i2, &nr_i, &pos_i, &self.freqs_dev, &self.rope_attn]);
+                        launch!(self, "q35_rope_partial_kernel", ((pairs_k + BLOCK - 1) / BLOCK, 1, 1), BLOCK, 0,
+                                [&mut self.k, &kh_i, &hd_i2, &nr_i, &pos_i, &self.freqs_dev, &self.rope_attn]);
+                    }
                 }
                 let slot = self.kv_slot_of_layer[li].unwrap();
                 {
-                    let off = (slot * self.kv_cap + pos) * kv_dim;
-                    let soff = (slot * self.kv_cap + pos) * (kv_dim / 32);
                     let ni = kv_dim as i32;
                     let nps = (kv_dim / 32) as u32;
-                    let mut kd = self.kv_k_codes.slice_mut(off..off + kv_dim);
-                    let mut ks = self.kv_k_scales.slice_mut(soff..soff + kv_dim / 32);
-                    launch!(self, "quantize_q8_kernel", (nps, 1, 1), 32, 0, [&self.k, &mut kd, &mut ks, &ni]);
-                    let mut vd = self.kv_v_codes.slice_mut(off..off + kv_dim);
-                    let mut vs = self.kv_v_scales.slice_mut(soff..soff + kv_dim / 32);
-                    launch!(self, "quantize_q8_kernel", (nps, 1, 1), 32, 0, [&self.v, &mut vd, &mut vs, &ni]);
+                    if graph_mode {
+                        let pos_view = self.dev_state.slice(1..2);
+                        let co = (slot * self.kv_cap * kv_dim) as i64;
+                        let so = (slot * self.kv_cap * (kv_dim / 32)) as i64;
+                        launch!(self, "quantize_q8_kv_graph_kernel", (nps, 1, 1), 32, 0,
+                                [&self.k, &self.kv_k_codes, &self.kv_k_scales, &co, &so, &pos_view, &ni]);
+                        launch!(self, "quantize_q8_kv_graph_kernel", (nps, 1, 1), 32, 0,
+                                [&self.v, &self.kv_v_codes, &self.kv_v_scales, &co, &so, &pos_view, &ni]);
+                    } else {
+                        let off = (slot * self.kv_cap + pos) * kv_dim;
+                        let soff = (slot * self.kv_cap + pos) * (kv_dim / 32);
+                        let mut kd = self.kv_k_codes.slice_mut(off..off + kv_dim);
+                        let mut ks = self.kv_k_scales.slice_mut(soff..soff + kv_dim / 32);
+                        launch!(self, "quantize_q8_kernel", (nps, 1, 1), 32, 0, [&self.k, &mut kd, &mut ks, &ni]);
+                        let mut vd = self.kv_v_codes.slice_mut(off..off + kv_dim);
+                        let mut vs = self.kv_v_scales.slice_mut(soff..soff + kv_dim / 32);
+                        launch!(self, "quantize_q8_kernel", (nps, 1, 1), 32, 0, [&self.v, &mut vd, &mut vs, &ni]);
+                    }
                 }
                 {
                     let (pos_i, hd_i, kvd_i, cap_i) = (pos as i32, hd as i32, kv_dim as i32, self.kv_cap as i32);
@@ -510,10 +650,18 @@ impl CudaQwen35 {
                     let vs = self.kv_v_scales.slice(soff..soff + self.kv_cap * (kv_dim / 32));
                     let swin = self.cfg.layer_window(li).map(|w| w as i32).unwrap_or(0);
                     let softcap0 = 0.0f32;
-                    let aname = if hd == 128 { "attn_kernel_q8s128" } else { "attn_kernel_q8" };
-                    launch!(self, aname, (heads as u32, 1, 1), 128, 0,
-                            [&self.q, &kk, &ks, &vv, &vs, &mut self.attn,
-                             &pos_i, &hd_i, &group, &kvd_i, &cap_i, &scale, &swin, &softcap0]);
+                    if graph_mode {
+                        let pos_view = self.dev_state.slice(1..2);
+                        let aname = if hd == 128 { "attn_kernel_q8s128_graph" } else { "attn_kernel_q8_graph" };
+                        launch!(self, aname, (heads as u32, 1, 1), 128, 0,
+                                [&self.q, &kk, &ks, &vv, &vs, &mut self.attn,
+                                 &pos_view, &hd_i, &group, &kvd_i, &cap_i, &scale, &swin, &softcap0]);
+                    } else {
+                        let aname = if hd == 128 { "attn_kernel_q8s128" } else { "attn_kernel_q8" };
+                        launch!(self, aname, (heads as u32, 1, 1), 128, 0,
+                                [&self.q, &kk, &ks, &vv, &vs, &mut self.attn,
+                                 &pos_i, &hd_i, &group, &kvd_i, &cap_i, &scale, &swin, &softcap0]);
+                    }
                 }
                 {
                     let ni = q_dim as i32;
@@ -647,9 +795,7 @@ impl CudaQwen35 {
         self.rmsnorm(&self.x, self.output_norm, &self.h, embd)?;
         self.gemv(self.output, &self.h, &self.logits, self.vocab, embd)?;
         self.bias(self.output_bias, &self.logits, self.vocab)?;
-        let logits = self.stream.clone_dtoh(&self.logits).map_err(|e| e.to_string())?;
-        self.state_pos += 1;
-        Ok(logits)
+        Ok(())
     }
 
     pub fn forward_prompt_cuda(&mut self, ids: &[u32], start_pos: usize) -> Res<Vec<f32>> {

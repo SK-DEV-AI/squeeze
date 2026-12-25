@@ -1810,4 +1810,22 @@ extern "C" __global__ void q35_scan2_dk16_kernel(float* __restrict__ state, cons
     q35_scan2_impl<16>(state, post, beta, alpha_exp, out, T, C, Hk, Hv, dv, key_dim, value_dim);
 }
 
+// Partial rotary with device-resident pos (decode graph variant of
+// q35_rope_partial_kernel; mirrors rope_kernel_graph's arg shape).
+extern "C" __global__ void q35_rope_partial_kernel_graph(float* __restrict__ v, int heads, int stride,
+                                                         int n_rot, const int* __restrict__ pos_ptr,
+                                                         const float* __restrict__ inv_freqs, float attn_factor) {
+    int pos = *pos_ptr;
+    int half = n_rot / 2;
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= heads * half) return;
+    int head = idx / half, i = idx % half;
+    float ang = (float)pos * inv_freqs[i];
+    float c = cosf(ang) * attn_factor, s = sinf(ang) * attn_factor;
+    float* base = v + head * stride;
+    float a = base[i], b = base[i + half];
+    base[i] = a * c - b * s;
+    base[i + half] = b * c + a * s;
+}
+
 
