@@ -99,6 +99,19 @@ impl<'m> Decoder for crate::arch::qwen35::Qwen35<'m> {
     }
 }
 
+impl<'m> Decoder for crate::arch::qwen3moe::Qwen3Moe<'m> {
+    fn vocab(&self) -> usize { self.vocab() }
+    fn forward_prompt(&mut self, ids: &[u32], start_pos: usize) -> Result<Vec<f32>, String> {
+        Ok(crate::arch::qwen3moe::Qwen3Moe::forward_prompt(self, ids, start_pos)?.to_vec())
+    }
+    fn forward_prompt_all(&mut self, ids: &[u32], start_pos: usize) -> Result<Vec<f32>, String> {
+        crate::arch::qwen3moe::Qwen3Moe::forward_prompt_all(self, ids, start_pos)
+    }
+    fn forward_token(&mut self, id: u32, pos: usize) -> Result<Vec<f32>, String> {
+        Ok(crate::arch::qwen3moe::Qwen3Moe::forward_token(self, id, pos)?.to_vec())
+    }
+}
+
 impl Decoder for crate::arch::cuda_gemma::CudaGemma {
     fn vocab(&self) -> usize { self.vocab() }
     fn forward_prompt(&mut self, ids: &[u32], start_pos: usize) -> Result<Vec<f32>, String> {
@@ -543,12 +556,16 @@ fn load_model(model_file: &'static Model, kv_cap_req: usize, cuda: bool) -> Resu
     let tok = Tokenizer::from_model(model_file).map_err(|e| e.to_string())?;
     let is_gemma = matches!(cfg.arch.as_str(), "gemma2" | "gemma3");
     let is_qwen35 = cfg.arch == "qwen35";
+    let is_qwen3moe = cfg.arch == "qwen3moe";
     // U4 partial offload: SQUEEZE_GPU_LAYERS=k runs first k layers on CPU,
     // rest on GPU (qwen-family only; 0 = CPU only, >=nl = GPU only).
     let gpu_layers_env: Option<usize> = std::env::var("SQUEEZE_GPU_LAYERS").ok().and_then(|v| v.parse().ok());
     let nl = cfg.block_count as usize;
     let use_hybrid = cuda && !is_gemma && !is_qwen35 && matches!(gpu_layers_env, Some(k) if k > 0 && k < nl);
     let use_cpu_only = !cuda || gpu_layers_env == Some(0);
+    if is_qwen3moe && cuda && !use_cpu_only {
+        return Err("qwen3moe: CUDA backend not implemented yet (CPU only in v1); rerun without --cuda/SQUEEZE_CUDA or set SQUEEZE_GPU_LAYERS=0".into());
+    }
     let decoder: Box<dyn Decoder + 'static> = if use_hybrid {
         let k = gpu_layers_env.unwrap();
         eprintln!("squeeze: hybrid split at layer {k}/{nl} (CPU prefix + GPU suffix)");
@@ -563,6 +580,8 @@ fn load_model(model_file: &'static Model, kv_cap_req: usize, cuda: bool) -> Resu
         Box::new(crate::arch::qwen35::Qwen35::new(model_file, cfg, kv_cap)?)
     } else if is_gemma {
         Box::new(Gemma::new(model_file, cfg, kv_cap)?)
+    } else if is_qwen3moe {
+        Box::new(crate::arch::qwen3moe::Qwen3Moe::new(model_file, cfg, kv_cap)?)
     } else {
         Box::new(Qwen2::new(model_file, cfg, kv_cap)?)
     };

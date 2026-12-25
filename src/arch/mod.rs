@@ -11,3 +11,4 @@ pub mod cuda_qwen2;
 pub mod gemma;
 pub mod qwen2;
 pub mod qwen35;
+pub mod qwen3moe;
