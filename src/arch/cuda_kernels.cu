@@ -718,6 +718,160 @@ extern "C" __global__ void attn_kernel_q8s128(const float* __restrict__ q, const
     attn_q8_staged_impl<128>(q + head * hd, kc, ks, vc, vs, out + head * hd, pos, (head / group) * hd, kv_dim, scale, swa_window, softcap);
     (void)cap;
 }
+// ---- Split-KV decode attention (long-context): partials + combine ----
+// Partial impl mirrors the staged kernel but scans only [slice_start,
+// slice_end) and stores UNNORMALIZED acc + running (m, l) for the combine.
+template <int HD>
+__device__ __forceinline__ void attn_split_impl(
+        const float* __restrict__ qh, const int8_t* __restrict__ kc, const float* __restrict__ ks,
+        const int8_t* __restrict__ vc, const float* __restrict__ vs,
+        int slice_start, int slice_end, int group_head_offset, int kv_dim,
+        float scale, float softcap, float* __restrict__ part_acc,
+        float* __restrict__ part_m, float* __restrict__ part_l) {
+    __shared__ uint8_t tile[128][HD + 4];
+    __shared__ float sct[128][HD / 32];
+    __shared__ float scores[128];
+    __shared__ float red[4];
+    int tid = threadIdx.x;
+    int kvh = group_head_offset;
+    int nps = kv_dim / 32;
+    float m = -1e30f, l = 0.0f;
+    float acc0 = 0.0f, acc1 = 0.0f;
+    int j0 = tid, j1 = tid + 128;
+    for (int base = slice_start; base < slice_end; base += 128) {
+        for (int idx = tid; idx < 128 * HD; idx += 128) {
+            int tl = idx / HD, j = idx % HD;
+            int tt = base + tl;
+            tile[tl][j] = (tt < slice_end) ? (uint8_t)kc[(size_t)tt * kv_dim + kvh + j] : 0;
+        }
+        for (int idx = tid; idx < 128 * (HD / 32); idx += 128) {
+            int tl = idx / (HD / 32), c = idx % (HD / 32);
+            int tt = base + tl;
+            sct[tl][c] = (tt < slice_end) ? ks[(size_t)tt * nps + kvh / 32 + c] : 0.0f;
+        }
+        __syncthreads();
+        if (tid < 128) {
+            int tt = base + tid;
+            float s = 0.0f;
+            if (tt < slice_end) {
+                #pragma unroll 8
+                for (int c = 0; c < HD / 32; ++c) {
+                    float sc = sct[tid][c];
+                    #pragma unroll
+                    for (int j = 0; j < 32; ++j) s += qh[c * 32 + j] * (float)(int8_t)tile[tid][c * 32 + j] * sc;
+                }
+                { float ss = s * scale; scores[tid] = (softcap > 0.0f) ? softcap * tanhf(ss / softcap) : ss; }
+            } else {
+                scores[tid] = -1e30f;
+            }
+        }
+        float tmax = block_reduce_max_128(scores[tid], red);
+        float newm = fmaxf(m, tmax);
+        float alpha = (m <= -1e29f) ? 0.0f : expf(m - newm);
+        acc0 *= alpha; acc1 *= alpha; l *= alpha;
+        float p = (base + tid < slice_end) ? expf(scores[tid] - newm) : 0.0f;
+        scores[tid] = p;
+        l += block_reduce_sum_128(p, red);
+        m = newm;
+        __syncthreads();
+        for (int idx = tid; idx < 128 * HD; idx += 128) {
+            int tl = idx / HD, j = idx % HD;
+            int tt = base + tl;
+            tile[tl][j] = (tt < slice_end) ? (uint8_t)vc[(size_t)tt * kv_dim + kvh + j] : 0;
+        }
+        for (int idx = tid; idx < 128 * (HD / 32); idx += 128) {
+            int tl = idx / (HD / 32), c = idx % (HD / 32);
+            int tt = base + tl;
+            sct[tl][c] = (tt < slice_end) ? vs[(size_t)tt * nps + kvh / 32 + c] : 0.0f;
+        }
+        __syncthreads();
+        for (int tti = 0; tti < 128; ++tti) {
+            int tt2 = base + tti;
+            if (tt2 >= slice_end) break;
+            float pp = scores[tti];
+            if (pp == 0.0f) continue;
+            if (j0 < HD) acc0 += pp * (float)(int8_t)tile[tti][j0] * sct[tti][j0 / 32];
+            if (j1 < HD) acc1 += pp * (float)(int8_t)tile[tti][j1] * sct[tti][j1 / 32];
+        }
+        __syncthreads();
+    }
+    if (j0 < HD) part_acc[j0] = acc0;
+    if (j1 < HD) part_acc[j1] = acc1;
+    if (tid == 0) { *part_m = m; *part_l = l; }
+}
+
+extern "C" __global__ void attn_split_kernel_q8_128(const float* __restrict__ q, const int8_t* __restrict__ kc,
+                                                    const float* __restrict__ ks, const int8_t* __restrict__ vc,
+                                                    const float* __restrict__ vs, float* __restrict__ part_acc,
+                                                    float* __restrict__ part_m, float* __restrict__ part_l,
+                                                    int pos, int start0, int splits, int hd, int group,
+                                                    int kv_dim, float scale, int swa_window, float softcap) {
+    int head = blockIdx.x / splits;
+    int split = blockIdx.x % splits;
+    int total = pos - start0 + 1;
+    int slice_len = (total + splits - 1) / splits;
+    int ss = start0 + split * slice_len;
+    int se = min(ss + slice_len, pos + 1);
+    attn_split_impl<128>(q + head * hd, kc, ks, vc, vs, ss, se, (head / group) * hd, kv_dim, scale, softcap,
+                         part_acc + (size_t)(head * splits + split) * hd,
+                         part_m + (head * splits + split), part_l + (head * splits + split));
+    (void)swa_window;
+}
+extern "C" __global__ void attn_split_kernel_q8_256(const float* __restrict__ q, const int8_t* __restrict__ kc,
+                                                    const float* __restrict__ ks, const int8_t* __restrict__ vc,
+                                                    const float* __restrict__ vs, float* __restrict__ part_acc,
+                                                    float* __restrict__ part_m, float* __restrict__ part_l,
+                                                    int pos, int start0, int splits, int hd, int group,
+                                                    int kv_dim, float scale, int swa_window, float softcap) {
+    int head = blockIdx.x / splits;
+    int split = blockIdx.x % splits;
+    int total = pos - start0 + 1;
+    int slice_len = (total + splits - 1) / splits;
+    int ss = start0 + split * slice_len;
+    int se = min(ss + slice_len, pos + 1);
+    attn_split_impl<256>(q + head * hd, kc, ks, vc, vs, ss, se, (head / group) * hd, kv_dim, scale, softcap,
+                         part_acc + (size_t)(head * splits + split) * hd,
+                         part_m + (head * splits + split), part_l + (head * splits + split));
+    (void)swa_window;
+}
+
+// Merge split partials: out = sum_s exp(m_s - M) * l_s * acc_s / sum_s exp(m_s - M) * l_s.
+extern "C" __global__ void attn_split_combine_kernel(const float* __restrict__ part_acc,
+                                                     const float* __restrict__ part_m,
+                                                     const float* __restrict__ part_l,
+                                                     float* __restrict__ out,
+                                                     int hd, int splits) {
+    __shared__ float coefs[16];
+    __shared__ float denom_s;
+    int head = blockIdx.x;
+    int tid = threadIdx.x;
+    if (tid == 0) {
+        float M = -1e30f;
+        for (int s = 0; s < splits; ++s) M = fmaxf(M, part_m[head * splits + s]);
+        float denom = 0.0f;
+        for (int s = 0; s < splits; ++s) {
+            float ms = part_m[head * splits + s];
+            float w = (ms <= -1e29f || M <= -1e29f) ? 0.0f : expf(ms - M) * part_l[head * splits + s];
+            coefs[s] = w;
+            denom += w;
+        }
+        denom_s = denom;
+    }
+    __syncthreads();
+    float inv = (denom_s > 0.0f) ? 1.0f / denom_s : 0.0f;
+    int j0 = tid, j1 = tid + 128;
+    float a0 = 0.0f, a1 = 0.0f;
+    for (int s = 0; s < splits; ++s) {
+        float c = coefs[s];
+        if (c == 0.0f) continue;
+        const float* pa = part_acc + ((size_t)(head * splits + s)) * hd;
+        if (j0 < hd) a0 += c * pa[j0];
+        if (j1 < hd) a1 += c * pa[j1];
+    }
+    if (j0 < hd) out[head * hd + j0] = a0 * inv;
+    if (j1 < hd) out[head * hd + j1] = a1 * inv;
+}
+
 // Warp-per-row int8 GEMV for q8_0/q5_0/q4_0 with Q8_0 activations (__dp4a).
 extern "C" __global__ void gemv_int8_kernel(const uint8_t* __restrict__ w, const int8_t* __restrict__ codes,
                                             const float* __restrict__ ascales, float* __restrict__ y,

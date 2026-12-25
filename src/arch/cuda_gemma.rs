@@ -76,6 +76,7 @@ pub struct CudaGemma {
     // GPU Q8_0 KV: [layer][pos][kv_dim] i8 codes + f32 scales [layer][pos][kv_dim/32]
     kv_k_codes: CudaSlice<i8>, kv_k_scales: CudaSlice<f32>,
     kv_v_codes: CudaSlice<i8>, kv_v_scales: CudaSlice<f32>,
+    part_acc: CudaSlice<f32>, part_m: CudaSlice<f32>, part_l: CudaSlice<f32>,
     // CUDA-graph decode state (ported from CudaQwen2). dev_state[0]=token_id,
     // dev_state[1]=pos, updated per replay (one 8-byte async htod on the decode
     // stream, before launch). Single graph covers [0, kv_cap): after the
@@ -117,7 +118,7 @@ impl CudaGemma {
         let mut fns = HashMap::new();
         for name in ["gemv_kernel", "copy_dequant_kernel", "rmsnorm_kernel", "add_bias_kernel",
                      "add_inplace_kernel", "silu_mul_kernel", "gelu_mul_kernel", "mul_scalar_kernel", "copy_f32_kernel", "rope_kernel",
-                     "attn_kernel_q8", "attn_batched_kernel_q8", "attn_fa2_kernel_q8_128", "attn_fa2_kernel_q8_256", "attn_kernel_q8s128", "quantize_q8_batched_kernel", "quantize_q8_kernel", "gemv_int8_kernel", "gemv_q6k_int8_kernel",
+                     "attn_kernel_q8", "attn_batched_kernel_q8", "attn_fa2_kernel_q8_128", "attn_fa2_kernel_q8_256", "attn_split_kernel_q8_128", "attn_split_kernel_q8_256", "attn_split_combine_kernel", "attn_kernel_q8s128", "quantize_q8_batched_kernel", "quantize_q8_kernel", "gemv_int8_kernel", "gemv_q6k_int8_kernel",
                      "rmsnorm_batched_kernel", "gemm_tiled_kernel", "gemm_mma_kernel", "gemm_mma_128x64", "gemm_mma_64x128", "gemm_mma_128x128", "add_bias_batched_kernel", "qknorm_kernel", "gemv_q4k_int8_kernel",
                      "rope_batched_kernel", "copy_rows_dequant_kernel",
                      "copy_dequant_token_graph_kernel", "rope_kernel_graph",
@@ -169,6 +170,8 @@ impl CudaGemma {
         let final_softcap = cfg.final_logit_softcap.map(|v| v as f32).unwrap_or(0.0);
         let alloc_stream = stream.clone();
         let alloc = |n: usize| alloc_stream.alloc_zeros::<f32>(n).map_err(|e| e.to_string());
+        let n_heads = cfg.head_count as usize;
+        let hd_n = cfg.head_dim() as usize;
         Ok(CudaGemma {
             cfg, layers, tok_embd, vocab,
             output_norm: idx("output_norm.weight")?,
@@ -185,6 +188,9 @@ impl CudaGemma {
             kv_k_scales: alloc(nl * kv_cap * (kv_dim / 32))?,
             kv_v_codes: alloc_stream.alloc_zeros::<i8>(nl * kv_cap * kv_dim).map_err(|e| e.to_string())?,
             kv_v_scales: alloc(nl * kv_cap * (kv_dim / 32))?,
+            part_acc: alloc(n_heads * 16 * hd_n)?,
+            part_m: alloc(n_heads * 16)?,
+            part_l: alloc(n_heads * 16)?,
             dev_state: alloc_stream.alloc_zeros::<i32>(2).map_err(|e| e.to_string())?,
             graph: GraphHandle(None),
             graph_stage: 0,
@@ -389,7 +395,9 @@ impl CudaGemma {
 
     pub fn forward_token(&mut self, token_id: u32, pos: usize) -> Res<Vec<f32>> {
         if pos >= self.kv_cap { return Err("kv cap exceeded".into()); }
-        if self.graphs_enabled {
+        let split_active = pos >= 4096 && matches!(self.cfg.head_dim(), 128 | 256)
+            && std::env::var_os("SQUEEZE_NO_SPLITKV").is_none();
+        if self.graphs_enabled && !split_active {
             if self.graph.0.is_some() {
                 // Replay: update device token/pos, launch; logits dtoh +
                 // final softcap stay outside the graph (one sync per token).
@@ -554,7 +562,23 @@ impl CudaGemma {
                 let vv = self.kv_v_codes.slice(loff..loff + self.kv_cap * kv_dim);
                 let vs = self.kv_v_scales.slice(soff..soff + self.kv_cap * (kv_dim / 32));
                 let swin = self.cfg.layer_window(li).map(|w| w as i32).unwrap_or(0);
-                if graph_mode {
+                let use_split = !graph_mode && pos >= 4096 && (hd == 128 || hd == 256)
+                    && std::env::var_os("SQUEEZE_NO_SPLITKV").is_none();
+                if use_split {
+                    let start0 = match self.cfg.layer_window(li) {
+                        Some(w) => (pos + 1).saturating_sub(w as usize),
+                        None => 0,
+                    } as i32;
+                    let visible = pos as i32 - start0 + 1;
+                    let splits = ((visible + 1023) / 1024).clamp(1, 16);
+                    let pname = if hd == 128 { "attn_split_kernel_q8_128" } else { "attn_split_kernel_q8_256" };
+                    let (pos_i2, splits_i) = (pos as i32, splits);
+                    launch!(self, pname, (heads as u32 * splits as u32, 1, 1), 128, 0,
+                            [&self.q, &kk, &ks, &vv, &vs, &mut self.part_acc, &mut self.part_m, &mut self.part_l,
+                             &pos_i2, &start0, &splits_i, &hd_i, &group, &kvd_i, &scale, &swin, &softcap]);
+                    launch!(self, "attn_split_combine_kernel", (heads as u32, 1, 1), 128, 0,
+                            [&self.part_acc, &self.part_m, &self.part_l, &mut self.attn, &hd_i, &splits_i]);
+                } else if graph_mode {
                     // scale/softcap are per-model constants (capture-safe by-value).
                     let pos_view = self.dev_state.slice(1..2);
                     let aname = if hd == 128 { "attn_kernel_q8s128_graph" } else { "attn_kernel_q8_graph" };
