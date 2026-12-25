@@ -6,6 +6,7 @@ pub mod sample;
 pub mod server;
 pub mod spec;
 pub mod gguf;
+pub mod safetensors;
 pub mod pool;
 pub mod quant;
 pub mod tokenizer;
