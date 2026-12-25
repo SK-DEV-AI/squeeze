@@ -212,6 +212,43 @@ fn run_generate_cuda_qwen35(m: &gguf::Model, cfg: ArchConfig, mut tok: Tokenizer
     Ok(())
 }
 
+fn run_generate_hybrid(m: &gguf::Model, cfg: ArchConfig, mut tok: Tokenizer<'_>, prompt_ids: Vec<u32>, max_tokens: usize, split: usize)
+    -> Result<(), Box<dyn std::error::Error>>
+{
+    use squeeze::arch::cuda_qwen2::HybridQwen2;
+    use std::io::Write;
+    let total_ctx = prompt_ids.len() + max_tokens + 1;
+    let mut model = HybridQwen2::new(m, cfg, total_ctx, split)?;
+    eprintln!("loaded prompt_tokens={} (greedy, hybrid CPU+GPU split={split})", prompt_ids.len());
+    let t_pre = Instant::now();
+    let mut pos = prompt_ids.len();
+    let mut next_id: u32 = {
+        let logits = model.forward_prompt_h(&prompt_ids, 0, false)?;
+        argmax(&logits)
+    };
+    let prefill_s = t_pre.elapsed().as_secs_f64();
+    eprintln!("prefill: {:.3}s ({:.1} tok/s)", prefill_s, prompt_ids.len() as f64 / prefill_s.max(1e-9));
+    let t_gen = Instant::now();
+    let mut generated = 0usize;
+    print!("{}", tok.decode(&prompt_ids));
+    let stdout = std::io::stdout();
+    for _ in 0..max_tokens {
+        if Some(next_id) == tok.eos_id { generated += 1; break; }
+        print!("{}", tok.decode(&[next_id]));
+        stdout.lock().flush().ok();
+        generated += 1;
+        if generated >= max_tokens { break; }
+        let logits = model.forward_token_h(next_id, pos)?;
+        pos += 1;
+        next_id = argmax(&logits);
+    }
+    let gen_s = t_gen.elapsed().as_secs_f64();
+    println!();
+    eprintln!("decode: {} tokens in {:.3}s ({:.2} tok/s, incl. first sampled token)",
+        generated, gen_s, generated as f64 / gen_s.max(1e-9));
+    Ok(())
+}
+
 fn run_generate_cuda(path: &std::path::Path, prompt: &str, max_tokens: usize)
     -> Result<(), Box<dyn std::error::Error>>
 {
@@ -226,6 +263,14 @@ fn run_generate_cuda(path: &std::path::Path, prompt: &str, max_tokens: usize)
     if total_ctx > cfg.context_length as usize { return Err("prompt+gen exceeds context".into()); }
     if matches!(cfg.arch.as_str(), "gemma2" | "gemma3") {
         return run_generate_cuda_gemma(&m, cfg, tok, prompt_ids, max_tokens);
+    }
+    if let Ok(k) = std::env::var("SQUEEZE_GPU_LAYERS") {
+        if let Ok(k) = k.parse::<usize>() {
+            let nl = cfg.block_count as usize;
+            if k > 0 && k < nl {
+                return run_generate_hybrid(&m, cfg, tok, prompt_ids, max_tokens, k);
+            }
+        }
     }
     if cfg.arch == "qwen35" {
         return run_generate_cuda_qwen35(&m, cfg, tok, prompt_ids, max_tokens);

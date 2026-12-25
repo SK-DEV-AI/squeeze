@@ -136,6 +136,19 @@ impl Decoder for crate::arch::cuda_qwen35::CudaQwen35 {
     }
 }
 
+impl<'m> Decoder for crate::arch::cuda_qwen2::HybridQwen2<'m> {
+    fn vocab(&self) -> usize { self.vocab() }
+    fn forward_prompt(&mut self, ids: &[u32], start_pos: usize) -> Result<Vec<f32>, String> {
+        self.forward_prompt_h(ids, start_pos, false)
+    }
+    fn forward_prompt_all(&mut self, ids: &[u32], start_pos: usize) -> Result<Vec<f32>, String> {
+        self.forward_prompt_h(ids, start_pos, true)
+    }
+    fn forward_token(&mut self, id: u32, pos: usize) -> Result<Vec<f32>, String> {
+        self.forward_token_h(id, pos)
+    }
+}
+
 impl Decoder for crate::arch::cuda_qwen2::CudaQwen2 {
     fn vocab(&self) -> usize { self.vocab() }
     fn forward_prompt(&mut self, ids: &[u32], start_pos: usize) -> Result<Vec<f32>, String> {
@@ -530,11 +543,21 @@ fn load_model(model_file: &'static Model, kv_cap_req: usize, cuda: bool) -> Resu
     let tok = Tokenizer::from_model(model_file).map_err(|e| e.to_string())?;
     let is_gemma = matches!(cfg.arch.as_str(), "gemma2" | "gemma3");
     let is_qwen35 = cfg.arch == "qwen35";
-    let decoder: Box<dyn Decoder + 'static> = if cuda && is_qwen35 {
+    // U4 partial offload: SQUEEZE_GPU_LAYERS=k runs first k layers on CPU,
+    // rest on GPU (qwen-family only; 0 = CPU only, >=nl = GPU only).
+    let gpu_layers_env: Option<usize> = std::env::var("SQUEEZE_GPU_LAYERS").ok().and_then(|v| v.parse().ok());
+    let nl = cfg.block_count as usize;
+    let use_hybrid = cuda && !is_gemma && !is_qwen35 && matches!(gpu_layers_env, Some(k) if k > 0 && k < nl);
+    let use_cpu_only = !cuda || gpu_layers_env == Some(0);
+    let decoder: Box<dyn Decoder + 'static> = if use_hybrid {
+        let k = gpu_layers_env.unwrap();
+        eprintln!("squeeze: hybrid split at layer {k}/{nl} (CPU prefix + GPU suffix)");
+        Box::new(crate::arch::cuda_qwen2::HybridQwen2::new(model_file, cfg, kv_cap, k)?)
+    } else if cuda && is_qwen35 {
         Box::new(crate::arch::cuda_qwen35::CudaQwen35::new(model_file, cfg, kv_cap)?)
     } else if cuda && is_gemma {
         Box::new(crate::arch::cuda_gemma::CudaGemma::new(model_file, cfg, kv_cap)?)
-    } else if cuda {
+    } else if cuda && !use_cpu_only {
         Box::new(crate::arch::cuda_qwen2::CudaQwen2::new(model_file, cfg, kv_cap)?)
     } else if is_qwen35 {
         Box::new(crate::arch::qwen35::Qwen35::new(model_file, cfg, kv_cap)?)

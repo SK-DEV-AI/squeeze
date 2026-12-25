@@ -102,6 +102,14 @@ macro_rules! launch {
 
 impl CudaQwen2 {
     pub fn new(m: &Model, cfg: ArchConfig, kv_cap: usize) -> Res<Self> {
+        let nl = cfg.block_count as usize;
+        Self::new_range(m, cfg, kv_cap, 0..nl)
+    }
+
+    /// Construct with only layers in `layer_range` uploaded (split offload):
+    /// non-layer tensors upload iff needed by the range (embedding when the
+    /// range starts at 0, head tensors when it ends at block_count).
+    pub fn new_range(m: &Model, cfg: ArchConfig, kv_cap: usize, layer_range: std::ops::Range<usize>) -> Res<Self> {
         if cfg.arch != "qwen2" && cfg.arch != "qwen3" && cfg.arch != "llama" {
             return Err(format!("cuda qwen2 module: unsupported arch {}", cfg.arch));
         }
@@ -126,10 +134,26 @@ impl CudaQwen2 {
             let f = module.load_function(name).map_err(|e| e.to_string())?;
             fns.insert(name, f);
         }
-        // upload all weights once
+        // upload weights for layers in range (+ globals as needed)
+        let nl = cfg.block_count as usize;
+        let upload_head = layer_range.end == nl;
+        let need_embed = layer_range.start == 0;
         let mut tensors_dev = Vec::with_capacity(m.tensors().len());
         for t in m.tensors() {
-            tensors_dev.push(stream.clone_htod(m.tensor_bytes(t)).map_err(|e| e.to_string())?);
+            let needed = match t.name.strip_prefix("blk.") {
+                Some(rest) => {
+                    let li: usize = rest.split('.').next().and_then(|s| s.parse().ok()).unwrap_or(usize::MAX);
+                    layer_range.contains(&li)
+                }
+                None => {
+                    if t.name == "token_embd.weight" { need_embed } else { upload_head }
+                }
+            };
+            if needed {
+                tensors_dev.push(stream.clone_htod(m.tensor_bytes(t)).map_err(|e| e.to_string())?);
+            } else {
+                tensors_dev.push(stream.alloc_zeros::<u8>(0).map_err(|e| e.to_string())?);
+            }
         }
         let idx = |name: &str| -> Res<usize> {
             m.tensors().iter().position(|t| t.name == name)
@@ -338,7 +362,7 @@ impl CudaQwen2 {
             self.graphs_enabled = false;
             return;
         }
-        let launched = self.forward_token_launch(token_id, pos, true);
+        let launched = self.forward_token_launch(token_id, pos, true, 0..self.layers.len(), true);
         if let Err(e) = launched {
             eprintln!("squeeze: cuda graph capture launch failed ({e}); continuing eager");
             // Terminate the (invalidated) capture so the stream is usable again.
@@ -388,7 +412,7 @@ impl CudaQwen2 {
             } else if self.graph_stage == 0 {
                 // Warm token 1: execute the classic eager kernels once so every
                 // kernel in the module is loaded before any capture attempt.
-                self.forward_token_launch(token_id, pos, false)?;
+                self.forward_token_launch(token_id, pos, false, 0..self.layers.len(), true)?;
                 let logits = self.stream.clone_dtoh(&self.logits).map_err(|e| e.to_string())?;
                 self.graph_stage = 1;
                 return Ok(logits);
@@ -397,21 +421,31 @@ impl CudaQwen2 {
                 // is the token's real execution, not extra work), then capture
                 // the same launch sequence record-only for replay from token 3.
                 self.update_dev_state(token_id, pos)?;
-                self.forward_token_launch(token_id, pos, true)?;
+                self.forward_token_launch(token_id, pos, true, 0..self.layers.len(), true)?;
                 let logits = self.stream.clone_dtoh(&self.logits).map_err(|e| e.to_string())?;
                 self.try_capture_graph(token_id, pos);
                 self.graph_stage = 2;
                 return Ok(logits);
             }
         }
-        self.forward_token_launch(token_id, pos, false)?;
+        self.forward_token_launch(token_id, pos, false, 0..self.layers.len(), true)?;
+        self.stream.clone_dtoh(&self.logits).map_err(|e| e.to_string())
+    }
+
+    /// Split-decode suffix: hidden state preset from host (CPU prefix),
+    /// runs layers in `range` (must end at block_count) + head. Eager only.
+    pub fn forward_token_suffix(&mut self, x_host: &[f32], pos: usize, range: std::ops::Range<usize>) -> Res<Vec<f32>> {
+        if x_host.len() != self.x.len() { return Err("hidden size mismatch".into()); }
+        self.stream.memcpy_htod(x_host, &mut self.x).map_err(|e| e.to_string())?;
+        self.forward_token_launch(0, pos, false, range, false)?;
         self.stream.clone_dtoh(&self.logits).map_err(|e| e.to_string())
     }
 
     /// All decode launches, no dtoh. `graph_mode` selects the variants whose
     /// token/pos inputs live in device memory (capture-safe); the classic
     /// variants bake host values into launches and are used eagerly.
-    fn forward_token_launch(&mut self, token_id: u32, pos: usize, graph_mode: bool) -> Res<()> {
+    fn forward_token_launch(&mut self, token_id: u32, pos: usize, graph_mode: bool,
+                            range: std::ops::Range<usize>, embed: bool) -> Res<()> {
         let embd = self.cfg.embedding_length as usize;
         let ff = self.cfg.feed_forward_length as usize;
         let hd = self.cfg.head_dim() as usize;
@@ -421,8 +455,8 @@ impl CudaQwen2 {
         let group = (heads / kv_heads.max(1)) as i32;
         let eps = self.cfg.norm_rms_eps as f32;
         let _ = eps;
-        // embedding
-        {
+        // embedding (skipped for split suffix: hidden state preset by caller)
+        if embed {
             let ty = self.ty_of(self.tok_embd) as i32;
             let rb = self.row_bytes(self.tok_embd, embd);
             let cols_i = embd as i32;
@@ -446,7 +480,7 @@ impl CudaQwen2 {
                 eprintln!("emb tok={token_id} x[0..4]={:?} x[32..36]={:?} x[100..104]={:?} ms={ms}", &xh[..4], &xh[32..36], &xh[100..104]);
             }
         }
-        for li in 0..self.layers.len() {
+        for li in range.clone() {
             // need owned layer copy (Copy)
             let (l_attn_norm, l_q, l_qb, l_k, l_kb, l_v, l_vb, l_out, l_fn, l_gate, l_up, l_down, l_qn, l_kn) = {
                 let l = self.layers[li];
@@ -582,12 +616,19 @@ impl CudaQwen2 {
 
     /// Batched prefill over all prompt tokens; returns last-token logits.
     pub fn forward_prompt_cuda(&mut self, ids: &[u32], start_pos: usize) -> Res<Vec<f32>> {
-        self.forward_prompt_cuda_inner(ids, start_pos, false)
+        Ok(self.forward_prompt_cuda_inner(ids, start_pos, false, 0..self.layers.len(), None)?.0)
     }
     pub fn forward_prompt_cuda_all(&mut self, ids: &[u32], start_pos: usize) -> Res<Vec<f32>> {
-        self.forward_prompt_cuda_inner(ids, start_pos, true)
+        Ok(self.forward_prompt_cuda_inner(ids, start_pos, true, 0..self.layers.len(), None)?.0)
     }
-    fn forward_prompt_cuda_inner(&mut self, ids: &[u32], start_pos: usize, all_logits: bool) -> Res<Vec<f32>> {
+    /// Batched prompt over a layer range (split decode). With x_in=None the
+    /// embedding is computed here; returns (logits-if-final-range, hidden).
+    pub fn forward_prompt_cuda_range(&mut self, ids: &[u32], start_pos: usize, all_logits: bool,
+                                     range: std::ops::Range<usize>, x_in: Option<&[f32]>) -> Res<(Vec<f32>, Vec<f32>)> {
+        self.forward_prompt_cuda_inner(ids, start_pos, all_logits, range, x_in)
+    }
+    fn forward_prompt_cuda_inner(&mut self, ids: &[u32], start_pos: usize, all_logits: bool,
+                                 range: std::ops::Range<usize>, x_in: Option<&[f32]>) -> Res<(Vec<f32>, Vec<f32>)> {
         let t_count = ids.len();
         if t_count == 0 { return Err("empty prompt".into()); }
         if start_pos + t_count > self.kv_cap { return Err("kv cap exceeded".into()); }
@@ -609,8 +650,11 @@ impl CudaQwen2 {
         let gbuf = alloc(t_count * ff)?;
         let ubuf = alloc(t_count * ff)?;
         let mut mbuf = alloc(t_count * ff)?;
-        // embedding rows
-        {
+        // embedding rows (or caller-provided hidden states for split decode)
+        if let Some(xin) = x_in {
+            if xin.len() != t_count * embd { return Err("prompt x_in size mismatch".into()); }
+            self.stream.memcpy_htod(xin, &mut xbuf).map_err(|e| e.to_string())?;
+        } else {
             let ty = self.ty_of(self.tok_embd) as i32;
             let rb = self.row_bytes(self.tok_embd, embd) as i32;
             let ids_i32: Vec<i32> = ids.iter().map(|&i| i as i32).collect();
@@ -621,7 +665,7 @@ impl CudaQwen2 {
             launch!(self, "copy_rows_dequant_kernel", (grid, 1, 1), BLOCK, 0,
                     [&self.tensors_dev[self.tok_embd], &ids_dev, &mut xbuf, &ty, &rb, &t_i, &cols_i]);
         }
-        for li in 0..self.layers.len() {
+        for li in range.clone() {
             let l = self.layers[li];
             let use_swa_rope = self.cfg.rope_freq_base_swa.is_some() && self.cfg.is_swa(li);
             let freqs_dev: &CudaSlice<f32> = if use_swa_rope { self.freqs_swa_dev.as_ref().unwrap() } else { &self.freqs_main_dev };
@@ -718,6 +762,12 @@ impl CudaQwen2 {
             self.gemm_batched(l.ffn_down, &mbuf, &hbuf, embd, ff, t_count)?;
             self.add_inplace(&xbuf, &hbuf, t_count * embd)?;
         }
+        if range.end != self.layers.len() {
+            // Split-decode prefix on GPU (unused by current hybrid wiring,
+            // which runs the prefix on CPU): hidden states back to host.
+            let x = self.stream.clone_dtoh(&xbuf).map_err(|e| e.to_string())?;
+            return Ok((Vec::new(), x));
+        }
         // final norm (all rows into h)
         {
             let ty = self.ty_of(self.output_norm) as i32;
@@ -731,7 +781,7 @@ impl CudaQwen2 {
                 .map_err(|e| e.to_string())?;
             self.gemm_batched(self.output, &hbuf, &all, self.vocab, embd, t_count)?;
             self.bias_batched(self.output_bias, &all, self.vocab, t_count)?;
-            return self.stream.clone_dtoh(&all).map_err(|e| e.to_string());
+            return Ok((self.stream.clone_dtoh(&all).map_err(|e| e.to_string())?, Vec::new()));
         }
         {
             let last = (t_count - 1) * embd;
@@ -742,7 +792,41 @@ impl CudaQwen2 {
         }
         self.gemv(self.output, &self.h, &self.logits, self.vocab, embd)?;
         self.bias(self.output_bias, &self.logits, self.vocab)?;
-        self.stream.clone_dtoh(&self.logits).map_err(|e| e.to_string())
+        Ok((self.stream.clone_dtoh(&self.logits).map_err(|e| e.to_string())?, Vec::new()))
+    }
+}
+
+/// Split CPU/GPU decoder (U4 v1): CPU runs layers [0, split), GPU runs
+/// [split, end) + head. One hidden-state handoff per token/prompt.
+pub struct HybridQwen2<'m> {
+    cpu: crate::arch::qwen2::Qwen2<'m>,
+    gpu: CudaQwen2,
+    split: usize,
+}
+
+impl<'m> HybridQwen2<'m> {
+    pub fn new(m: &'m Model, cfg: ArchConfig, kv_cap: usize, split: usize) -> Res<Self> {
+        let nl = cfg.block_count as usize;
+        if split == 0 || split >= nl {
+            return Err(format!("hybrid split {split} out of range 1..{nl}"));
+        }
+        let cpu = crate::arch::qwen2::Qwen2::new(m, cfg.clone(), kv_cap)?;
+        let gpu = CudaQwen2::new_range(m, cfg, kv_cap, split..nl)?;
+        Ok(HybridQwen2 { cpu, gpu, split })
+    }
+    pub fn vocab(&self) -> usize { self.gpu.vocab() }
+    pub fn forward_token_h(&mut self, token_id: u32, pos: usize) -> Res<Vec<f32>> {
+        self.cpu.embed_pos(token_id, pos)?;
+        self.cpu.run_layers(0..self.split, pos)?;
+        let x = self.cpu.take_hidden();
+        let nl = self.gpu.cfg.block_count as usize;
+        self.gpu.forward_token_suffix(&x, pos, self.split..nl)
+    }
+    pub fn forward_prompt_h(&mut self, ids: &[u32], start_pos: usize, all_logits: bool) -> Res<Vec<f32>> {
+        let (_, x) = self.cpu.forward_prompt_range(ids, start_pos, all_logits, 0..self.split, None)?;
+        let nl = self.gpu.cfg.block_count as usize;
+        let (logits, _) = self.gpu.forward_prompt_cuda_range(ids, start_pos, all_logits, self.split..nl, Some(&x))?;
+        Ok(logits)
     }
 }
 

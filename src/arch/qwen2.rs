@@ -125,16 +125,16 @@ impl<'m> Qwen2<'m> {
     /// One decode step. Returns borrowed logits (valid until next call).
     pub fn forward_token(&mut self, token_id: u32, pos: usize) -> Res<&[f32]> {
         if pos >= self.kv_cap { return Err("kv cache capacity exceeded".into()); }
+        self.embed_pos(token_id, pos)?;
+        self.run_layers(0..self.layers.len(), pos)?;
+        self.finish_logits()
+    }
+
+    /// Embedding lookup + rope tables for one position (split-decode prefix).
+    pub fn embed_pos(&mut self, token_id: u32, pos: usize) -> Res<()> {
         if token_id as usize >= self.vocab { return Err("token id out of vocab".into()); }
         let embd = self.cfg.embedding_length as usize;
-        let ff = self.cfg.feed_forward_length as usize;
         let hd = self.cfg.head_dim() as usize;
-        let kv_dim = (self.cfg.head_count_kv * self.cfg.head_dim()) as usize;
-        let heads = self.cfg.head_count as usize;
-        let kv_heads = self.cfg.head_count_kv as usize;
-        let group = heads / kv_heads.max(1);
-        let eps = self.cfg.norm_rms_eps as f32;
-
         // embedding row
         {
             let t = &self.m.tensors()[self.tok_embd];
@@ -161,8 +161,24 @@ impl<'m> Qwen2<'m> {
                 self.rope_sin_swa[i] = ang_s.sin() * attn_swa;
             }
         }
+        Ok(())
+    }
 
-        for li in 0..self.layers.len() {
+    /// Run decoder layers [range] for the embedded token at pos (x in self.x).
+    pub fn run_layers(&mut self, range: std::ops::Range<usize>, pos: usize) -> Res<()> {
+        if pos >= self.kv_cap { return Err("kv cache capacity exceeded".into()); }
+        let embd = self.cfg.embedding_length as usize;
+        let ff = self.cfg.feed_forward_length as usize;
+        let hd = self.cfg.head_dim() as usize;
+        let kv_dim = (self.cfg.head_count_kv * self.cfg.head_dim()) as usize;
+        let heads = self.cfg.head_count as usize;
+        let kv_heads = self.cfg.head_count_kv as usize;
+        let group = heads / kv_heads.max(1);
+        let eps = self.cfg.norm_rms_eps as f32;
+        let need_swa_rope = self.cfg.rope_freq_base_swa.is_some()
+            && (0..self.layers.len()).any(|li| self.cfg.is_swa(li));
+
+        for li in range {
             let l = self.layers[li];
             // ---- attention ----
             do_rmsnorm(self.m, l.attn_norm, eps, &self.x, &mut self.h, &mut self.norm_w)?;
@@ -248,17 +264,31 @@ impl<'m> Qwen2<'m> {
                 eprintln!("CPU L{li} x[0..4]={:?}", &self.x[..4]);
             }
         }
-        // ---- final norm + lm head ----
+        Ok(())
+    }
+
+    /// Final norm + lm_head for the current hidden state.
+    pub fn finish_logits(&mut self) -> Res<&[f32]> {
+        let eps = self.cfg.norm_rms_eps as f32;
         do_rmsnorm(self.m, self.output_norm, eps, &self.x, &mut self.h, &mut self.norm_w)?;
         do_matvec(self.m, self.output, &self.h, &mut self.logits, &mut self.ws)?;
         do_add_bias(self.m, self.output_bias, &mut self.logits, &mut self.ws.scratch)?;
         Ok(&self.logits)
     }
 
+    /// Current hidden state (split-decode handoff).
+    pub fn take_hidden(&self) -> Vec<f32> { self.x.clone() }
+    pub fn set_hidden(&mut self, x: &[f32]) -> Res<()> {
+        if x.len() != self.x.len() { return Err("hidden size mismatch".into()); }
+        self.x.copy_from_slice(x);
+        Ok(())
+    }
+
     /// Batched prefill: process all prompt tokens layer-by-layer with GEMM
     /// weights read once. Fills KV cache at start_pos.., returns logits for
     /// the LAST prompt token only (earlier logits are never needed).
-    fn forward_prompt_inner(&mut self, ids: &[u32], start_pos: usize, all_logits: bool) -> Res<Vec<f32>> {
+    fn forward_prompt_inner(&mut self, ids: &[u32], start_pos: usize, all_logits: bool,
+                            range: std::ops::Range<usize>, x_in: Option<Vec<f32>>) -> Res<(Vec<f32>, Vec<f32>)> {
         if ids.is_empty() { return Err("empty prompt".into()); }
         let t_count = ids.len();
         if start_pos + t_count > self.kv_cap { return Err("kv cache capacity exceeded".into()); }
@@ -289,8 +319,11 @@ impl<'m> Qwen2<'m> {
         } else { (Vec::new(), 1.0) };
         let mut cos_swa = vec![0.0f32; t_count * half];
         let mut sin_swa = vec![0.0f32; t_count * half];
-        // embedding + rope tables
-        {
+        // embedding rows (or caller-provided hidden states for split decode)
+        if let Some(xin) = x_in {
+            if xin.len() != t_count * embd { return Err("prompt x_in size mismatch".into()); }
+            x = xin;
+        } else {
             let t = &self.m.tensors()[self.tok_embd];
             let (per, bb, _) = crate::gguf::type_block(t.ty).unwrap();
             let rb = embd / per as usize * bb as usize;
@@ -300,20 +333,23 @@ impl<'m> Qwen2<'m> {
                 let row = &bytes[id as usize * rb..(id as usize + 1) * rb];
                 quant::dequant_row(t.ty, row, &mut x[idx * embd..(idx + 1) * embd])
                     .map_err(|e| e.to_string())?;
-                let pos = start_pos + idx;
-                for i in 0..half {
-                    let ang = pos as f32 * freqs_main[i];
-                    cos[idx * half + i] = ang.cos() * attn_main;
-                    sin[idx * half + i] = ang.sin() * attn_main;
-                    if need_swa_rope {
-                        let ang_s = pos as f32 * freqs_swa[i];
-                        cos_swa[idx * half + i] = ang_s.cos() * attn_swa;
-                        sin_swa[idx * half + i] = ang_s.sin() * attn_swa;
-                    }
+            }
+        }
+        // rope tables for all positions in block
+        for idx in 0..t_count {
+            let pos = start_pos + idx;
+            for i in 0..half {
+                let ang = pos as f32 * freqs_main[i];
+                cos[idx * half + i] = ang.cos() * attn_main;
+                sin[idx * half + i] = ang.sin() * attn_main;
+                if need_swa_rope {
+                    let ang_s = pos as f32 * freqs_swa[i];
+                    cos_swa[idx * half + i] = ang_s.cos() * attn_swa;
+                    sin_swa[idx * half + i] = ang_s.sin() * attn_swa;
                 }
             }
         }
-        for li in 0..self.layers.len() {
+        for li in range.clone() {
             let l = self.layers[li];
             for t in 0..t_count {
                 do_rmsnorm(self.m, l.attn_norm, eps, &x[t * embd..(t + 1) * embd],
@@ -423,6 +459,10 @@ impl<'m> Qwen2<'m> {
             do_matmat(self.m, l.ffn_down, &g, t_count, &mut h, &mut self.ws)?;
             for i in 0..t_count * embd { x[i] += h[i]; }
         }
+        if range.end != self.layers.len() {
+            // Split-decode prefix: no head; caller continues on other backend.
+            return Ok((Vec::new(), x));
+        }
         if all_logits {
             for t in 0..t_count {
                 do_rmsnorm(self.m, self.output_norm, eps, &x[t * embd..(t + 1) * embd],
@@ -434,24 +474,31 @@ impl<'m> Qwen2<'m> {
                 do_add_bias(self.m, self.output_bias,
                             &mut all[t * self.vocab..(t + 1) * self.vocab], &mut self.ws.scratch)?;
             }
-            return Ok(all);
+            return Ok((all, x));
         }
         let last = (t_count - 1) * embd;
         do_rmsnorm(self.m, self.output_norm, eps, &x[last..last + embd], &mut self.h, &mut self.norm_w)?;
         let mut logits = vec![0.0f32; self.vocab];
         do_matvec(self.m, self.output, &self.h, &mut logits, &mut self.ws)?;
         do_add_bias(self.m, self.output_bias, &mut logits, &mut self.ws.scratch)?;
-        Ok(logits)
+        Ok((logits, x))
+    }
+
+    /// Batched prompt over a layer range (split decode). With x_in=None the
+    /// embedding is computed here; returns (logits-if-final-range, hidden).
+    pub fn forward_prompt_range(&mut self, ids: &[u32], start_pos: usize, all_logits: bool,
+                                range: std::ops::Range<usize>, x_in: Option<Vec<f32>>) -> Res<(Vec<f32>, Vec<f32>)> {
+        self.forward_prompt_inner(ids, start_pos, all_logits, range, x_in)
     }
 
     pub fn forward_prompt(&mut self, ids: &[u32], start_pos: usize) -> Res<&[f32]> {
-        self.logits = self.forward_prompt_inner(ids, start_pos, false)?;
+        self.logits = self.forward_prompt_inner(ids, start_pos, false, 0..self.layers.len(), None)?.0;
         Ok(&self.logits)
     }
 
     /// Logits for every input position ([T][vocab]) — speculative verify.
     pub fn forward_prompt_all(&mut self, ids: &[u32], start_pos: usize) -> Res<Vec<f32>> {
-        self.forward_prompt_inner(ids, start_pos, true)
+        Ok(self.forward_prompt_inner(ids, start_pos, true, 0..self.layers.len(), None)?.0)
     }
 }
 
