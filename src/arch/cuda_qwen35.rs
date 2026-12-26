@@ -855,6 +855,10 @@ impl CudaQwen35 {
             launch!(self, "copy_rows_dequant_kernel", (grid, 1, 1), BLOCK, 0,
                     [&self.tensors_dev[self.tok_embd], &ids_dev, &mut xbuf, &ty, &rb, &t_i, &cols_i]);
         }
+        if std::env::var_os("SQUEEZE_DEBUG_LOGITS").is_some() {
+            let v = self.stream.clone_dtoh(&xbuf.slice(0..4)).map_err(|e| e.to_string())?;
+            eprintln!("DBG emb x[0..4]={v:?}");
+        }
         for li in 0..self.layers.len() {
             let l = self.layers[li];
             {
@@ -935,6 +939,10 @@ impl CudaQwen35 {
                 }
                 self.gemm_batched(f.attn_out, &abuf, &tmpbuf, embd, q_dim, t_count)?;
                 self.add_inplace(&xbuf, &tmpbuf, t_count * embd)?;
+                if li < 6 && std::env::var_os("SQUEEZE_DEBUG_LOGITS").is_some() {
+                    let v = self.stream.clone_dtoh(&xbuf.slice(0..4)).map_err(|e| e.to_string())?;
+                    eprintln!("DBG L{li} post-attn x[0..4]={v:?}");
+                }
             } else if let Some(gt) = l.gdn {
                 let slot = self.gdn_slot_of_layer[li].unwrap();
                 let fused = gt.qkvz.is_some();
@@ -992,6 +1000,12 @@ impl CudaQwen35 {
                                 [&gdnubuf, &mixed_stride, &hist, &self.tensors_dev[gt.conv1d], &w_ty, &w_rb,
                                  &mut postbuf, &t_i, &c_i, &k_i]);
                     }
+                    if li == 0 && std::env::var_os("SQUEEZE_DEBUG_LOGITS").is_some() {
+                        let v = self.stream.clone_dtoh(&postbuf.slice(0..4)).map_err(|e| e.to_string())?;
+                        let vk = self.stream.clone_dtoh(&postbuf.slice(key_dim..key_dim + 2)).map_err(|e| e.to_string())?;
+                        let vv = self.stream.clone_dtoh(&postbuf.slice(2 * key_dim..2 * key_dim + 2)).map_err(|e| e.to_string())?;
+                        eprintln!("DBG L0 conv post[0..4]={v:?} post[key..key+2]={vk:?} post[2key..2key+2]={vv:?}");
+                    }
                 }
                 // l2norm q/k rows
                 {
@@ -1041,9 +1055,31 @@ impl CudaQwen35 {
                                 [&mut obuf, &zbuf, &z_stride, &z_off,
                                  &self.tensors_dev[gt.norm], &norm_ty, &t_i, &hv_i, &dv_i, &vd_i, &eps]);
                     }
+                    if li == 0 && std::env::var_os("SQUEEZE_DEBUG_LOGITS").is_some() {
+                        let v = self.stream.clone_dtoh(&obuf.slice(0..4)).map_err(|e| e.to_string())?;
+                        eprintln!("DBG L0 gated o[0..4]={v:?}");
+                        let ba = self.stream.clone_dtoh(&betabuf.slice(0..4)).map_err(|e| e.to_string())?;
+                        let aa = self.stream.clone_dtoh(&alphabuf.slice(0..4)).map_err(|e| e.to_string())?;
+                        eprintln!("DBG L0 beta[0..4]={ba:?} alpha[0..4]={aa:?}");
+                        for vh in 0..4 {
+                            let ov = self.stream.clone_dtoh(&obuf.slice(vh * self.dv..vh * self.dv + 1)).map_err(|e| e.to_string())?;
+                            eprintln!("DBG L0 vh{vh} o0={}", ov[0]);
+                        }
+                    }
                 }
                 self.gemm_batched(gt.out, &obuf, &tmpbuf, embd, value_dim, t_count)?;
+                if li == 0 && std::env::var_os("SQUEEZE_DEBUG_LOGITS").is_some() {
+                    let v = self.stream.clone_dtoh(&tmpbuf.slice(0..4)).map_err(|e| e.to_string())?;
+                    let vo = self.stream.clone_dtoh(&obuf.slice(0..value_dim)).map_err(|e| e.to_string())?;
+                    let (mut s1, mut s2) = (0f32, 0f32);
+                    for x in &vo { s1 += *x; s2 += x * x; }
+                    eprintln!("DBG L0 out tmp[0..4]={v:?} obufsum={s1} obufss={s2}");
+                }
                 self.add_inplace(&xbuf, &tmpbuf, t_count * embd)?;
+                if li < 6 && std::env::var_os("SQUEEZE_DEBUG_LOGITS").is_some() {
+                    let v = self.stream.clone_dtoh(&xbuf.slice(0..4)).map_err(|e| e.to_string())?;
+                    eprintln!("DBG L{li} post-gdn x[0..4]={v:?}");
+                }
             }
             // ---- ffn ----
             {
@@ -1062,6 +1098,10 @@ impl CudaQwen35 {
             }
             self.gemm_batched(l.ffn_down, &mbuf, &tmpbuf, embd, ff, t_count)?;
             self.add_inplace(&xbuf, &tmpbuf, t_count * embd)?;
+            if li < 6 && std::env::var_os("SQUEEZE_DEBUG_LOGITS").is_some() {
+                let v = self.stream.clone_dtoh(&xbuf.slice(0..4)).map_err(|e| e.to_string())?;
+                eprintln!("DBG L{li} t0 x[0..4]={v:?}");
+            }
         }
         // final norm (all rows into h)
         {

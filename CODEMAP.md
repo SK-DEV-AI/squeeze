@@ -181,6 +181,14 @@ HF tokenizer json: `../qwen-tokenizer.json`.
     absolute element idx/32 (CPU `kv_dot`/`kv_accum` fast-path only when
     hd%32==0; CUDA staged kernel is hd=128-template only). Found via tiny
     llama (hd=16) test; hd=64/128 models unaffected.
+14. CUDA `dequant_elem` case 13 (Q5_K) indexed the qh bit-plane as
+    `group*32 + (local&31)` — qh is ONE 32-byte array; element e takes bit
+    e/32 of byte e%32 (CPU `dequant_q5_k` rotating masks are the truth).
+    Survived M21's "exact vs gguf-py" check (likely only sampled early
+    elements) and every parity test (no Q5_K tensors in the 1.7B file);
+    caught 2026-12-26 when Qwen3.5-2B CUDA degenerated (ssm_out is Q5_K)
+    while CPU was coherent. Lesson: verify dequant cases over ALL 256
+    elements of a block, and know which types your parity files exercise.
 11. Measured tensor ceilings on this RTX 2050 (register-bound microbench):
     FMA 6.13, MMA FP16 = MMA BF16 = 12.86 TFLOPS (half-rate locked). The
     gpu-unlock trial (when authorised) is judged against doubling BF16/FP16.

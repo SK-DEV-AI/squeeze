@@ -774,6 +774,10 @@ impl<'m> Qwen35<'m> {
                             let hist = &mut self.conv_hist[hist_off..hist_off + (self.d_conv - 1) * conv_dim];
                             conv1d_step(hist, &u_t, &small.conv, &mut postbuf[t * conv_dim..(t + 1) * conv_dim]);
                         }
+                        if li == 0 && t == 0 && std::env::var_os("SQUEEZE_DEBUG_LOGITS").is_some() {
+                            eprintln!("DBG L0 conv post[0..4]={:?} post[key..key+2]={:?} post[2key..2key+2]={:?}",
+                                &postbuf[0..4], &postbuf[key_dim..key_dim + 2], &postbuf[2 * key_dim..2 * key_dim + 2]);
+                        }
                         for kh in 0..hk {
                             let seg = &mut postbuf[t * conv_dim + kh * dk..t * conv_dim + (kh + 1) * dk];
                             l2norm_inplace(seg, eps);
@@ -801,9 +805,20 @@ impl<'m> Qwen35<'m> {
                                 &zbuf[t * value_dim + vh * dv..t * value_dim + (vh + 1) * dv]
                             };
                             gated_rmsnorm_head(oseg, zseg, &small.norm, eps);
+                            if li == 0 && t == 0 && vh == 0 && std::env::var_os("SQUEEZE_DEBUG_LOGITS").is_some() {
+                                eprintln!("DBG L0 gated o[0..4]={:?}", &oseg[0..4]);
+                            }
+                            if li == 0 && t == 0 && vh < 4 && std::env::var_os("SQUEEZE_DEBUG_LOGITS").is_some() {
+                                eprintln!("DBG L0 vh{vh} beta={beta} alpha={alpha} o0={}", oseg[0]);
+                            }
                         }
                     }
                     do_matmat(self.m, gt.out, &obuf[..bt * value_dim], bt, &mut tmpbuf[..bt * embd], &mut self.ws)?;
+                    if li == 0 && std::env::var_os("SQUEEZE_DEBUG_LOGITS").is_some() {
+                        let (mut s1, mut s2) = (0f32, 0f32);
+                        for v in &obuf[..value_dim] { s1 += *v; s2 += v * v; }
+                        eprintln!("DBG L0 out tmp[0..4]={:?} obufsum={s1} obufss={s2}", &tmpbuf[0..4]);
+                    }
                     for i in 0..bt * embd { xbuf[i] += tmpbuf[i]; }
                     if offset == 0 && std::env::var_os("SQUEEZE_DEBUG_LOGITS").is_some() {
                         eprintln!("DBG L{li} post-gdn x[0..4]={:?}", &xbuf[0..4]);

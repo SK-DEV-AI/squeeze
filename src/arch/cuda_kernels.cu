@@ -107,15 +107,17 @@ __device__ __forceinline__ float dequant_elem(const uint8_t* __restrict__ row, i
             int nib = (local < 32) ? (q & 0xF) : (q >> 4);
             return d * (float)sc * (float)nib - min * (float)m;
         }
-        case 13: { // q5_k: 176B block, scales copy q4_k, 5th bit from qh rotating mask
+        case 13: { // q5_k: 176B block, scales copy q4_k. qh is ONE 32-byte
+                   // bit-plane array: element e takes bit (e/32) of qh[e%32]
+                   // (mirrors CPU dequant_q5_k rotating u1/u2 masks).
             int blk = idx / 256, e = idx % 256;
             int base = blk * 176;
             float d = half_at(row, base), min = half_at(row, base + 2);
             int group = e / 64, local = e % 64;
             uint8_t sc, m;
             scale_min_k4(group * 2 + (local >= 32 ? 1 : 0), row + base + 4, &sc, &m);
-            uint8_t qh = row[base + 16 + group * 32 + (local & 31)];
-            uint8_t u = (uint8_t)((local < 32 ? 1u : 2u) << (2 * group));
+            uint8_t qh = row[base + 16 + (local & 31)];
+            uint8_t u = (uint8_t)(1u << (2 * group + (local >= 32 ? 1 : 0)));
             uint8_t q = row[base + 48 + group * 32 + (local & 31)];
             int nib = ((local < 32) ? (q & 0xF) : (q >> 4)) + ((qh & u) ? 16 : 0);
             return d * (float)sc * (float)nib - min * (float)m;
