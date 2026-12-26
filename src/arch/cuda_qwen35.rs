@@ -7,7 +7,7 @@
 //! graph variant). Full-attention layers reuse the existing Q8-KV/FA2
 //! machinery after a q/gate de-interleave split.
 
-use crate::config::{ArchConfig, GdnCfg, HybridLayerTensors, LayerKind};
+use crate::config::{ArchConfig, GdnCfg, HybridLayerTensors, LayerKind, MtpTensors};
 use crate::gguf::{Model, TensorInfo};
 use cudarc::driver::{CudaContext, CudaFunction, CudaGraph, CudaSlice, CudaStream, LaunchConfig, PushKernelArg};
 use std::collections::HashMap;
@@ -96,8 +96,28 @@ pub struct CudaQwen35 {
     gdn_state: CudaSlice<f32>,
     conv_hist: CudaSlice<f32>,
     state_pos: usize,
-    // Host snapshot slot (dtoh round-trip; rare path, mirrors CPU module).
-    state_snap: Option<(Vec<f32>, Vec<f32>, usize)>,
+    // Device-side snapshot slot (d2d on the same stream; the dtoh snapshot
+    // would stall the async stream on the MTP verify hot path).
+    gdn_state_snap: CudaSlice<f32>,
+    conv_hist_snap: CudaSlice<f32>,
+    mtp_pending_snap: CudaSlice<f32>,
+    snap_has: bool,
+    snap_pos: usize,
+    snap_pending_valid: bool,
+    // MTP (NextN) draft block (mirrors CPU Qwen35): own Q8_0 KV for the one
+    // layer; the pending trunk hidden row stays DEVICE-resident
+    // (mtp_pending_dev), pending_host is its dtoh cache for the trait's
+    // &[f32] view (refreshed after each forward's logit dtoh sync).
+    mtp: Option<MtpTensors>,
+    mtp_active: bool,
+    mtp_kv_k_codes: CudaSlice<i8>, mtp_kv_k_scales: CudaSlice<f32>,
+    mtp_kv_v_codes: CudaSlice<i8>, mtp_kv_v_scales: CudaSlice<f32>,
+    mtp_pending_dev: CudaSlice<f32>,
+    mtp_hprev: CudaSlice<f32>,
+    mtp_concat: CudaSlice<f32>,
+    mtp_hout: CudaSlice<f32>,
+    pending_host: Vec<f32>,
+    pending_valid: bool,
     // CUDA-graph decode state (mirrors CudaQwen2/CudaGemma): dev_state[0]=
     // token_id, dev_state[1]=pos, updated per replay (one 8-byte async htod
     // on the decode stream). Single graph covers [0, kv_cap). GDN kernels
@@ -184,6 +204,7 @@ impl CudaQwen35 {
         let vocab = m.tensors()[tok_embd].dims[1] as usize;
         let output = idx_opt("output.weight").unwrap_or(tok_embd);
         let layers = crate::config::resolve_hybrid_layers(m, &cfg)?;
+        let mtp = crate::config::resolve_mtp_block(m, &cfg)?;
         let embd = cfg.embedding_length as usize;
         let ff = cfg.feed_forward_length as usize;
         let hd = cfg.head_dim() as usize;
@@ -257,6 +278,42 @@ impl CudaQwen35 {
                 }
             }
         }
+        // MTP block geometry validation (mirrors CPU module).
+        if let Some(mt) = &mtp {
+            let l = &mt.layer;
+            expect_rows(m, l.attn_q, "mtp attn_q", 2 * q_dim)?;
+            expect_rows(m, l.attn_k, "mtp attn_k", kv_dim)?;
+            expect_rows(m, l.attn_v, "mtp attn_v", kv_dim)?;
+            let (oc, _) = dims_of(m, l.attn_out);
+            if oc != q_dim {
+                return Err(format!("mtp attn_output: expected cols {q_dim}, got {oc}"));
+            }
+            let (ec, er) = dims_of(m, mt.eh_proj);
+            if ec != 2 * embd || er != embd {
+                return Err(format!("nextn.eh_proj: expected dims [{}, {embd}], got [{ec}, {er}]", 2 * embd));
+            }
+            for (ti, what) in [(mt.enorm, "nextn.enorm"), (mt.hnorm, "nextn.hnorm")] {
+                let (c1, _) = dims_of(m, ti);
+                if c1 != embd {
+                    return Err(format!("{what}: expected len {embd}, got {c1}"));
+                }
+            }
+            if let Some(ti) = mt.shared_head_norm {
+                let (c1, _) = dims_of(m, ti);
+                if c1 != embd {
+                    return Err(format!("nextn.shared_head_norm: expected len {embd}, got {c1}"));
+                }
+            }
+            for (oti, what) in [(mt.embed_tokens, "nextn.embed_tokens"), (mt.shared_head_head, "nextn.shared_head_head")] {
+                if let Some(ti) = oti {
+                    let (c1, r1) = dims_of(m, ti);
+                    if c1 != embd || r1 != vocab {
+                        return Err(format!("{what}: expected dims [{embd}, {vocab}], got [{c1}, {r1}]"));
+                    }
+                }
+            }
+        }
+        let mtp_active = mtp.is_some() && std::env::var_os("SQUEEZE_NO_SPEC").is_none();
         // upload all weights once (siblings do wholesale; selective upload
         // for VL-class files is a follow-up, see spec §4.3)
         let mut tensors_dev = Vec::with_capacity(m.tensors().len());
@@ -292,13 +349,31 @@ impl CudaQwen35 {
             gdn_state: alloc(n_gdn * hv * dv * dk)?,
             conv_hist: alloc(n_gdn * (d_conv - 1) * conv_dim)?,
             state_pos: 0,
-            state_snap: None,
+            gdn_state_snap: alloc(n_gdn * hv * dv * dk)?,
+            conv_hist_snap: alloc(n_gdn * (d_conv - 1) * conv_dim)?,
+            mtp_pending_snap: alloc(embd)?,
+            snap_has: false,
+            snap_pos: 0,
+            snap_pending_valid: false,
+            mtp, mtp_active,
+            mtp_kv_k_codes: alloc_stream.alloc_zeros::<i8>(kv_cap * kv_dim).map_err(|e| e.to_string())?,
+            mtp_kv_k_scales: alloc(kv_cap * (kv_dim / 32))?,
+            mtp_kv_v_codes: alloc_stream.alloc_zeros::<i8>(kv_cap * kv_dim).map_err(|e| e.to_string())?,
+            mtp_kv_v_scales: alloc(kv_cap * (kv_dim / 32))?,
+            mtp_pending_dev: alloc(embd)?,
+            mtp_hprev: alloc(embd)?,
+            mtp_concat: alloc(2 * embd)?,
+            mtp_hout: alloc(embd)?,
+            pending_host: vec![0.0; embd],
+            pending_valid: false,
             dev_state: alloc_stream.alloc_zeros::<i32>(2).map_err(|e| e.to_string())?,
             graph: GraphHandle(None),
             graph_stage: 0,
             // Escape hatch SQUEEZE_NO_GRAPHS=1; debug dtoh paths bypass graphs.
+            // MTP catch-up hooks after every forward, so decode graphs stay
+            // off in MTP mode (eager v1; draft steps are never captured).
             graphs_enabled: std::env::var("SQUEEZE_NO_GRAPHS").map(|v| v == "0" || v.is_empty()).unwrap_or(true)
-                && std::env::var_os("SQUEEZE_DEBUG_LOGITS").is_none(),
+                && std::env::var_os("SQUEEZE_DEBUG_LOGITS").is_none() && !mtp_active,
         })
     }
 
@@ -329,22 +404,63 @@ impl CudaQwen35 {
             let g2 = ((n2 as u32) + BLOCK - 1) / BLOCK;
             launch!(self, "mul_scalar_kernel", (g2, 1, 1), BLOCK, 0, [&mut self.conv_hist, &zero, &n2]);
         }
+        // MTP KV + pending (codes are i8: bulk-zero via htod; rare path).
+        if self.mtp_kv_k_codes.len() > 0 {
+            let z = vec![0i8; self.mtp_kv_k_codes.len()];
+            self.stream.memcpy_htod(&z[..], &mut self.mtp_kv_k_codes).map_err(|e| e.to_string())?;
+        }
+        if self.mtp_kv_v_codes.len() > 0 {
+            let z = vec![0i8; self.mtp_kv_v_codes.len()];
+            self.stream.memcpy_htod(&z[..], &mut self.mtp_kv_v_codes).map_err(|e| e.to_string())?;
+        }
+        // scales are f32 buffers; zero via mul_scalar.
+        if self.mtp_kv_k_scales.len() > 0 {
+            let n = self.mtp_kv_k_scales.len() as i32;
+            let g = ((self.mtp_kv_k_scales.len() as u32) + BLOCK - 1) / BLOCK;
+            launch!(self, "mul_scalar_kernel", (g, 1, 1), BLOCK, 0, [&mut self.mtp_kv_k_scales, &zero, &n]);
+        }
+        if self.mtp_kv_v_scales.len() > 0 {
+            let n = self.mtp_kv_v_scales.len() as i32;
+            let g = ((self.mtp_kv_v_scales.len() as u32) + BLOCK - 1) / BLOCK;
+            launch!(self, "mul_scalar_kernel", (g, 1, 1), BLOCK, 0, [&mut self.mtp_kv_v_scales, &zero, &n]);
+        }
+        self.pending_valid = false;
         self.state_pos = 0;
         Ok(())
     }
 
+    /// Device-side snapshot (d2d on the compute stream, no host round-trip):
+    /// GDN state + conv history + MTP pending row. MTP KV rows are NOT
+    /// snapshotted: replay rewrites them by position (CPU module trick).
     pub fn snapshot_state(&mut self) -> Res<()> {
-        let s = self.stream.clone_dtoh(&self.gdn_state).map_err(|e| e.to_string())?;
-        let c = self.stream.clone_dtoh(&self.conv_hist).map_err(|e| e.to_string())?;
-        self.state_snap = Some((s, c, self.state_pos));
+        let st = self.stream.clone();
+        if self.gdn_state.len() > 0 {
+            st.memcpy_dtod(&self.gdn_state, &mut self.gdn_state_snap).map_err(|e| e.to_string())?;
+        }
+        if self.conv_hist.len() > 0 {
+            st.memcpy_dtod(&self.conv_hist, &mut self.conv_hist_snap).map_err(|e| e.to_string())?;
+        }
+        st.memcpy_dtod(&self.mtp_pending_dev, &mut self.mtp_pending_snap).map_err(|e| e.to_string())?;
+        self.snap_pos = self.state_pos;
+        self.snap_pending_valid = self.pending_valid;
+        self.snap_has = true;
         Ok(())
     }
 
     pub fn restore_state(&mut self) -> Res<()> {
-        if let Some((s, c, p)) = self.state_snap.take() {
-            self.gdn_state = self.stream.clone_htod(&s[..]).map_err(|e| e.to_string())?;
-            self.conv_hist = self.stream.clone_htod(&c[..]).map_err(|e| e.to_string())?;
-            self.state_pos = p;
+        if self.snap_has {
+            let st = self.stream.clone();
+            if self.gdn_state.len() > 0 {
+                st.memcpy_dtod(&self.gdn_state_snap, &mut self.gdn_state).map_err(|e| e.to_string())?;
+            }
+            if self.conv_hist.len() > 0 {
+                st.memcpy_dtod(&self.conv_hist_snap, &mut self.conv_hist).map_err(|e| e.to_string())?;
+            }
+            st.memcpy_dtod(&self.mtp_pending_snap, &mut self.mtp_pending_dev).map_err(|e| e.to_string())?;
+            self.state_pos = self.snap_pos;
+            self.pending_valid = self.snap_pending_valid;
+            self.snap_has = false;
+            self.pending_host = self.stream.clone_dtoh(&self.mtp_pending_dev).map_err(|e| e.to_string())?;
         }
         Ok(())
     }
@@ -455,6 +571,207 @@ impl CudaQwen35 {
         Ok(())
     }
 
+    pub fn mtp_available(&self) -> bool { self.mtp_active }
+
+    pub fn mtp_pending_h(&self) -> Option<&[f32]> {
+        if self.mtp_active && self.pending_valid { Some(&self.pending_host[..]) } else { None }
+    }
+
+    /// One MTP block step (mirrors CPU mtp_step): embed `token_id`, fuse with
+    /// the staged `mtp_hprev` (trunk hidden at pos-1) via eh_proj, run the
+    /// full-attention block writing MTP KV at `pos`, leave the
+    /// post-shared_head_norm hidden in `mtp_hout`. No LM head here —
+    /// catch-up callers skip it; `mtp_draft` adds the head.
+    fn mtp_step_launch(&mut self, token_id: u32, pos: usize) -> Res<()> {
+        let mt = self.mtp.expect("mtp_step_launch requires resolved MTP block");
+        let embd = self.cfg.embedding_length as usize;
+        let ff = self.cfg.feed_forward_length as usize;
+        let hd = self.cfg.head_dim() as usize;
+        let kv_dim = (self.cfg.head_count_kv * hd as u64) as usize;
+        let heads = self.cfg.head_count as usize;
+        let kv_heads = self.cfg.head_count_kv as usize;
+        let q_dim = heads * hd;
+        let group = (heads / kv_heads.max(1)) as i32;
+        let eps = self.cfg.norm_rms_eps as f32;
+        // embed token (dedicated nextn table if present, else trunk)
+        let emb_ti = mt.embed_tokens.unwrap_or(self.tok_embd);
+        {
+            let ty = self.ty_of(emb_ti) as i32;
+            let rb = self.row_bytes(emb_ti, embd);
+            let cols_i = embd as i32;
+            let row = self.tensors_dev[emb_ti].slice(token_id as usize * rb..(token_id as usize + 1) * rb);
+            let grid = ((embd as u32) + BLOCK - 1) / BLOCK;
+            launch!(self, "copy_dequant_kernel", (grid, 1, 1), BLOCK, 0,
+                    [&row, &mut self.x, &ty, &cols_i]);
+        }
+        {
+            let (ni, ty_e, ty_h) = (embd as i32, self.ty_of(mt.enorm) as i32, self.ty_of(mt.hnorm) as i32);
+            let e_out = self.mtp_concat.slice(0..embd);
+            let h_out = self.mtp_concat.slice(embd..2 * embd);
+            launch!(self, "rmsnorm_kernel", (1, 1, 1), BLOCK, 0,
+                    [&self.x, &self.tensors_dev[mt.enorm], &ty_e, &e_out, &ni, &eps]);
+            launch!(self, "rmsnorm_kernel", (1, 1, 1), BLOCK, 0,
+                    [&self.mtp_hprev, &self.tensors_dev[mt.hnorm], &ty_h, &h_out, &ni, &eps]);
+        }
+        self.gemv(mt.eh_proj, &self.mtp_concat, &self.x, embd, 2 * embd)?;
+        let l = mt.layer;
+        self.rmsnorm(&self.x, l.attn_norm, &self.h, embd)?;
+        self.gemv(l.attn_q, &self.h, &self.qgate, 2 * q_dim, embd)?;
+        self.gemv(l.attn_k, &self.h, &self.k, kv_dim, embd)?;
+        self.gemv(l.attn_v, &self.h, &self.v, kv_dim, embd)?;
+        {
+            let (hd_i, qd_i) = (hd as i32, q_dim as i32);
+            let n = q_dim as i32;
+            let grid = ((n as u32) + BLOCK - 1) / BLOCK;
+            launch!(self, "q35_qgate_split_kernel", (grid, 1, 1), BLOCK, 0,
+                    [&self.qgate, &mut self.q, &mut self.gate_attn, &n, &hd_i, &qd_i]);
+        }
+        self.qknorm(l.attn_q_norm, &self.q, heads, hd, q_dim, 1)?;
+        self.qknorm(l.attn_k_norm, &self.k, kv_heads, hd, kv_dim, 1)?;
+        {
+            let (pos_i, nr_i) = (pos as i32, self.n_rot as i32);
+            let (h_i, kh_i, hd_i) = (heads as i32, kv_heads as i32, hd as i32);
+            let pairs = (heads * self.n_rot / 2) as u32;
+            let pairs_k = (kv_heads * self.n_rot / 2) as u32;
+            launch!(self, "q35_rope_partial_kernel", ((pairs + BLOCK - 1) / BLOCK, 1, 1), BLOCK, 0,
+                    [&mut self.q, &h_i, &hd_i, &nr_i, &pos_i, &self.freqs_dev, &self.rope_attn]);
+            launch!(self, "q35_rope_partial_kernel", ((pairs_k + BLOCK - 1) / BLOCK, 1, 1), BLOCK, 0,
+                    [&mut self.k, &kh_i, &hd_i, &nr_i, &pos_i, &self.freqs_dev, &self.rope_attn]);
+        }
+        // MTP KV store at pos (single layer, offset 0)
+        {
+            let off = pos * kv_dim;
+            let soff = pos * (kv_dim / 32);
+            let ni = kv_dim as i32;
+            let nps = (kv_dim / 32) as u32;
+            let mut kd = self.mtp_kv_k_codes.slice_mut(off..off + kv_dim);
+            let mut ks = self.mtp_kv_k_scales.slice_mut(soff..soff + kv_dim / 32);
+            launch!(self, "quantize_q8_kernel", (nps, 1, 1), 32, 0, [&self.k, &mut kd, &mut ks, &ni]);
+            let mut vd = self.mtp_kv_v_codes.slice_mut(off..off + kv_dim);
+            let mut vs = self.mtp_kv_v_scales.slice_mut(soff..soff + kv_dim / 32);
+            launch!(self, "quantize_q8_kernel", (nps, 1, 1), 32, 0, [&self.v, &mut vd, &mut vs, &ni]);
+        }
+        {
+            let (pos_i, hd_i, kvd_i, cap_i) = (pos as i32, hd as i32, kv_dim as i32, self.kv_cap as i32);
+            let scale = self.attn_scale;
+            let loff = 0usize;
+            let soff = 0usize;
+            let kk = self.mtp_kv_k_codes.slice(loff..loff + self.kv_cap * kv_dim);
+            let ks = self.mtp_kv_k_scales.slice(soff..soff + self.kv_cap * (kv_dim / 32));
+            let vv = self.mtp_kv_v_codes.slice(loff..loff + self.kv_cap * kv_dim);
+            let vs = self.mtp_kv_v_scales.slice(soff..soff + self.kv_cap * (kv_dim / 32));
+            let swin = 0i32; // MTP block is full-attention (mirrors CPU)
+            let softcap0 = 0.0f32;
+            let aname = if hd == 128 { "attn_kernel_q8s128" } else { "attn_kernel_q8" };
+            launch!(self, aname, (heads as u32, 1, 1), 128, 0,
+                    [&self.q, &kk, &ks, &vv, &vs, &mut self.attn,
+                     &pos_i, &hd_i, &group, &kvd_i, &cap_i, &scale, &swin, &softcap0]);
+        }
+        {
+            let ni = q_dim as i32;
+            let grid = ((q_dim as u32) + BLOCK - 1) / BLOCK;
+            launch!(self, "q35_sigmoid_mul_kernel", (grid, 1, 1), BLOCK, 0,
+                    [&mut self.attn, &self.gate_attn, &ni]);
+        }
+        self.gemv(l.attn_out, &self.attn, &self.tmp, embd, q_dim)?;
+        self.add_inplace(&self.x, &self.tmp, embd)?;
+        self.rmsnorm(&self.x, l.ffn_norm, &self.h, embd)?;
+        self.gemv(l.ffn_gate, &self.h, &self.gate, ff, embd)?;
+        self.gemv(l.ffn_up, &self.h, &self.up, ff, embd)?;
+        {
+            let ni = ff as i32;
+            let grid = ((ff as u32) + BLOCK - 1) / BLOCK;
+            launch!(self, "silu_mul_kernel", (grid, 1, 1), BLOCK, 0,
+                    [&self.gate, &self.up, &mut self.mid, &ni]);
+        }
+        self.gemv(l.ffn_down, &self.mid, &self.tmp, embd, ff)?;
+        self.add_inplace(&self.x, &self.tmp, embd)?;
+        let norm_ti = mt.shared_head_norm.unwrap_or(self.output_norm);
+        self.rmsnorm(&self.x, norm_ti, &self.mtp_hout, embd)?;
+        Ok(())
+    }
+
+    /// Greedy MTP draft step: stage host `h_prev`, run the block for
+    /// `token_id` at `pos`, project through the shared head, return
+    /// (argmax token, h_out) for chaining the next draft step.
+    pub fn mtp_draft(&mut self, token_id: u32, h_prev: &[f32], pos: usize) -> Res<(u32, Vec<f32>)> {
+        if !self.mtp_active { return Err("mtp not available".into()); }
+        if token_id as usize >= self.vocab { return Err("token id out of vocab".into()); }
+        if pos >= self.kv_cap { return Err("kv cache capacity exceeded".into()); }
+        let embd = self.cfg.embedding_length as usize;
+        if h_prev.len() != embd { return Err(format!("mtp_draft: h_prev len {} != embd {embd}", h_prev.len())); }
+        self.stream.memcpy_htod(h_prev, &mut self.mtp_hprev).map_err(|e| e.to_string())?;
+        self.mtp_step_launch(token_id, pos)?;
+        let mt = self.mtp.expect("mtp_active implies resolved block");
+        let head_ti = mt.shared_head_head.unwrap_or(self.output);
+        self.gemv(head_ti, &self.mtp_hout, &self.logits, self.vocab, embd)?;
+        if head_ti == self.output {
+            self.bias(self.output_bias, &self.logits, self.vocab)?;
+        }
+        let logits = self.stream.clone_dtoh(&self.logits).map_err(|e| e.to_string())?;
+        let h_out = self.stream.clone_dtoh(&self.mtp_hout).map_err(|e| e.to_string())?;
+        Ok((crate::sample::argmax(&logits), h_out))
+    }
+
+    /// Decode catch-up: trunk launch already done and `self.h` holds the
+    /// final-norm row h_t. Stage previous pending as hprev, publish h_t as
+    /// the new pending (device-resident), then run the shifted step.
+    fn mtp_catchup_token(&mut self, token_id: u32, pos: usize) -> Res<()> {
+        if !self.mtp_active { return Ok(()); }
+        let embd = self.cfg.embedding_length as usize;
+        let ni = embd as i32;
+        let grid = ((embd as u32) + BLOCK - 1) / BLOCK;
+        let was_valid = self.pending_valid;
+        {
+            let src = self.mtp_pending_dev.slice(0..embd);
+            launch!(self, "copy_f32_kernel", (grid, 1, 1), BLOCK, 0, [&src, &mut self.mtp_hprev, &ni]);
+        }
+        {
+            let src = self.h.slice(0..embd);
+            launch!(self, "copy_f32_kernel", (grid, 1, 1), BLOCK, 0, [&src, &mut self.mtp_pending_dev, &ni]);
+        }
+        self.pending_valid = true;
+        if was_valid {
+            self.mtp_step_launch(token_id, pos)?;
+        }
+        Ok(())
+    }
+
+    /// Batched-prompt catch-up over `hbuf` rows (final-norm rows for ids at
+    /// start_pos..): shifted (token_t, h_{t-1}) pairs; first token uses the
+    /// device pending row (skipped when none, mirroring CPU). Publishes the
+    /// last row as pending. Sequential per-token steps (v1; a batched
+    /// catch-up layer pass is the follow-up if long prompts profile hot).
+    fn mtp_catchup_rows(&mut self, ids: &[u32], hbuf: &CudaSlice<f32>, start_pos: usize) -> Res<()> {
+        if !self.mtp_active || ids.is_empty() { return Ok(()); }
+        let embd = self.cfg.embedding_length as usize;
+        let ni = embd as i32;
+        let grid = ((embd as u32) + BLOCK - 1) / BLOCK;
+        for t in 0..ids.len() {
+            if t == 0 {
+                if !self.pending_valid { continue; }
+                let src = self.mtp_pending_dev.slice(0..embd);
+                launch!(self, "copy_f32_kernel", (grid, 1, 1), BLOCK, 0, [&src, &mut self.mtp_hprev, &ni]);
+            } else {
+                let src = hbuf.slice((t - 1) * embd..t * embd);
+                launch!(self, "copy_f32_kernel", (grid, 1, 1), BLOCK, 0, [&src, &mut self.mtp_hprev, &ni]);
+            }
+            self.mtp_step_launch(ids[t], start_pos + t)?;
+        }
+        let last = (ids.len() - 1) * embd;
+        let src = hbuf.slice(last..last + embd);
+        launch!(self, "copy_f32_kernel", (grid, 1, 1), BLOCK, 0, [&src, &mut self.mtp_pending_dev, &ni]);
+        self.pending_valid = true;
+        Ok(())
+    }
+
+    fn mtp_refresh_pending_host(&mut self) -> Res<()> {
+        if self.mtp_active {
+            self.pending_host = self.stream.clone_dtoh(&self.mtp_pending_dev).map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }
+
     /// Enqueue the device-side [token_id, pos] pair graph kernels read.
     fn update_dev_state(&mut self, token_id: u32, pos: usize) -> Res<()> {
         let vals = [token_id as i32, pos as i32];
@@ -508,6 +825,15 @@ impl CudaQwen35 {
         if pos >= self.kv_cap { return Err("kv cap exceeded".into()); }
         if pos != self.state_pos {
             return Err(format!("qwen35 state_pos mismatch: pos {pos} != state_pos {} (reset_state first)", self.state_pos));
+        }
+        if self.mtp_active {
+            // Eager + catch-up (graphs disabled in MTP mode, see new()).
+            self.forward_token_launch(token_id, pos, false)?;
+            self.mtp_catchup_token(token_id, pos)?;
+            let logits = self.stream.clone_dtoh(&self.logits).map_err(|e| e.to_string())?;
+            self.mtp_refresh_pending_host()?;
+            self.state_pos += 1;
+            return Ok(logits);
         }
         if self.graphs_enabled {
             if self.graph.0.is_some() {
@@ -801,8 +1127,26 @@ impl CudaQwen35 {
     pub fn forward_prompt_cuda(&mut self, ids: &[u32], start_pos: usize) -> Res<Vec<f32>> {
         self.forward_prompt_cuda_inner(ids, start_pos, false)
     }
+    /// Logits for every input position, via the token loop. The batched
+    /// path's bf16-MMA GEMM numerics flip near-tie argmaxes vs the GEMV
+    /// decode path (measured on the 2B-MTP code prompt: MTP-on text diverged
+    /// from trunk-only), which would break speculative verify's
+    /// byte-identical-greedy guarantee. Token-loop verify runs the exact
+    /// decode kernels per token (incl. MTP catch-up), so emitted tokens are
+    /// numerics-identical to the non-speculative path. Only caller is the
+    /// server's MTP verify (prompt-lookup is disabled for recurrent archs).
     pub fn forward_prompt_cuda_all(&mut self, ids: &[u32], start_pos: usize) -> Res<Vec<f32>> {
-        self.forward_prompt_cuda_inner(ids, start_pos, true)
+        if ids.is_empty() { return Err("empty prompt".into()); }
+        if start_pos != self.state_pos {
+            return Err(format!("qwen35 state_pos mismatch: start_pos {start_pos} != state_pos {} (reset_state first)", self.state_pos));
+        }
+        if start_pos + ids.len() > self.kv_cap { return Err("kv cap exceeded".into()); }
+        let mut out = Vec::with_capacity(ids.len() * self.vocab);
+        for (i, &id) in ids.iter().enumerate() {
+            let logits = self.forward_token(id, start_pos + i)?;
+            out.extend_from_slice(&logits);
+        }
+        Ok(out)
     }
     fn forward_prompt_cuda_inner(&mut self, ids: &[u32], start_pos: usize, all_logits: bool) -> Res<Vec<f32>> {
         let t_count = ids.len();
@@ -1111,12 +1455,19 @@ impl CudaQwen35 {
                     [&xbuf, &self.tensors_dev[self.output_norm], &ty, &mut hbuf, &ni, &eps, &ni]);
         }
         self.state_pos += t_count;
+        // MTP catch-up over the final-norm rows (hbuf untouched by the step
+        // scratch; logit buffers computed before/after are unaffected).
+        if self.mtp_active {
+            self.mtp_catchup_rows(ids, &hbuf, start_pos)?;
+        }
         if all_logits {
             let all = self.stream.alloc_zeros::<f32>(t_count * self.vocab)
                 .map_err(|e| e.to_string())?;
             self.gemm_batched(self.output, &hbuf, &all, self.vocab, embd, t_count)?;
             self.bias_batched(self.output_bias, &all, self.vocab, t_count)?;
-            return self.stream.clone_dtoh(&all).map_err(|e| e.to_string());
+            let out = self.stream.clone_dtoh(&all).map_err(|e| e.to_string())?;
+            self.mtp_refresh_pending_host()?;
+            return Ok(out);
         }
         {
             let last = (t_count - 1) * embd;
@@ -1127,7 +1478,9 @@ impl CudaQwen35 {
         }
         self.gemv(self.output, &self.h, &self.logits, self.vocab, embd)?;
         self.bias(self.output_bias, &self.logits, self.vocab)?;
-        self.stream.clone_dtoh(&self.logits).map_err(|e| e.to_string())
+        let logits = self.stream.clone_dtoh(&self.logits).map_err(|e| e.to_string())?;
+        self.mtp_refresh_pending_host()?;
+        Ok(logits)
     }
 }
 
