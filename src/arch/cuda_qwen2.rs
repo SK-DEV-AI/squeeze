@@ -188,7 +188,7 @@ impl CudaQwen2 {
             tensors_dev, ty_cache: m.tensors().iter().map(|t| t.ty).collect(),
             fns, _module: module, stream, kv_cap, freqs_main_dev, freqs_swa_dev, attn_main, attn_swa,
             x: alloc(embd)?, h: alloc(embd)?, tmp: alloc(embd)?,
-            q: alloc(embd)?, k: alloc(kv_dim)?, v: alloc(kv_dim)?, attn: alloc(embd)?,
+            q: alloc(n_heads * hd_n)?, k: alloc(kv_dim)?, v: alloc(kv_dim)?, attn: alloc(n_heads * hd_n)?,
             gate: alloc(ff)?, up: alloc(ff)?, mid: alloc(ff)?,
             logits: alloc(vocab)?,
             act_codes: alloc_stream.alloc_zeros::<i8>(8192).map_err(|e| e.to_string())?,

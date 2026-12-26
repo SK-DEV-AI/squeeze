@@ -83,6 +83,8 @@ impl<'m> Qwen2<'m> {
         let embd = cfg.embedding_length as usize;
         let ff = cfg.feed_forward_length as usize;
         let kv_dim = (cfg.head_count_kv * cfg.head_dim()) as usize;
+        // q_dim may differ from embd when key_length is explicit (hd != embd/heads).
+        let q_dim = (cfg.head_count * cfg.head_dim()) as usize;
         let nl = cfg.block_count as usize;
         let rope_half = (cfg.head_dim() / 2) as usize;
         Ok(Qwen2 {
@@ -95,8 +97,8 @@ impl<'m> Qwen2<'m> {
             kv_v_codes: vec![0; nl * kv_cap * kv_dim],
             kv_v_scales: vec![0; nl * kv_cap * (kv_dim / 32)],
             x: vec![0.0; embd], h: vec![0.0; embd], tmp: vec![0.0; embd],
-            q: vec![0.0; embd], k: vec![0.0; kv_dim], v: vec![0.0; kv_dim],
-            attn: vec![0.0; embd], gate: vec![0.0; ff], up: vec![0.0; ff], mid: vec![0.0; ff],
+            q: vec![0.0; q_dim], k: vec![0.0; kv_dim], v: vec![0.0; kv_dim],
+            attn: vec![0.0; q_dim], gate: vec![0.0; ff], up: vec![0.0; ff], mid: vec![0.0; ff],
             norm_w: vec![0.0; embd], scores: vec![0.0; kv_cap],
             rope_cos: vec![0.0; rope_half],
             rope_sin: vec![0.0; rope_half],
@@ -301,12 +303,13 @@ impl<'m> Qwen2<'m> {
         let kv_heads = self.cfg.head_count_kv as usize;
         let group = heads / kv_heads.max(1);
         let eps = self.cfg.norm_rms_eps as f32;
+        let q_dim = heads * hd;
         let mut x = vec![0.0f32; t_count * embd];
         let mut h = vec![0.0f32; t_count * embd];
-        let mut q = vec![0.0f32; t_count * embd];
+        let mut q = vec![0.0f32; t_count * q_dim];
         let mut k = vec![0.0f32; t_count * kv_dim];
         let mut v = vec![0.0f32; t_count * kv_dim];
-        let mut a = vec![0.0f32; t_count * embd];
+        let mut a = vec![0.0f32; t_count * q_dim];
         let mut g = vec![0.0f32; t_count * ff];
         let mut u = vec![0.0f32; t_count * ff];
         let mut cos = vec![0.0f32; t_count * half];
@@ -378,12 +381,12 @@ impl<'m> Qwen2<'m> {
                 None => None,
             };
             for t in 0..t_count {
-                do_add_bias(self.m, l.attn_q_b, &mut q[t * embd..(t + 1) * embd], &mut self.ws.scratch)?;
+                do_add_bias(self.m, l.attn_q_b, &mut q[t * q_dim..(t + 1) * q_dim], &mut self.ws.scratch)?;
                 do_add_bias(self.m, l.attn_k_b, &mut k[t * kv_dim..(t + 1) * kv_dim], &mut self.ws.scratch)?;
                 do_add_bias(self.m, l.attn_v_b, &mut v[t * kv_dim..(t + 1) * kv_dim], &mut self.ws.scratch)?;
                 if let Some(w) = &qnw {
                     for hh in 0..heads {
-                        qk_norm_inplace(&mut q[t * embd + hh * hd..t * embd + (hh + 1) * hd], w, eps);
+                        qk_norm_inplace(&mut q[t * q_dim + hh * hd..t * q_dim + (hh + 1) * hd], w, eps);
                     }
                 }
                 if let Some(w) = &knw {
@@ -392,12 +395,12 @@ impl<'m> Qwen2<'m> {
                     }
                 }
                 if need_swa_rope && self.cfg.is_swa(li) {
-                    Self::rope_rotate(&mut q[t * embd..(t + 1) * embd], heads, hd,
+                    Self::rope_rotate(&mut q[t * q_dim..(t + 1) * q_dim], heads, hd,
                                       &cos_swa[t * half..(t + 1) * half], &sin_swa[t * half..(t + 1) * half]);
                     Self::rope_rotate(&mut k[t * kv_dim..(t + 1) * kv_dim], kv_heads, hd,
                                       &cos_swa[t * half..(t + 1) * half], &sin_swa[t * half..(t + 1) * half]);
                 } else {
-                    Self::rope_rotate(&mut q[t * embd..(t + 1) * embd], heads, hd,
+                    Self::rope_rotate(&mut q[t * q_dim..(t + 1) * q_dim], heads, hd,
                                       &cos[t * half..(t + 1) * half], &sin[t * half..(t + 1) * half]);
                     Self::rope_rotate(&mut k[t * kv_dim..(t + 1) * kv_dim], kv_heads, hd,
                                       &cos[t * half..(t + 1) * half], &sin[t * half..(t + 1) * half]);
@@ -426,13 +429,13 @@ impl<'m> Qwen2<'m> {
                     for tt in start..=pos {
                         let row = (li * self.kv_cap + tt) * kv_dim;
                         let srow = (li * self.kv_cap + tt) * (kv_dim / 32);
-                        let s = kv_dot(&q[t * embd + qb..t * embd + qb + hd],
+                        let s = kv_dot(&q[t * q_dim + qb..t * q_dim + qb + hd],
                                        &self.kv_k_codes[row..row + kv_dim],
                                        &self.kv_k_scales[srow..srow + kv_dim / 32], kvh * hd, hd);
                         self.scores[tt] = s * scale;
                     }
                     softmax(&mut self.scores[start..=pos]);
-                    a[t * embd + qb..t * embd + qb + hd].fill(0.0);
+                    a[t * q_dim + qb..t * q_dim + qb + hd].fill(0.0);
                     for tt in start..=pos {
                         let p = self.scores[tt];
                         if p == 0.0 { continue; }
@@ -440,7 +443,7 @@ impl<'m> Qwen2<'m> {
                         let srow = (li * self.kv_cap + tt) * (kv_dim / 32);
                         let vc = &self.kv_v_codes[row..row + kv_dim];
                         let vs = &self.kv_v_scales[srow..srow + kv_dim / 32];
-                        kv_accum(&mut a[t * embd + qb..t * embd + qb + hd], p, vc, vs, kvh * hd, hd);
+                        kv_accum(&mut a[t * q_dim + qb..t * q_dim + qb + hd], p, vc, vs, kvh * hd, hd);
                     }
                 }
             }
