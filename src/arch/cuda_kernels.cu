@@ -467,13 +467,15 @@ extern "C" __global__ void attn_batched_kernel_q8(const float* __restrict__ q, c
     (void)cap;
 }
 
+__device__ __forceinline__ uint32_t pack_bf16_pair(float lo, float hi); // def below (HMMA section)
+
 // ---- FA2-style query-blocked prefill attention over Q8_0 KV ----
 // Block (128 threads) handles 16 query tokens of one head; KV tiles of 128
 // positions are staged into shared once and reused across all 16 queries
 // (vs the direct kernel's per-token KV re-reads). Online softmax per query:
 // running max/sum rescale as tiles stream by. Warp-per-query-group: each
 // warp owns 4 queries, lanes split the head_dim (DPTH = HD/32 dims/lane).
-template <int HD>
+template <int HD, bool BF16OUT = false>
 __device__ __forceinline__ void attn_fa2_impl(
         const float* __restrict__ q, const int8_t* __restrict__ kc, const float* __restrict__ ks,
         const int8_t* __restrict__ vc, const float* __restrict__ vs, float* __restrict__ out,
@@ -605,9 +607,19 @@ __device__ __forceinline__ void attn_fa2_impl(
         int gt = t0 + warp + 4 * qi;
         if (gt >= t_count) continue;
         float inv = (l_st[qi] > 0.0f) ? 1.0f / l_st[qi] : 0.0f;
-        float* orow = out + (size_t)gt * qstride + head * HD + lane * DPTH;
-        #pragma unroll
-        for (int d = 0; d < DPTH; ++d) orow[d] = acc[qi][d] * inv;
+        if (BF16OUT) {
+            // out points at a bf16 buffer (same element indexing as f32):
+            // lane holds DPTH consecutive dims, pack them in pairs. Cast to
+            // uint16_t* BEFORE offset arithmetic (float* would scale 2x).
+            uint16_t* out16 = (uint16_t*)out;
+            uint32_t* orow2 = (uint32_t*)(out16 + (size_t)gt * qstride + head * HD + lane * DPTH);
+            #pragma unroll
+            for (int d = 0; d < DPTH; d += 2) orow2[d / 2] = pack_bf16_pair(acc[qi][d] * inv, acc[qi][d + 1] * inv);
+        } else {
+            float* orow = out + (size_t)gt * qstride + head * HD + lane * DPTH;
+            #pragma unroll
+            for (int d = 0; d < DPTH; ++d) orow[d] = acc[qi][d] * inv;
+        }
     }
 }
 
@@ -1568,6 +1580,66 @@ extern "C" __global__ void gemm_mma_bf16x_64x128(const uint8_t* __restrict__ w, 
                                                  float* __restrict__ y, int rows, int cols, int ty,
                                                  int row_bytes, int t_count) {
     gemm_mma_bf16x_impl<64, 128, 4, 2>(w, xb, y, rows, cols, ty, row_bytes, t_count);
+}
+
+// ---- Fused producer kernels for the bf16-activation GEMM path ----
+// Identical math to the f32 producers; the only change is the store rounds
+// to bf16 via pack_bf16_pair (same rounding as f32_to_bf16_kernel), so the
+// bf16 GEMM inputs are bit-identical to convert-then-GEMM.
+extern "C" __global__ void rmsnorm_batched_bf16_kernel(const float* __restrict__ x, const uint8_t* __restrict__ w, int w_ty,
+                                                       uint16_t* __restrict__ out, int n, float eps, int stride) {
+    __shared__ float ss[8];
+    const float* xr = x + (size_t)blockIdx.x * stride;
+    float ms = 0.0f;
+    for (int i = threadIdx.x; i < n; i += blockDim.x) { float v = xr[i]; ms += v * v; }
+    int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    float v = ms;
+    for (int o = 16; o > 0; o >>= 1) v += __shfl_down_sync(0xffffffffu, v, o);
+    if (lane == 0) ss[warp] = v;
+    __syncthreads();
+    if (warp == 0) {
+        float s = (lane < 8) ? ss[lane] : 0.0f;
+        for (int o = 4; o > 0; o >>= 1) s += __shfl_down_sync(0xffu, s, o);
+        if (lane == 0) ss[0] = s;
+    }
+    __syncthreads();
+    float inv = rsqrtf(ss[0] / (float)n + eps);
+    uint32_t* orow2 = (uint32_t*)(out + (size_t)blockIdx.x * stride);
+    for (int i2 = threadIdx.x; i2 < n / 2; i2 += blockDim.x) {
+        int i = 2 * i2;
+        float v0 = xr[i] * inv * dequant_elem(w, w_ty, i);
+        float v1 = xr[i + 1] * inv * dequant_elem(w, w_ty, i + 1);
+        orow2[i2] = pack_bf16_pair(v0, v1);
+    }
+}
+
+extern "C" __global__ void silu_mul_bf16_kernel(const float* __restrict__ g, const float* __restrict__ u,
+                                                uint16_t* __restrict__ out, int n) {
+    uint32_t* o2 = (uint32_t*)out;
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n / 2; i += gridDim.x * blockDim.x) {
+        int j = 2 * i;
+        float g0 = g[j], g1 = g[j + 1];
+        float v0 = (g0 / (1.0f + expf(-g0))) * u[j];
+        float v1 = (g1 / (1.0f + expf(-g1))) * u[j + 1];
+        o2[i] = pack_bf16_pair(v0, v1);
+    }
+}
+
+// FA2 attention writing bf16 (out points at a u16 buffer; cast via float*
+// only for the shared impl signature — element indexing is identical).
+extern "C" __global__ void attn_fa2_bf16_kernel_q8_128(const float* __restrict__ q, const int8_t* __restrict__ kc,
+                                                       const float* __restrict__ ks, const int8_t* __restrict__ vc,
+                                                       const float* __restrict__ vs, uint16_t* __restrict__ out,
+                                                       int pos0, int t_count, int group, int kv_dim,
+                                                       float scale, float softcap, int swa_window, int qstride) {
+    attn_fa2_impl<128, true>(q, kc, ks, vc, vs, (float*)out, pos0, t_count, group, kv_dim, scale, softcap, swa_window, qstride);
+}
+extern "C" __global__ void attn_fa2_bf16_kernel_q8_256(const float* __restrict__ q, const int8_t* __restrict__ kc,
+                                                       const float* __restrict__ ks, const int8_t* __restrict__ vc,
+                                                       const float* __restrict__ vs, uint16_t* __restrict__ out,
+                                                       int pos0, int t_count, int group, int kv_dim,
+                                                       float scale, float softcap, int swa_window, int qstride) {
+    attn_fa2_impl<256, true>(q, kc, ks, vc, vs, (float*)out, pos0, t_count, group, kv_dim, scale, softcap, swa_window, qstride);
 }
 
 extern "C" __global__ void add_bias_batched_kernel(float* __restrict__ dst, const uint8_t* __restrict__ b,
