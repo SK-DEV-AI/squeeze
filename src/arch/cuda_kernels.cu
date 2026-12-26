@@ -1137,6 +1137,49 @@ extern "C" __global__ void gemm_tiled_kernel(const uint8_t* __restrict__ w, cons
                 #pragma unroll
                 for (int i = 0; i < 4; ++i) ws_tile[rr * 33 + 4 * k + i] = 0.0f;
             }
+        } else if (ty == 6) {
+            // Q5_0 packed (BK=32 is one 22B block): thread k takes qs bytes
+            // 2k,2k+1 -> lo elems 2k,2k+1 and hi elems 16+2k,16+2k+1.
+            int rr = tid / 8, k = tid % 8;
+            int grow = r0 + rr;
+            if (grow < rows) {
+                const uint8_t* rp = w + (size_t)grow * row_bytes + blk * 22;
+                float d = half_at(rp, 0);
+                uint32_t qh = (uint32_t)rp[2] | ((uint32_t)rp[3] << 8) |
+                              ((uint32_t)rp[4] << 16) | ((uint32_t)rp[5] << 24);
+                #pragma unroll
+                for (int j = 0; j < 2; ++j) {
+                    uint32_t byte = rp[6 + 2 * k + j];
+                    int e_lo = 2 * k + j;
+                    int lo = (int)(byte & 0xFu) | (int)(((qh >> e_lo) & 1u) << 4);
+                    int hi = (int)(byte >> 4) | (int)(((qh >> (16 + e_lo)) & 1u) << 4);
+                    ws_tile[rr * 33 + e_lo] = (float)(lo - 16) * d;
+                    ws_tile[rr * 33 + 16 + e_lo] = (float)(hi - 16) * d;
+                }
+            } else {
+                #pragma unroll
+                for (int j = 0; j < 2; ++j) {
+                    ws_tile[rr * 33 + 2 * k + j] = 0.0f;
+                    ws_tile[rr * 33 + 16 + 2 * k + j] = 0.0f;
+                }
+            }
+        } else if (ty == 8) {
+            // Q8_0 packed: thread k takes qs word (elems 4k..4k+3).
+            int rr = tid / 8, k = tid % 8;
+            int grow = r0 + rr;
+            if (grow < rows) {
+                const uint8_t* rp = w + (size_t)grow * row_bytes + blk * 34;
+                float d = half_at(rp, 0);
+                const uint8_t* qsb = rp + 2 + 4 * k;
+                uint32_t qw = (uint32_t)qsb[0] | ((uint32_t)qsb[1] << 8) |
+                              ((uint32_t)qsb[2] << 16) | ((uint32_t)qsb[3] << 24);
+                #pragma unroll
+                for (int j = 0; j < 4; ++j)
+                    ws_tile[rr * 33 + 4 * k + j] = (float)(int8_t)(uint8_t)((qw >> (8 * j)) & 0xFFu) * d;
+            } else {
+                #pragma unroll
+                for (int j = 0; j < 4; ++j) ws_tile[rr * 33 + 4 * k + j] = 0.0f;
+            }
         } else {
             for (int e = tid; e < 32 * 32; e += 256) {
                 int rr = e / 32, cc = e % 32;
@@ -1258,6 +1301,65 @@ __device__ __forceinline__ void gemm_stage_tile(int kb, uint32_t* Ws, uint32_t* 
                     float v1 = s * (float)((int)((codew >> 8) & 0x3Fu) - 32);
                     float v2 = s * (float)((int)((codew >> 16) & 0x3Fu) - 32);
                     float v3 = s * (float)((int)((codew >> 24) & 0x3Fu) - 32);
+                    p0 = pack_bf16_pair(v0, v1);
+                    p1 = pack_bf16_pair(v2, v3);
+                }
+                Ws[rr * 20 + 2 * kw] = p0;
+                Ws[rr * 20 + 2 * kw + 1] = p1;
+            }
+        } else if (ty == 6) {
+            // Q5_0 packed: BK=32 is exactly one 22B block. Thread kw loads
+            // qs word (4 bytes = lo elems 4kw..4kw+3 as pairs 2kw,2kw+1 and
+            // hi elems 16+4kw.. as pairs 8+2kw, 8+2kw+1); qh bit i -> elem i.
+            // Values replicate dequant_elem case 6: (float)(code-16) * d.
+            for (int idx = tid; idx < BM * 4; idx += 256) {
+                int rr = idx / 4, kw = idx % 4;
+                int grow = r0 + rr;
+                uint32_t p0 = 0, p1 = 0, p2 = 0, p3 = 0;
+                if (grow < rows) {
+                    const uint8_t* rp = w + (size_t)grow * row_bytes + cb * 22;
+                    float d = half_at(rp, 0);
+                    uint32_t qh = (uint32_t)rp[2] | ((uint32_t)rp[3] << 8) |
+                                  ((uint32_t)rp[4] << 16) | ((uint32_t)rp[5] << 24);
+                    const uint8_t* qsb = rp + 6 + 4 * kw;
+                    uint32_t qw = (uint32_t)qsb[0] | ((uint32_t)qsb[1] << 8) |
+                                  ((uint32_t)qsb[2] << 16) | ((uint32_t)qsb[3] << 24);
+                    float vlo[4], vhi[4];
+                    #pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        uint32_t byte = (qw >> (8 * j)) & 0xFFu;
+                        int lo = (int)(byte & 0xFu) | (int)(((qh >> (4 * kw + j)) & 1u) << 4);
+                        int hi = (int)(byte >> 4) | (int)(((qh >> (16 + 4 * kw + j)) & 1u) << 4);
+                        vlo[j] = (float)(lo - 16) * d;
+                        vhi[j] = (float)(hi - 16) * d;
+                    }
+                    p0 = pack_bf16_pair(vlo[0], vlo[1]);
+                    p1 = pack_bf16_pair(vlo[2], vlo[3]);
+                    p2 = pack_bf16_pair(vhi[0], vhi[1]);
+                    p3 = pack_bf16_pair(vhi[2], vhi[3]);
+                }
+                Ws[rr * 20 + 2 * kw] = p0;
+                Ws[rr * 20 + 2 * kw + 1] = p1;
+                Ws[rr * 20 + 8 + 2 * kw] = p2;
+                Ws[rr * 20 + 8 + 2 * kw + 1] = p3;
+            }
+        } else if (ty == 8) {
+            // Q8_0 packed: BK=32 is exactly one 34B block [d][i8*32].
+            // Thread kw loads qs word (4 i8s = elems 4kw..4kw+3).
+            for (int idx = tid; idx < BM * 8; idx += 256) {
+                int rr = idx / 8, kw = idx % 8;
+                int grow = r0 + rr;
+                uint32_t p0 = 0, p1 = 0;
+                if (grow < rows) {
+                    const uint8_t* rp = w + (size_t)grow * row_bytes + cb * 34;
+                    float d = half_at(rp, 0);
+                    const uint8_t* qsb = rp + 2 + 4 * kw;
+                    uint32_t qw = (uint32_t)qsb[0] | ((uint32_t)qsb[1] << 8) |
+                                  ((uint32_t)qsb[2] << 16) | ((uint32_t)qsb[3] << 24);
+                    float v0 = (float)(int8_t)(uint8_t)(qw & 0xFFu) * d;
+                    float v1 = (float)(int8_t)(uint8_t)((qw >> 8) & 0xFFu) * d;
+                    float v2 = (float)(int8_t)(uint8_t)((qw >> 16) & 0xFFu) * d;
+                    float v3 = (float)(int8_t)(uint8_t)((qw >> 24) & 0xFFu) * d;
                     p0 = pack_bf16_pair(v0, v1);
                     p1 = pack_bf16_pair(v2, v3);
                 }
@@ -1473,6 +1575,60 @@ __device__ __forceinline__ void gemm_stage_weights_bf16x(int kb, uint32_t* Ws,
                 Ws[rr * 20 + 2 * kw] = p0;
                 Ws[rr * 20 + 2 * kw + 1] = p1;
             }
+        } else if (ty == 6) {
+            // Q5_0 packed (see gemm_stage_tile): word per thread, lo/hi split.
+            for (int idx = tid; idx < 64 * 4; idx += 256) {
+                int rr = idx / 4, kw = idx % 4;
+                int grow = r0 + rr;
+                uint32_t p0 = 0, p1 = 0, p2 = 0, p3 = 0;
+                if (grow < rows) {
+                    const uint8_t* rp = w + (size_t)grow * row_bytes + cb * 22;
+                    float d = half_at(rp, 0);
+                    uint32_t qh = (uint32_t)rp[2] | ((uint32_t)rp[3] << 8) |
+                                  ((uint32_t)rp[4] << 16) | ((uint32_t)rp[5] << 24);
+                    const uint8_t* qsb = rp + 6 + 4 * kw;
+                    uint32_t qw = (uint32_t)qsb[0] | ((uint32_t)qsb[1] << 8) |
+                                  ((uint32_t)qsb[2] << 16) | ((uint32_t)qsb[3] << 24);
+                    float vlo[4], vhi[4];
+                    #pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        uint32_t byte = (qw >> (8 * j)) & 0xFFu;
+                        int lo = (int)(byte & 0xFu) | (int)(((qh >> (4 * kw + j)) & 1u) << 4);
+                        int hi = (int)(byte >> 4) | (int)(((qh >> (16 + 4 * kw + j)) & 1u) << 4);
+                        vlo[j] = (float)(lo - 16) * d;
+                        vhi[j] = (float)(hi - 16) * d;
+                    }
+                    p0 = pack_bf16_pair(vlo[0], vlo[1]);
+                    p1 = pack_bf16_pair(vlo[2], vlo[3]);
+                    p2 = pack_bf16_pair(vhi[0], vhi[1]);
+                    p3 = pack_bf16_pair(vhi[2], vhi[3]);
+                }
+                Ws[rr * 20 + 2 * kw] = p0;
+                Ws[rr * 20 + 2 * kw + 1] = p1;
+                Ws[rr * 20 + 8 + 2 * kw] = p2;
+                Ws[rr * 20 + 8 + 2 * kw + 1] = p3;
+            }
+        } else if (ty == 8) {
+            for (int idx = tid; idx < 64 * 8; idx += 256) {
+                int rr = idx / 8, kw = idx % 8;
+                int grow = r0 + rr;
+                uint32_t p0 = 0, p1 = 0;
+                if (grow < rows) {
+                    const uint8_t* rp = w + (size_t)grow * row_bytes + cb * 34;
+                    float d = half_at(rp, 0);
+                    const uint8_t* qsb = rp + 2 + 4 * kw;
+                    uint32_t qw = (uint32_t)qsb[0] | ((uint32_t)qsb[1] << 8) |
+                                  ((uint32_t)qsb[2] << 16) | ((uint32_t)qsb[3] << 24);
+                    float v0 = (float)(int8_t)(uint8_t)(qw & 0xFFu) * d;
+                    float v1 = (float)(int8_t)(uint8_t)((qw >> 8) & 0xFFu) * d;
+                    float v2 = (float)(int8_t)(uint8_t)((qw >> 16) & 0xFFu) * d;
+                    float v3 = (float)(int8_t)(uint8_t)((qw >> 24) & 0xFFu) * d;
+                    p0 = pack_bf16_pair(v0, v1);
+                    p1 = pack_bf16_pair(v2, v3);
+                }
+                Ws[rr * 20 + 2 * kw] = p0;
+                Ws[rr * 20 + 2 * kw + 1] = p1;
+            }
         } else {
             for (int idx = tid; idx < 64 * 16; idx += 256) {
                 int rr = idx / 16, pr = idx % 16;
@@ -1660,6 +1816,65 @@ __device__ __forceinline__ void gemm_stage_weights_bf16x_bk64(int kb, uint32_t* 
                         float v1 = s * (float)((int)((codew >> 8) & 0x3Fu) - 32);
                         float v2 = s * (float)((int)((codew >> 16) & 0x3Fu) - 32);
                         float v3 = s * (float)((int)((codew >> 24) & 0x3Fu) - 32);
+                        p0 = pack_bf16_pair(v0, v1);
+                        p1 = pack_bf16_pair(v2, v3);
+                    }
+                    Ws[rr * 36 + sub * 16 + 2 * kw] = p0;
+                    Ws[rr * 36 + sub * 16 + 2 * kw + 1] = p1;
+                }
+            }
+        } else if (ty == 6) {
+            for (int sub = 0; sub < 2; ++sub) {
+                int cb = (kb + sub * 32) / 32;
+                for (int idx = tid; idx < 64 * 4; idx += 256) {
+                    int rr = idx / 4, kw = idx % 4;
+                    int grow = r0 + rr;
+                    uint32_t p0 = 0, p1 = 0, p2 = 0, p3 = 0;
+                    if (grow < rows) {
+                        const uint8_t* rp = w + (size_t)grow * row_bytes + cb * 22;
+                        float d = half_at(rp, 0);
+                        uint32_t qh = (uint32_t)rp[2] | ((uint32_t)rp[3] << 8) |
+                                      ((uint32_t)rp[4] << 16) | ((uint32_t)rp[5] << 24);
+                        const uint8_t* qsb = rp + 6 + 4 * kw;
+                        uint32_t qw = (uint32_t)qsb[0] | ((uint32_t)qsb[1] << 8) |
+                                      ((uint32_t)qsb[2] << 16) | ((uint32_t)qsb[3] << 24);
+                        float vlo[4], vhi[4];
+                        #pragma unroll
+                        for (int j = 0; j < 4; ++j) {
+                            uint32_t byte = (qw >> (8 * j)) & 0xFFu;
+                            int lo = (int)(byte & 0xFu) | (int)(((qh >> (4 * kw + j)) & 1u) << 4);
+                            int hi = (int)(byte >> 4) | (int)(((qh >> (16 + 4 * kw + j)) & 1u) << 4);
+                            vlo[j] = (float)(lo - 16) * d;
+                            vhi[j] = (float)(hi - 16) * d;
+                        }
+                        p0 = pack_bf16_pair(vlo[0], vlo[1]);
+                        p1 = pack_bf16_pair(vlo[2], vlo[3]);
+                        p2 = pack_bf16_pair(vhi[0], vhi[1]);
+                        p3 = pack_bf16_pair(vhi[2], vhi[3]);
+                    }
+                    Ws[rr * 36 + sub * 16 + 2 * kw] = p0;
+                    Ws[rr * 36 + sub * 16 + 2 * kw + 1] = p1;
+                    Ws[rr * 36 + sub * 16 + 8 + 2 * kw] = p2;
+                    Ws[rr * 36 + sub * 16 + 8 + 2 * kw + 1] = p3;
+                }
+            }
+        } else if (ty == 8) {
+            for (int sub = 0; sub < 2; ++sub) {
+                int cb = (kb + sub * 32) / 32;
+                for (int idx = tid; idx < 64 * 8; idx += 256) {
+                    int rr = idx / 8, kw = idx % 8;
+                    int grow = r0 + rr;
+                    uint32_t p0 = 0, p1 = 0;
+                    if (grow < rows) {
+                        const uint8_t* rp = w + (size_t)grow * row_bytes + cb * 34;
+                        float d = half_at(rp, 0);
+                        const uint8_t* qsb = rp + 2 + 4 * kw;
+                        uint32_t qw = (uint32_t)qsb[0] | ((uint32_t)qsb[1] << 8) |
+                                      ((uint32_t)qsb[2] << 16) | ((uint32_t)qsb[3] << 24);
+                        float v0 = (float)(int8_t)(uint8_t)(qw & 0xFFu) * d;
+                        float v1 = (float)(int8_t)(uint8_t)((qw >> 8) & 0xFFu) * d;
+                        float v2 = (float)(int8_t)(uint8_t)((qw >> 16) & 0xFFu) * d;
+                        float v3 = (float)(int8_t)(uint8_t)((qw >> 24) & 0xFFu) * d;
                         p0 = pack_bf16_pair(v0, v1);
                         p1 = pack_bf16_pair(v2, v3);
                     }
