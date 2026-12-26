@@ -44,6 +44,12 @@ trait Decoder: Send {
     fn state_pos(&self) -> usize { usize::MAX }
     fn snapshot_state(&mut self) -> Result<(), String> { Ok(()) }
     fn restore_state(&mut self) -> Result<(), String> { Ok(()) }
+    /// MTP (NextN) draft head: greedy draft step for `token` at `pos` given
+    /// the previous trunk hidden row; returns (drafted token, h_out) to chain.
+    fn mtp_available(&self) -> bool { false }
+    fn mtp_pending_h(&self) -> Option<&[f32]> { None }
+    fn mtp_draft(&mut self, _token: u32, _h_prev: &[f32], _pos: usize)
+        -> Result<(u32, Vec<f32>), String> { Err("mtp not available".into()) }
 }
 
 impl<'m> Decoder for Qwen2<'m> {
@@ -96,6 +102,11 @@ impl<'m> Decoder for crate::arch::qwen35::Qwen35<'m> {
     fn restore_state(&mut self) -> Result<(), String> {
         crate::arch::qwen35::Qwen35::restore_state(self);
         Ok(())
+    }
+    fn mtp_available(&self) -> bool { crate::arch::qwen35::Qwen35::mtp_available(self) }
+    fn mtp_pending_h(&self) -> Option<&[f32]> { crate::arch::qwen35::Qwen35::mtp_pending_h(self) }
+    fn mtp_draft(&mut self, token: u32, h_prev: &[f32], pos: usize) -> Result<(u32, Vec<f32>), String> {
+        crate::arch::qwen35::Qwen35::mtp_draft(self, token, h_prev, pos)
     }
 }
 
@@ -218,7 +229,11 @@ fn generate(
     } else {
         (lcp, &prompt_ids[lcp..], lcp)
     };
+    // MTP replaces the recurrent speculation ban when the arch provides a
+    // NextN head: snapshot/restore makes partial accepts exact (see below).
+    let mtp_on = allow_spec && recurrent && model.mtp_available() && crate::spec::mtp_n() > 0;
     let allow_spec = allow_spec && !recurrent;
+    let (mut mtp_rounds, mut mtp_drafted, mut mtp_accepted) = (0u64, 0u64, 0u64);
     let mut pending: u32;
     {
         let logits = model.forward_prompt(prefill, start_pos)?;
@@ -239,6 +254,97 @@ fn generate(
             seq.push(pending);
             finish = "stop";
             break;
+        }
+        // --- MTP draft/verify (hybrid archs with a NextN head) ---
+        if mtp_on {
+            if let Some(h0) = model.mtp_pending_h().map(|h| h.to_vec()) {
+                let mut drafts: Vec<u32> = Vec::new();
+                let mut h_chain = h0;
+                let mut cur_tok = pending;
+                let mut cur_pos = pos;
+                let mut draft_ok = true;
+                for _ in 0..crate::spec::mtp_n() {
+                    match model.mtp_draft(cur_tok, &h_chain, cur_pos) {
+                        Ok((d, h_out)) => { drafts.push(d); h_chain = h_out; cur_tok = d; cur_pos += 1; }
+                        Err(_) => { draft_ok = false; break; }
+                    }
+                }
+                if draft_ok && !drafts.is_empty() {
+                    let vocab = model.vocab();
+                    model.snapshot_state()?;
+                    let mut inputs: Vec<u32> = Vec::with_capacity(drafts.len() + 1);
+                    inputs.push(pending);
+                    inputs.extend_from_slice(&drafts);
+                    let logits_all = model.forward_prompt_all(&inputs, pos)?;
+                    mtp_rounds += 1;
+                    mtp_drafted += drafts.len() as u64;
+                    // Walk acceptance without emitting (eos stops the walk too).
+                    let mut k = 0usize;
+                    let mut mismatch: Option<u32> = None;
+                    let mut hit_eos = false;
+                    for i in 0..drafts.len() {
+                        let pred = crate::sample::argmax(&logits_all[i * vocab..(i + 1) * vocab]);
+                        if pred == drafts[i] {
+                            k += 1;
+                            if Some(drafts[i]) == tok.eos_id { hit_eos = true; break; }
+                        } else { mismatch = Some(pred); break; }
+                    }
+                    let full = mismatch.is_none() && !hit_eos;
+                    mtp_accepted += k as u64;
+                    if std::env::var_os("SQUEEZE_DEBUG_SPEC").is_some() {
+                        eprintln!("mtp round: draft={drafts:?} accepted={k} mismatch={mismatch:?}");
+                    }
+                    // Emit pending + accepted drafts in order.
+                    let mut stop: Option<(&'static str, bool)> = None;
+                    let mut emitted = 0usize;
+                    {
+                        let cont = sink(pending);
+                        generated.push(pending);
+                        seq.push(pending);
+                        if !cont { stop = Some(("length", true)); }
+                        else if generated.len() >= max_tokens { stop = Some(("length", false)); }
+                    }
+                    if stop.is_none() {
+                        for j in 0..k {
+                            let d = drafts[j];
+                            if stop.is_some() { break; }
+                            let cont = sink(d);
+                            generated.push(d);
+                            seq.push(d);
+                            emitted += 1;
+                            if Some(d) == tok.eos_id { stop = Some(("stop", false)); break; }
+                            if !cont { stop = Some(("length", true)); break; }
+                            if generated.len() >= max_tokens { stop = Some(("length", false)); break; }
+                        }
+                    }
+                    if !full {
+                        // Partial/eos-terminal: restore snapshot, replay the
+                        // emitted inputs so trunk+MTP state matches seq.
+                        model.restore_state()?;
+                        for i in 0..(1 + emitted) {
+                            model.forward_token(inputs[i], pos)?;
+                            pos += 1;
+                        }
+                        if stop.is_none() {
+                            pending = mismatch.expect("partial accept without stop implies mismatch");
+                        }
+                    } else {
+                        pos = seq.len();
+                    }
+                    *kv_len = pos;
+                    if let Some((f, ab)) = stop {
+                        finish = f;
+                        aborted = ab;
+                        break;
+                    }
+                    if full {
+                        pending = crate::sample::argmax(&logits_all[drafts.len() * vocab..(drafts.len() + 1) * vocab]);
+                        pos = seq.len();
+                        *kv_len = pos;
+                    }
+                    continue;
+                }
+            }
         }
         // --- draft (prompt-lookup, greedy-only, JSON-span guarded) ---
         let draft: Vec<u32> = if allow_spec {
@@ -319,6 +425,10 @@ fn generate(
         };
         pos = seq.len(); // KV beyond the accepted logical seq is garbage; overwritten next forward
         *kv_len = pos;
+    }
+    if mtp_rounds > 0 && std::env::var_os("SQUEEZE_DEBUG_SPEC").is_some() {
+        let rate = if mtp_drafted > 0 { mtp_accepted as f64 / mtp_drafted as f64 } else { 0.0 };
+        eprintln!("mtp summary: rounds={mtp_rounds} drafted={mtp_drafted} accepted={mtp_accepted} rate={rate:.3}");
     }
     *history = seq;
     *kv_len = (*kv_len).min(history.len());

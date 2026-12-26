@@ -40,6 +40,20 @@ pub fn in_json_span(recent_text: &str) -> bool {
     false
 }
 
+/// MTP draft depth cap from `SQUEEZE_MTP_N` (clamped 0..=4).
+/// Default **0 (off)**: measured on Qwen3.5-2B-MTP CPU this box, MTP-on is
+/// slower despite healthy acceptance (0.66–0.70) — verify rounds pay the
+/// CPU small-T matmat path (quant.rs debt) at ~2.6 token-equivalents per
+/// 3-token verify. Re-enable by default once small-T matmat lands or the
+/// CUDA parity measurement (spec §5) shows a win; opt in meanwhile with
+/// `SQUEEZE_MTP_N=2` (or 1..4). 0 = trunk-only via the recurrent path.
+pub fn mtp_n() -> usize {
+    match std::env::var("SQUEEZE_MTP_N") {
+        Ok(v) => v.parse::<usize>().map(|n| n.min(4)).unwrap_or(0),
+        Err(_) => 0,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

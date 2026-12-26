@@ -363,6 +363,68 @@ pub fn resolve_hybrid_layers(m: &Model, cfg: &ArchConfig) -> Result<Vec<HybridLa
     Ok(layers)
 }
 
+/// Resolved MTP (NextN) draft block at `blk.{trunk}`: one standard
+/// full-attention layer (LayerTensors-shaped; its pre-FFN norm tensor is
+/// `post_attention_norm`, stored in both `ffn_norm` and `attn_post_norm`)
+/// plus the nextn projection tensors. `shared_head_norm` /
+/// `embed_tokens` / `shared_head_head` are optional with tied fallbacks
+/// to trunk `output_norm` / `token_embd` / `output` (resolved in-module).
+#[derive(Debug, Clone, Copy)]
+pub struct MtpTensors {
+    pub layer: LayerTensors,
+    pub eh_proj: usize,
+    pub enorm: usize,
+    pub hnorm: usize,
+    pub shared_head_norm: Option<usize>,
+    pub embed_tokens: Option<usize>,
+    pub shared_head_head: Option<usize>,
+}
+
+/// Resolve the single-block MTP head. Gate: `nextn_predict_layers == 1`
+/// (0 = trunk-only file; >1 multi-head chains are loud-ignored — they need
+/// per-head KV state, deferred). Required tensors missing with nextn == 1
+/// is a hard error (broken/partial conversion).
+pub fn resolve_mtp_block(m: &Model, cfg: &ArchConfig) -> Result<Option<MtpTensors>, String> {
+    if cfg.nextn_predict_layers != 1 {
+        if cfg.nextn_predict_layers > 1 {
+            eprintln!("squeeze: nextn_predict_layers={} > 1 not supported (chained MTP heads deferred); ignoring MTP block", cfg.nextn_predict_layers);
+        }
+        return Ok(None);
+    }
+    let i = cfg.trunk_layers as usize;
+    let idx = |name: &str| -> Result<usize, String> {
+        m.tensors().iter().position(|t| t.name == name).ok_or_else(|| format!("missing tensor {name}"))
+    };
+    let idx_opt = |name: &str| m.tensors().iter().position(|t| t.name == name);
+    let idx_any = |names: &[&str]| names.iter().find_map(|n| idx_opt(n));
+    let p = |s: &str| format!("blk.{i}.{s}");
+    let post_norm = idx_opt(&p("post_attention_norm.weight"))
+        .or_else(|| idx_opt(&p("attn_post_norm.weight")))
+        .ok_or_else(|| format!("missing tensor {}", p("post_attention_norm.weight")))?;
+    Ok(Some(MtpTensors {
+        layer: LayerTensors {
+            attn_norm: idx(&p("attn_norm.weight"))?,
+            attn_q: idx(&p("attn_q.weight"))?, attn_q_b: idx_opt(&p("attn_q.bias")),
+            attn_q_norm: idx_opt(&p("attn_q_norm.weight")), attn_k_norm: idx_opt(&p("attn_k_norm.weight")),
+            attn_k: idx(&p("attn_k.weight"))?, attn_k_b: idx_opt(&p("attn_k.bias")),
+            attn_v: idx(&p("attn_v.weight"))?, attn_v_b: idx_opt(&p("attn_v.bias")),
+            attn_out: idx(&p("attn_output.weight"))?,
+            ffn_norm: post_norm,
+            ffn_gate: idx(&p("ffn_gate.weight"))?,
+            ffn_up: idx(&p("ffn_up.weight"))?,
+            ffn_down: idx(&p("ffn_down.weight"))?,
+            attn_post_norm: Some(post_norm),
+            ffn_post_norm: None,
+        },
+        eh_proj: idx(&p("nextn.eh_proj.weight"))?,
+        enorm: idx(&p("nextn.enorm.weight"))?,
+        hnorm: idx(&p("nextn.hnorm.weight"))?,
+        shared_head_norm: idx_opt(&p("nextn.shared_head_norm.weight")),
+        embed_tokens: idx_any(&[&p("nextn.embed_tokens.weight"), &p("nextn.embed_tokens")]),
+        shared_head_head: idx_any(&[&p("nextn.shared_head_head.weight"), &p("nextn.shared_head_head")]),
+    }))
+}
+
 impl ArchConfig {
     pub fn from_model(m: &Model) -> Result<Self, String> {
         let arch = m.get_str("general.architecture")
