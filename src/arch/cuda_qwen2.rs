@@ -132,7 +132,7 @@ impl CudaQwen2 {
         for name in ["gemv_kernel", "copy_dequant_kernel", "rmsnorm_kernel", "add_bias_kernel",
                      "add_inplace_kernel", "silu_mul_kernel", "copy_f32_kernel", "rope_kernel",
                      "attn_kernel_q8", "attn_batched_kernel_q8", "attn_fa2_kernel_q8_128", "attn_fa2_kernel_q8_256", "attn_split_kernel_q8_128", "attn_split_kernel_q8_256", "attn_split_combine_kernel", "attn_kernel_q8s128", "quantize_q8_batched_kernel", "quantize_q8_kernel", "gemv_int8_kernel", "gemv_q6k_int8_kernel",
-                     "rmsnorm_batched_kernel", "rmsnorm_batched_bf16_kernel", "silu_mul_bf16_kernel", "attn_fa2_bf16_kernel_q8_128", "attn_fa2_bf16_kernel_q8_256", "gemm_tiled_kernel", "gemm_mma_kernel", "gemm_mma_128x64", "gemm_mma_64x128", "gemm_mma_128x128", "f32_to_bf16_kernel", "gemm_mma_bf16x_64x128", "add_bias_batched_kernel", "qknorm_kernel", "gemv_q4k_int8_kernel",
+                     "rmsnorm_batched_kernel", "rmsnorm_batched_bf16_kernel", "silu_mul_bf16_kernel", "attn_fa2_bf16_kernel_q8_128", "attn_fa2_bf16_kernel_q8_256", "gemm_tiled_kernel", "gemm_mma_kernel", "gemm_mma_128x64", "gemm_mma_64x128", "gemm_mma_128x128", "f32_to_bf16_kernel", "gemm_mma_bf16x_64x128", "gemm_mma_bf16x_64x256", "gemm_mma_bf16x_64x256w2", "gemm_mma_bf16x_64x128k64", "add_bias_batched_kernel", "qknorm_kernel", "gemv_q4k_int8_kernel",
                      "rope_batched_kernel", "copy_rows_dequant_kernel",
                      "copy_dequant_token_graph_kernel", "rope_kernel_graph",
                      "quantize_q8_kv_graph_kernel", "attn_kernel_q8_graph", "attn_kernel_q8s128_graph"] {
@@ -298,14 +298,27 @@ impl CudaQwen2 {
             && std::env::var("SQUEEZE_MMA_BF16ACT")
                 .map(|v| v != "0").unwrap_or(true)
     }
+    /// bf16x tile selection (BN256/BK64 exploration): SQUEEZE_MMA_CFG=
+    /// 64x256 | 64x256w2 | 64x128k64 pick prototype tiles; anything else
+    /// (incl. unset) is the shipped 64x128 default. Only the bf16act paths
+    /// consult this; the classic MMA dispatch below ignores the new values.
+    fn bf16x_tile(&self) -> (&'static str, u32, u32) {
+        match std::env::var("SQUEEZE_MMA_CFG").ok().as_deref() {
+            Some("64x256") => ("gemm_mma_bf16x_64x256", 64, 256),
+            Some("64x256w2") => ("gemm_mma_bf16x_64x256w2", 64, 256),
+            Some("64x128k64") => ("gemm_mma_bf16x_64x128k64", 64, 128),
+            _ => ("gemm_mma_bf16x_64x128", 64, 128),
+        }
+    }
     /// GEMM with pre-converted bf16 activations (producer-fused path).
     fn gemm_batched_bf16(&self, ti: usize, xb: &CudaSlice<u16>, y: &CudaSlice<f32>,
                          rows: usize, cols: usize, t_count: usize) -> Res<()> {
         let ty = self.ty_of(ti) as i32;
         let row_bytes = self.row_bytes(ti, cols) as i32;
         let (rows_i, cols_i, t_i) = (rows as i32, cols as i32, t_count as i32);
-        let grid = (((rows as u32) + 63) / 64, ((t_count as u32) + 127) / 128, 1);
-        launch!(self, "gemm_mma_bf16x_64x128", grid, BLOCK, 0,
+        let (name, bm, bn) = self.bf16x_tile();
+        let grid = (((rows as u32) + bm - 1) / bm, ((t_count as u32) + bn - 1) / bn, 1);
+        launch!(self, name, grid, BLOCK, 0,
                 [&self.tensors_dev[ti], xb, y, &rows_i, &cols_i, &ty, &row_bytes, &t_i]);
         Ok(())
     }
@@ -334,8 +347,9 @@ impl CudaQwen2 {
                 let cgrid = (((n4 + BLOCK - 1) / BLOCK).min(2048), 1, 1);
                 launch!(self, "f32_to_bf16_kernel", cgrid, BLOCK, 0,
                         [x, &self.act_bf16, &n_i]);
-                let grid = (((rows as u32) + 63) / 64, ((t_count as u32) + 127) / 128, 1);
-                launch!(self, "gemm_mma_bf16x_64x128", grid, BLOCK, 0,
+                let (name, bm, bn) = self.bf16x_tile();
+                let grid = (((rows as u32) + bm - 1) / bm, ((t_count as u32) + bn - 1) / bn, 1);
+                launch!(self, name, grid, BLOCK, 0,
                         [&self.tensors_dev[ti], &self.act_bf16, y, &rows_i, &cols_i, &ty, &row_bytes, &t_i]);
                 return Ok(());
             }
