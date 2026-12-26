@@ -1582,6 +1582,197 @@ extern "C" __global__ void gemm_mma_bf16x_64x128(const uint8_t* __restrict__ w, 
     gemm_mma_bf16x_impl<64, 128, 4, 2>(w, xb, y, rows, cols, ty, row_bytes, t_count);
 }
 
+// BN=256 variants (weight tiles restaged ceil(T/256) times instead of
+// ceil(T/128) at the same BM=64). Same impl template; only the warp tiling
+// differs (acc registers/thread identical: 64 floats). Xs shared grows to
+// 256*20*4 = 20KB (+5KB Ws).
+extern "C" __global__ void gemm_mma_bf16x_64x256(const uint8_t* __restrict__ w, const uint16_t* __restrict__ xb,
+                                                 float* __restrict__ y, int rows, int cols, int ty,
+                                                 int row_bytes, int t_count) {
+    gemm_mma_bf16x_impl<64, 256, 4, 2>(w, xb, y, rows, cols, ty, row_bytes, t_count);
+}
+extern "C" __global__ void gemm_mma_bf16x_64x256w2(const uint8_t* __restrict__ w, const uint16_t* __restrict__ xb,
+                                                   float* __restrict__ y, int rows, int cols, int ty,
+                                                   int row_bytes, int t_count) {
+    gemm_mma_bf16x_impl<64, 256, 2, 4>(w, xb, y, rows, cols, ty, row_bytes, t_count);
+}
+
+// BK=64 staging variant: stage 64 cols per barrier round (halves barrier
+// count vs BK=32), stride 36 pairs (144B rows; 16B-aligned cp.async dests,
+// ldmatrix row stride rederived for 144B). Shared grows (Ws 9KB + Xs 18KB
+// at 64x128) — occupancy cost is the known risk (iter-1 double-buffer
+// lesson); measured before any adoption consideration.
+__device__ __forceinline__ void gemm_stage_weights_bf16x_bk64(int kb, uint32_t* Ws,
+                                                              const uint8_t* __restrict__ w,
+                                                              int r0, int tid, int rows, int ty,
+                                                              int row_bytes) {
+        if (ty == 12) {
+            for (int sub = 0; sub < 2; ++sub) {
+                int cb = (kb + sub * 32) / 32;
+                for (int idx = tid; idx < 64 * 8; idx += 256) {
+                    int rr = idx / 8, kw = idx % 8;
+                    int grow = r0 + rr;
+                    uint32_t p0 = 0, p1 = 0;
+                    if (grow < rows) {
+                        int g = cb % 8, chunk = g / 2, half = g % 2;
+                        const uint8_t* rp = w + (size_t)grow * row_bytes + (cb / 8) * 144;
+                        float d = half_at(rp, 0), mn = half_at(rp, 2);
+                        uint8_t sc, m;
+                        scale_min_k4(g, rp + 4, &sc, &m);
+                        float dw = d * (float)sc, mm = mn * (float)m;
+                        uint32_t qw = *(const uint32_t*)(rp + 16 + chunk * 32 + 4 * kw);
+                        int sh = half * 4;
+                        float v0 = dw * (float)((qw >> (sh)) & 0xFu) - mm;
+                        float v1 = dw * (float)((qw >> (sh + 8)) & 0xFu) - mm;
+                        float v2 = dw * (float)((qw >> (sh + 16)) & 0xFu) - mm;
+                        float v3 = dw * (float)((qw >> (sh + 24)) & 0xFu) - mm;
+                        p0 = pack_bf16_pair(v0, v1);
+                        p1 = pack_bf16_pair(v2, v3);
+                    }
+                    Ws[rr * 36 + sub * 16 + 2 * kw] = p0;
+                    Ws[rr * 36 + sub * 16 + 2 * kw + 1] = p1;
+                }
+            }
+        } else if (ty == 14) {
+            for (int sub = 0; sub < 2; ++sub) {
+                int cb = (kb + sub * 32) / 32;
+                for (int idx = tid; idx < 64 * 8; idx += 256) {
+                    int rr = idx / 8, kw = idx % 8;
+                    int grow = r0 + rr;
+                    uint32_t p0 = 0, p1 = 0;
+                    if (grow < rows) {
+                        int seg = cb % 8, chunk = seg / 4, seg32 = seg % 4;
+                        const uint8_t* rp = w + (size_t)grow * row_bytes + (cb / 8) * 210;
+                        float d = half_at(rp, 208);
+                        const uint8_t* ql = rp + chunk * 64 + (seg32 % 2) * 32 + 4 * kw;
+                        const uint8_t* qh = rp + 128 + chunk * 32 + 4 * kw;
+                        const int8_t* scb = (const int8_t*)(rp + 192 + chunk * 8);
+                        float s0 = d * (float)scb[seg32 * 2], s1 = d * (float)scb[seg32 * 2 + 1];
+                        int lshift = seg32 * 2;
+                        uint32_t qw = (uint32_t)ql[0] | ((uint32_t)ql[1] << 8) |
+                                      ((uint32_t)ql[2] << 16) | ((uint32_t)ql[3] << 24);
+                        uint32_t hw = (uint32_t)qh[0] | ((uint32_t)qh[1] << 8) |
+                                      ((uint32_t)qh[2] << 16) | ((uint32_t)qh[3] << 24);
+                        uint32_t codew = ((seg32 < 2) ? (qw & 0x0F0F0F0Fu) : ((qw >> 4) & 0x0F0F0F0Fu)) |
+                                         (((hw >> lshift) & 0x03030303u) << 4);
+                        float s = (kw < 4) ? s0 : s1;
+                        float v0 = s * (float)((int)(codew & 0x3Fu) - 32);
+                        float v1 = s * (float)((int)((codew >> 8) & 0x3Fu) - 32);
+                        float v2 = s * (float)((int)((codew >> 16) & 0x3Fu) - 32);
+                        float v3 = s * (float)((int)((codew >> 24) & 0x3Fu) - 32);
+                        p0 = pack_bf16_pair(v0, v1);
+                        p1 = pack_bf16_pair(v2, v3);
+                    }
+                    Ws[rr * 36 + sub * 16 + 2 * kw] = p0;
+                    Ws[rr * 36 + sub * 16 + 2 * kw + 1] = p1;
+                }
+            }
+        } else {
+            for (int idx = tid; idx < 64 * 32; idx += 256) {
+                int rr = idx / 32, pr = idx % 32;
+                int grow = r0 + rr;
+                uint32_t p = 0;
+                if (grow < rows) {
+                    const uint8_t* row = w + (size_t)grow * row_bytes;
+                    float v0 = dequant_elem(row, ty, kb + 2 * pr);
+                    float v1 = dequant_elem(row, ty, kb + 2 * pr + 1);
+                    p = pack_bf16_pair(v0, v1);
+                }
+                Ws[rr * 36 + pr] = p;
+            }
+        }
+}
+
+template <int BM, int BN, int WM, int WN>
+__device__ __forceinline__ void gemm_mma_bf16x_bk64_impl(const uint8_t* __restrict__ w, const uint16_t* __restrict__ xb,
+                                                          float* __restrict__ y, int rows, int cols, int ty,
+                                                          int row_bytes, int t_count) {
+    const int MT = (BM / WM) / 16;
+    const int NT = (BN / WN) / 8;
+    __shared__ uint32_t Ws[BM * 36];
+    __shared__ uint32_t Xs[BN * 36];
+    int r0 = blockIdx.x * BM;
+    int t0 = blockIdx.y * BN;
+    int tid = threadIdx.x;
+    int warp = tid / 32, lane = tid % 32;
+    int gid = lane / 4, tig = lane % 4;
+    int warp_m = warp / WN, warp_n = warp % WN;
+    float acc[MT][NT][4];
+    #pragma unroll
+    for (int i = 0; i < MT; ++i)
+        #pragma unroll
+        for (int j = 0; j < NT; ++j)
+            #pragma unroll
+            for (int k = 0; k < 4; ++k) acc[i][j][k] = 0.0f;
+
+    for (int kbase = 0; kbase < cols; kbase += 64) {
+        for (int idx = tid; idx < BN * 8; idx += 256) {
+            int tt = idx / 8, ch = idx % 8;
+            int gt = t0 + tt;
+            const uint16_t* srcp = xb + (size_t)(gt < t_count ? gt : 0) * cols + kbase + ch * 8;
+            uint32_t saddr = (uint32_t)__cvta_generic_to_shared(&Xs[tt * 36 + ch * 4]);
+            int bytes = (gt < t_count) ? 16 : 0;
+            asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n"
+                         :: "r"(saddr), "l"((const void*)srcp), "r"(bytes));
+        }
+        asm volatile("cp.async.commit_group;\n");
+        gemm_stage_weights_bf16x_bk64(kbase, &Ws[0], w, r0, tid, rows, ty, row_bytes);
+        asm volatile("cp.async.wait_group 0;\n");
+        __syncthreads();
+        #pragma unroll
+        for (int kk = 0; kk < 64; kk += 16) {
+            int kp = kk / 2;
+            #pragma unroll
+            for (int mt = 0; mt < MT; ++mt) {
+                int arow = warp_m * (MT * 16) + mt * 16;
+                uint32_t af[4];
+                {
+                    const uint32_t* aptr = &Ws[arow * 36 + kp];
+                    uint32_t saddr = (uint32_t)__cvta_generic_to_shared(aptr);
+                    int lrow = lane & 7;
+                    int rb = (lane >> 3) & 1, cb = (lane >> 4) & 1;
+                    uint32_t addr = saddr + (uint32_t)(lrow * 144 + rb * 1152 + cb * 16);
+                    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                                 : "=r"(af[0]), "=r"(af[1]), "=r"(af[2]), "=r"(af[3]) : "r"(addr));
+                }
+                #pragma unroll
+                for (int nt = 0; nt < NT; ++nt) {
+                    int trow = warp_n * (NT * 8) + nt * 8;
+                    uint32_t bf[2];
+                    bf[0] = Xs[(trow + gid) * 36 + kp + tig];
+                    bf[1] = Xs[(trow + gid) * 36 + kp + 4 + tig];
+                    mma_bf16(acc[mt][nt], af, bf);
+                }
+            }
+        }
+        __syncthreads();
+    }
+    #pragma unroll
+    for (int mt = 0; mt < MT; ++mt) {
+        int rbase = r0 + warp_m * (MT * 16) + mt * 16;
+        int r1 = rbase + gid, r2 = r1 + 8;
+        #pragma unroll
+        for (int nt = 0; nt < NT; ++nt) {
+            int tbase = t0 + warp_n * (NT * 8) + nt * 8;
+            int gt1 = tbase + tig * 2, gt2 = gt1 + 1;
+            if (gt1 < t_count) {
+                if (r1 < rows) y[(size_t)gt1 * rows + r1] = acc[mt][nt][0];
+                if (r2 < rows) y[(size_t)gt1 * rows + r2] = acc[mt][nt][2];
+            }
+            if (gt2 < t_count) {
+                if (r1 < rows) y[(size_t)gt2 * rows + r1] = acc[mt][nt][1];
+                if (r2 < rows) y[(size_t)gt2 * rows + r2] = acc[mt][nt][3];
+            }
+        }
+    }
+}
+
+extern "C" __global__ void gemm_mma_bf16x_64x128k64(const uint8_t* __restrict__ w, const uint16_t* __restrict__ xb,
+                                                    float* __restrict__ y, int rows, int cols, int ty,
+                                                    int row_bytes, int t_count) {
+    gemm_mma_bf16x_bk64_impl<64, 128, 4, 2>(w, xb, y, rows, cols, ty, row_bytes, t_count);
+}
+
 // ---- Fused producer kernels for the bf16-activation GEMM path ----
 // Identical math to the f32 producers; the only change is the store rounds
 // to bf16 via pack_bf16_pair (same rounding as f32_to_bf16_kernel), so the
