@@ -359,8 +359,19 @@ full-GPU at split 12/24 on Qwen2.5-0.5B.
 
 `squeeze convert` now handles gemma2/gemma3 text-only (sandwich-norm
 mapping, +1 norm fold, explicit head_dim, softcaps, nested text_config,
-language_model stripping) — tensor-exact and llama-cli-greedy-identical
-on tiny fixtures. CudaQwen35 decode CUDA graphs: +4.7%, byte-identical.
+language_model stripping, gemma3_text alias, SPM-derived byte_fallback
+tokenizer.json) — tensor-exact on synthetic fixtures and on the real
+hf-tiny-v2 Gemma3 dir (29/29), llama.cpp loads the output. CudaQwen35
+decode CUDA graphs: +4.7%, byte-identical.
+
+## Milestone 34 — CPU MoE module (qwen3moe v1) (2026-12-26)
+
+Qwen3-MoE-class arch on CPU: router (softmax/sigmoid/sqrt-softplus +
+renorm), mmap-resident stacked experts dispatched per token, optional
+shared expert and dense-only layers. NumPy-oracle exact on tiny fixture;
+real community Franken-MoE (4×0.6B Q4_K_M) generates coherently at
+~28 tok/s CPU. CUDA MoE in flight. Real Gemma-2-2B GGUF verified
+CPU≡CUDA with active logit softcapping (50/30).
 
 ## Next milestones (audit2 sequencing + user requirements U1-U4)
 
