@@ -1828,4 +1828,10 @@ extern "C" __global__ void q35_rope_partial_kernel_graph(float* __restrict__ v, 
     base[i + half] = b * c + a * s;
 }
 
+// dst[i] += w * src[i] (MoE expert weighted accumulation, qwen3moe CUDA v1).
+extern "C" __global__ void f32_axpy_kernel(const float* __restrict__ src, float* __restrict__ dst, float w, int n) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) dst[i] += w * src[i];
+}
+
 

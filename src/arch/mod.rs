@@ -7,6 +7,7 @@
 //!   (later) deepseek (MLA+MoE)
 pub mod cuda_gemma;
 pub mod cuda_qwen35;
+pub mod cuda_qwen3moe;
 pub mod cuda_qwen2;
 pub mod gemma;
 pub mod qwen2;

@@ -112,6 +112,19 @@ impl<'m> Decoder for crate::arch::qwen3moe::Qwen3Moe<'m> {
     }
 }
 
+impl Decoder for crate::arch::cuda_qwen3moe::CudaQwen3Moe {
+    fn vocab(&self) -> usize { self.vocab() }
+    fn forward_prompt(&mut self, ids: &[u32], start_pos: usize) -> Result<Vec<f32>, String> {
+        self.forward_prompt_cuda(ids, start_pos)
+    }
+    fn forward_prompt_all(&mut self, ids: &[u32], start_pos: usize) -> Result<Vec<f32>, String> {
+        self.forward_prompt_cuda_all(ids, start_pos)
+    }
+    fn forward_token(&mut self, id: u32, pos: usize) -> Result<Vec<f32>, String> {
+        self.forward_token(id, pos)
+    }
+}
+
 impl Decoder for crate::arch::cuda_gemma::CudaGemma {
     fn vocab(&self) -> usize { self.vocab() }
     fn forward_prompt(&mut self, ids: &[u32], start_pos: usize) -> Result<Vec<f32>, String> {
@@ -561,10 +574,10 @@ fn load_model(model_file: &'static Model, kv_cap_req: usize, cuda: bool) -> Resu
     // rest on GPU (qwen-family only; 0 = CPU only, >=nl = GPU only).
     let gpu_layers_env: Option<usize> = std::env::var("SQUEEZE_GPU_LAYERS").ok().and_then(|v| v.parse().ok());
     let nl = cfg.block_count as usize;
-    let use_hybrid = cuda && !is_gemma && !is_qwen35 && matches!(gpu_layers_env, Some(k) if k > 0 && k < nl);
+    let use_hybrid = cuda && !is_gemma && !is_qwen35 && !is_qwen3moe && matches!(gpu_layers_env, Some(k) if k > 0 && k < nl);
     let use_cpu_only = !cuda || gpu_layers_env == Some(0);
-    if is_qwen3moe && cuda && !use_cpu_only {
-        return Err("qwen3moe: CUDA backend not implemented yet (CPU only in v1); rerun without --cuda/SQUEEZE_CUDA or set SQUEEZE_GPU_LAYERS=0".into());
+    if is_qwen3moe && cuda && matches!(gpu_layers_env, Some(k) if k > 0 && k < nl) {
+        return Err("qwen3moe: hybrid GPU-layer split not implemented; use full CUDA or SQUEEZE_GPU_LAYERS=0 (CPU)".into());
     }
     let decoder: Box<dyn Decoder + 'static> = if use_hybrid {
         let k = gpu_layers_env.unwrap();
@@ -574,6 +587,8 @@ fn load_model(model_file: &'static Model, kv_cap_req: usize, cuda: bool) -> Resu
         Box::new(crate::arch::cuda_qwen35::CudaQwen35::new(model_file, cfg, kv_cap)?)
     } else if cuda && is_gemma {
         Box::new(crate::arch::cuda_gemma::CudaGemma::new(model_file, cfg, kv_cap)?)
+    } else if cuda && is_qwen3moe && !use_cpu_only {
+        Box::new(crate::arch::cuda_qwen3moe::CudaQwen3Moe::new(model_file, cfg, kv_cap)?)
     } else if cuda && !use_cpu_only {
         Box::new(crate::arch::cuda_qwen2::CudaQwen2::new(model_file, cfg, kv_cap)?)
     } else if is_qwen35 {
