@@ -56,6 +56,14 @@ models only for subagents.
 - **ALWAYS prefer `uv` for Python** (`uv venv`, `uv pip install`) — never
   bare `pip`/`python -m pip` unless uv genuinely cannot do the job; the
   persistent oracle venv is `../tokvenv`.
+- **BASE FIRST, families after (user order 2026-12-26).** Optimise the core
+  engine and the models we already run BEFORE adding support for new model
+  families/architectures. New families come after the base work — but when
+  one IS adopted, mine it fully: new architectures/methods bring NEW forms
+  of optimisation (some transferable back to the base engine, some entirely
+  new — GDN scan warp-sharding, MoE expert dispatch, prompt-lookup and MTP
+  speculation were all discovered this way). Take everything into factor:
+  new method → measure standalone → check transfer to existing families.
 - **Everything is experimental.** No restrictive box-thinking: try new
   combinations, novel algorithms, wild ideas — then measure. Prefer the
   best-fitting approach for THIS hardware over generic ports or copying
