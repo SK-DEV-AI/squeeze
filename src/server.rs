@@ -171,6 +171,11 @@ impl Decoder for crate::arch::cuda_qwen35::CudaQwen35 {
     fn restore_state(&mut self) -> Result<(), String> {
         crate::arch::cuda_qwen35::CudaQwen35::restore_state(self)
     }
+    fn mtp_available(&self) -> bool { crate::arch::cuda_qwen35::CudaQwen35::mtp_available(self) }
+    fn mtp_pending_h(&self) -> Option<&[f32]> { crate::arch::cuda_qwen35::CudaQwen35::mtp_pending_h(self) }
+    fn mtp_draft(&mut self, token: u32, h_prev: &[f32], pos: usize) -> Result<(u32, Vec<f32>), String> {
+        crate::arch::cuda_qwen35::CudaQwen35::mtp_draft(self, token, h_prev, pos)
+    }
 }
 
 impl<'m> Decoder for crate::arch::cuda_qwen2::HybridQwen2<'m> {
