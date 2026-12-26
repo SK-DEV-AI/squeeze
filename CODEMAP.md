@@ -64,6 +64,18 @@ models only for subagents.
   new — GDN scan warp-sharding, MoE expert dispatch, prompt-lookup and MTP
   speculation were all discovered this way). Take everything into factor:
   new method → measure standalone → check transfer to existing families.
+- **RESEARCH FIRST, EXPERIMENT FREELY, NO COPY-PORTING AS DEFAULT (user
+  order 2026-12-26).** Every lane — coordinator included — web-researches
+  the field BEFORE choosing an approach (landscape sweep via websearch +
+  codesearch MCPs, full schemas via `search()` first), then tries multiple
+  approaches where the design is open and MEASURES on this box. Porting is
+  only for correctness-matching math (HF/llama equations), and even there:
+  derive from primary sources and cross-check at least two, never transcribe
+  one blindly. Optimization design (kernels, staging, tiling, algorithms)
+  is ours to invent/prototype — a measured null from a real experiment is a
+  successful lane outcome; a copied "win" nobody measured here is not.
+  Every subagent brief must state this mandate explicitly; briefs give
+  goal+constraints+owned files, not a prescribed method (bounded freedom).
 - **Everything is experimental.** No restrictive box-thinking: try new
   combinations, novel algorithms, wild ideas — then measure. Prefer the
   best-fitting approach for THIS hardware over generic ports or copying
