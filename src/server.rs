@@ -50,6 +50,10 @@ trait Decoder: Send {
     fn mtp_pending_h(&self) -> Option<&[f32]> { None }
     fn mtp_draft(&mut self, _token: u32, _h_prev: &[f32], _pos: usize)
         -> Result<(u32, Vec<f32>), String> { Err("mtp not available".into()) }
+    /// Replay accepted tokens with one batched forward instead of the
+    /// per-token loop (only where the backend's batched forward is
+    /// bitwise-identical to its token loop, e.g. CudaQwen35 dp4a path).
+    fn mtp_replay_batched(&self) -> bool { false }
 }
 
 impl<'m> Decoder for Qwen2<'m> {
@@ -176,6 +180,7 @@ impl Decoder for crate::arch::cuda_qwen35::CudaQwen35 {
     fn mtp_draft(&mut self, token: u32, h_prev: &[f32], pos: usize) -> Result<(u32, Vec<f32>), String> {
         crate::arch::cuda_qwen35::CudaQwen35::mtp_draft(self, token, h_prev, pos)
     }
+    fn mtp_replay_batched(&self) -> bool { true }
 }
 
 impl<'m> Decoder for crate::arch::cuda_qwen2::HybridQwen2<'m> {
@@ -341,9 +346,16 @@ fn generate(
                         // enough to flip later argmaxes (acceptance changed),
                         // violating greedy byte-identical MTP-on vs nospec.
                         model.restore_state()?;
-                        for i in 0..(1 + emitted) {
-                            model.forward_token(inputs[i], pos)?;
-                            pos += 1;
+                        let replay_len = 1 + emitted;
+                        if model.mtp_replay_batched() {
+                            // One batched forward (logits discarded).
+                            model.forward_prompt_all(&inputs[..replay_len], pos)?;
+                            pos += replay_len;
+                        } else {
+                            for i in 0..replay_len {
+                                model.forward_token(inputs[i], pos)?;
+                                pos += 1;
+                            }
                         }
                         if let Some(t) = prof_t3 { prof_restore += t.elapsed().as_secs_f64(); }
                         if stop.is_none() {
