@@ -371,8 +371,11 @@ fn is_gemma_arch(arch: &str) -> bool {
 }
 
 fn parse_config(cfg: &Json) -> Result<ArchParams> {
-    let arch = cfg.get("model_type").and_then(|v| v.as_str())
+    let arch_raw = cfg.get("model_type").and_then(|v| v.as_str())
         .ok_or("config.json: missing model_type")?.to_string();
+    // Standalone Gemma3 text checkpoints carry model_type "gemma3_text"
+    // (transformers >= 5.x Gemma3TextConfig); GGUF arch stays "gemma3".
+    let arch = if arch_raw == "gemma3_text" { "gemma3".to_string() } else { arch_raw };
     if !matches!(arch.as_str(), "llama" | "qwen2" | "qwen3" | "gemma2" | "gemma3") {
         return Err(format!(
             "unsupported arch {arch:?}: squeeze convert v1 supports llama, qwen2, qwen3, gemma2, gemma3"));
@@ -664,6 +667,31 @@ fn detect_pre(tok: &Json, arch: &str) -> Result<String> {
         "qwen2" | "qwen3" => "qwen2",
         _ => "llama-bpe",
     }.into())
+}
+
+/// add_bos from a tokenizer.json post_processor: TemplateProcessing whose
+/// single sequence starts with a SpecialToken ⇒ true; ByteLevel ⇒ false.
+fn post_processor_add_bos(v: &Json, add_bos: &mut Option<bool>) {
+    match v {
+        Json::Obj(_) => {
+            match v.get("type").and_then(|t| t.as_str()) {
+                Some("TemplateProcessing") => {
+                    if let Some(single) = v.get("single").and_then(|s| s.as_arr()) {
+                        if single.len() > 1 && single[0].get("SpecialToken").is_some() {
+                            *add_bos = Some(true);
+                        }
+                    }
+                }
+                Some("ByteLevel") => {
+                    if add_bos.is_none() { *add_bos = Some(false); }
+                }
+                _ => {}
+            }
+            if let Json::Obj(m) = v { for (_, x) in m { post_processor_add_bos(x, add_bos); } }
+        }
+        Json::Arr(a) => for x in a { post_processor_add_bos(x, add_bos); },
+        _ => {}
+    }
 }
 
 fn bytelevel_use_regex(v: &Json) -> Option<bool> {
@@ -975,6 +1003,134 @@ fn load_spm_tokenizer(dir: &Path, cfg: &Json, vocab_size: Option<u64>) -> Result
     })
 }
 
+/// tokenizer.json with `model.byte_fallback=true`: an SPM vocab converted to
+/// fast-tokenizer BPE form (raw ▁ pieces, `<0xXX>` byte pieces, [A,B] merges,
+/// Split-on-space pre-tokenizer). Emitted as GGUF SPM (`llama` model kind):
+/// pieces verbatim, scores derived from merge ranks (piece created by merge
+/// rank r gets score -r; never-merged pieces sort below all merges), BYTE
+/// type for `<0xXX>` pieces. The fast normalizer is metaspace-only; the
+/// runtime's SPM NFKC approximation is the documented residual (same as the
+/// tokenizer.model path).
+fn load_bytefallback_tokenizer(dir: &Path, tok: &Json, cfg: &Json, vocab_size: Option<u64>) -> Result<TokData> {
+    let model = tok.get("model").ok_or("tokenizer.json: missing model")?;
+    let vocab_obj = match model.get("vocab") {
+        Some(Json::Obj(m)) => m.clone(),
+        _ => return Err("tokenizer.json (byte_fallback): model.vocab is not an object".into()),
+    };
+    let is_byte_piece = |s: &str| -> bool {
+        s.len() == 6 && s.starts_with("<0x") && s.ends_with('>')
+            && s[3..5].chars().all(|c| c.is_ascii_hexdigit())
+    };
+    let mut by_id: HashMap<u64, (String, i32)> = HashMap::new();
+    for (content, id_json) in &vocab_obj {
+        let id = num_u64(id_json, "tokenizer vocab id")?;
+        let ty = if is_byte_piece(content) { 6 } else { TOKEN_NORMAL };
+        if by_id.insert(id, (content.clone(), ty)).is_some() {
+            return Err(format!("tokenizer.json: duplicate vocab id {id}"));
+        }
+    }
+    if let Some(added) = tok.get("added_tokens").and_then(|v| v.as_arr()) {
+        for item in added {
+            let id = item.get("id").and_then(|v| v.as_u64())
+                .ok_or("tokenizer.json added_tokens entry missing numeric id")?;
+            let content = item.get("content").and_then(|v| v.as_str())
+                .ok_or("tokenizer.json added_tokens entry missing content")?.to_string();
+            let special = item.get("special").and_then(|v| v.as_bool()).unwrap_or(false);
+            let ty = if special { TOKEN_CONTROL } else { TOKEN_USER };
+            match by_id.get_mut(&id) {
+                Some((existing, ety)) if *existing == content => { *ety = ty; }
+                Some((existing, _)) => {
+                    return Err(format!(
+                        "tokenizer.json: added token id {id} conflicts: vocab has {existing:?}, added says {content:?}"));
+                }
+                None => { by_id.insert(id, (content, ty)); }
+            }
+        }
+    }
+    if by_id.is_empty() { return Err("tokenizer.json: empty vocab".into()); }
+    let max_id = *by_id.keys().max().unwrap();
+    let target = vocab_size.unwrap_or(max_id + 1);
+    if max_id + 1 > target {
+        return Err(format!(
+            "tokenizer has ids up to {max_id} but config vocab_size is {target}: embedding would be too small"));
+    }
+    let mut tokens: Vec<String> = Vec::with_capacity(target as usize);
+    let mut types: Vec<i32> = Vec::with_capacity(target as usize);
+    for id in 0..target {
+        match by_id.get(&id) {
+            Some((content, ty)) => { tokens.push(content.clone()); types.push(*ty); }
+            None => { tokens.push(format!("[PAD{id}]")); types.push(TOKEN_UNUSED); }
+        }
+    }
+    let id_of: HashMap<&str, u64> = tokens.iter().enumerate()
+        .map(|(i, t)| (t.as_str(), i as u64)).collect();
+    // Scores from merge ranks (first merge creating a piece wins).
+    let mut scores: Vec<f32> = (0..target).map(|i| -1_000_000.0f32 - i as f32).collect();
+    let mut scored = vec![false; target as usize];
+    if let Some(ms) = model.get("merges").and_then(|v| v.as_arr()) {
+        for (rank, m) in ms.iter().enumerate() {
+            let concat: Option<String> = match m {
+                Json::Str(s) => s.split_once(' ').map(|(a, b)| format!("{a}{b}")),
+                Json::Arr(pair) if pair.len() == 2 => match (pair[0].as_str(), pair[1].as_str()) {
+                    (Some(a), Some(b)) => Some(format!("{a}{b}")),
+                    _ => None,
+                },
+                _ => None,
+            };
+            if let Some(c) = concat {
+                if let Some(&id) = id_of.get(c.as_str()) {
+                    if !scored[id as usize] {
+                        scored[id as usize] = true;
+                        scores[id as usize] = -(rank as f32);
+                    }
+                }
+            }
+        }
+    } else {
+        eprintln!("warning: byte_fallback tokenizer.json without merges: SPM scores fall back to token-id order");
+    }
+
+    let tc_path = dir.join("tokenizer_config.json");
+    let tc: Option<Json> = if tc_path.is_file() { Some(json_file(&tc_path)?) } else { None };
+    let lookup_content = |key: &str| -> Option<u64> {
+        let content = special_content(tc.as_ref().and_then(|c| c.get(key)))?;
+        id_of.get(content.as_str()).copied()
+    };
+    let lookup_cfg_id = |key: &str| -> Option<u64> {
+        match cfg.get(key)? {
+            Json::Arr(a) => a.first().and_then(|v| v.as_u64()),
+            v => v.as_u64(),
+        }
+    };
+    let bos = lookup_content("bos_token").or_else(|| lookup_cfg_id("bos_token_id"));
+    let eos = lookup_content("eos_token").or_else(|| lookup_cfg_id("eos_token_id"));
+    let unk = lookup_content("unk_token").or_else(|| lookup_cfg_id("unk_token_id"))
+        .or_else(|| special_content(model.get("unk_token"))
+            .and_then(|c| id_of.get(c.as_str()).copied()));
+    let pad = lookup_content("pad_token").or_else(|| lookup_cfg_id("pad_token_id"));
+
+    let mut add_bos: Option<bool> = None;
+    if let Some(pp) = tok.get("post_processor") { post_processor_add_bos(pp, &mut add_bos); }
+    if add_bos.is_none() {
+        add_bos = tc.as_ref().and_then(|c| c.get("add_bos_token")).and_then(|v| v.as_bool());
+    }
+    let chat_template = tc.as_ref()
+        .and_then(|c| c.get("chat_template")).and_then(|v| v.as_str()).map(|s| s.to_string())
+        .or_else(|| {
+            let p = dir.join("chat_template.jinja");
+            if p.is_file() { std::fs::read_to_string(&p).ok() } else { None }
+        });
+
+    Ok(TokData {
+        model_kind: "llama",
+        tokens, merges: Vec::new(), scores, types, bos, eos, unk, pad, add_bos,
+        // Split-on-space pre-tokenizer = metaspace without dummy prefix.
+        add_space_prefix: Some(false),
+        pre: None,
+        chat_template,
+    })
+}
+
 fn load_tokenizer(dir: &Path, arch: &str, cfg: &Json, vocab_size: Option<u64>) -> Result<TokData> {
     let tj_path = dir.join("tokenizer.json");
     if !tj_path.is_file() {
@@ -995,7 +1151,9 @@ fn load_tokenizer(dir: &Path, arch: &str, cfg: &Json, vocab_size: Option<u64>) -
              (WordPiece/Unigram/SentencePiece are out of scope)"));
     }
     if model.get("byte_fallback").and_then(|v| v.as_bool()).unwrap_or(false) {
-        return Err("tokenizer.json model.byte_fallback=true (SentencePiece-style): unsupported in squeeze convert v1".into());
+        // SPM-derived fast tokenizer (Gemma3 dirs without tokenizer.model):
+        // emit GGUF SPM tokenizer instead of GPT2 BPE.
+        return load_bytefallback_tokenizer(dir, &tok, cfg, vocab_size);
     }
     if let Some(dec) = tok.get("decoder") {
         let dt = dec.get("type").and_then(|v| v.as_str()).unwrap_or("");
@@ -1093,30 +1251,7 @@ fn load_tokenizer(dir: &Path, arch: &str, cfg: &Json, vocab_size: Option<u64>) -
 
     // add_bos: post_processor wins over tokenizer_config (vocab.py).
     let mut add_bos: Option<bool> = None;
-    fn scan_post(v: &Json, add_bos: &mut Option<bool>) {
-        match v {
-            Json::Obj(_) => {
-                match v.get("type").and_then(|t| t.as_str()) {
-                    Some("TemplateProcessing") => {
-                        if let Some(single) = v.get("single").and_then(|s| s.as_arr()) {
-                            if single.len() > 1
-                                && single[0].get("SpecialToken").is_some() {
-                                *add_bos = Some(true);
-                            }
-                        }
-                    }
-                    Some("ByteLevel") => {
-                        if add_bos.is_none() { *add_bos = Some(false); }
-                    }
-                    _ => {}
-                }
-                if let Json::Obj(m) = v { for (_, x) in m { scan_post(x, add_bos); } }
-            }
-            Json::Arr(a) => for x in a { scan_post(x, add_bos); },
-            _ => {}
-        }
-    }
-    if let Some(pp) = tok.get("post_processor") { scan_post(pp, &mut add_bos); }
+    if let Some(pp) = tok.get("post_processor") { post_processor_add_bos(pp, &mut add_bos); }
     if add_bos.is_none() {
         add_bos = tc.as_ref().and_then(|c| c.get("add_bos_token")).and_then(|v| v.as_bool());
     }
@@ -1861,6 +1996,36 @@ mod tests {
             "max_position_embeddings": 4096
         }"#).unwrap();
         assert!(parse_config(&v).is_err());
+    }
+
+    #[test]
+    fn gemma3_text_model_type_alias() {
+        // Standalone Gemma3 text checkpoints: model_type "gemma3_text" must
+        // normalize to GGUF arch "gemma3" (hf-tiny-v2 tiny-random fixture).
+        let v: Json = crate::json::parse(r#"{
+            "model_type": "gemma3_text", "hidden_size": 32, "intermediate_size": 32,
+            "num_hidden_layers": 2, "num_attention_heads": 2, "num_key_value_heads": 2,
+            "head_dim": 16, "max_position_embeddings": 512, "vocab_size": 100,
+            "layer_types": ["full_attention", "sliding_attention"],
+            "rope_parameters": {"full_attention": {"rope_theta": 1000000.0},
+                                "sliding_attention": {"rope_theta": 10000.0}}
+        }"#).unwrap();
+        let p = parse_config(&v).unwrap();
+        assert_eq!(p.arch, "gemma3");
+        assert_eq!(p.sliding_pattern.as_deref(), Some([0, 1].as_slice()));
+        assert!(p.norm_shift);
+    }
+
+    #[test]
+    fn post_processor_add_bos_detection() {
+        let v: Json = crate::json::parse(r#"{"type":"TemplateProcessing","single":[{"SpecialToken":{"id":"<bos>"}},{"Sequence":{"id":"A"}}]}"#).unwrap();
+        let mut a = None;
+        post_processor_add_bos(&v, &mut a);
+        assert_eq!(a, Some(true));
+        let v: Json = crate::json::parse(r#"{"type":"ByteLevel"}"#).unwrap();
+        let mut a = None;
+        post_processor_add_bos(&v, &mut a);
+        assert_eq!(a, Some(false));
     }
 
     #[test]
