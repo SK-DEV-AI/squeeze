@@ -72,6 +72,14 @@ models only for subagents.
   original work (context is an asset — tell it what changed, let it
   re-read); fresh sessions only for unrelated work, briefed with this
   charter + gotcha ledger pointer (efficiently, not exhaustively).
+- **READ ALL DOCS FIRST — mandatory, every launch and every resume
+  (user order 2026-12-26).** EVERY subagent brief AND every follow-up /
+  resume message MUST instruct the agent to read the full project docs
+  before doing any work: this CODEMAP file whole, STATUS.md whole,
+  README.md whole, plus every spec/report/doc the task touches (whole
+  files, not excerpts — grep+skim is not reading). The coordinator checks
+  the lane actually read them (its report should cite doc sections); a
+  lane that starts coding before reading gets stopped and sent back.
 
 Re-entry order: **this file → STATUS.md (audit) → README.md (milestone log)** →
 the specific source file(s) whole. Landscape/research: `../REPORT.md`,
