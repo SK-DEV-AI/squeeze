@@ -1,9 +1,17 @@
 //! HuggingFace safetensors → GGUF converter (`squeeze convert`).
 //!
-//! Scope v1: architectures `llama`, `qwen2`, `qwen3`, `gemma2`, `gemma3`
-//! (dense text-only, from `config.json` `model_type`; gemma3 multimodal
+//! Scope v1: architectures `llama`, `qwen2`, `qwen3`, `gemma2`, `gemma3`,
+//! `qwen3moe` (dense text-only, from `config.json` `model_type`; gemma3 multimodal
 //! checkpoints contribute their `text_config` + `model.language_model.*`
-//! tensors, vision tensors are skipped); dtypes F32/F16/BF16 passed through to ggml
+//! tensors, vision tensors are skipped). Qwen3-MoE expert tensors are
+//! accepted in both HF forms — stacked `mlp.experts.gate_up_proj` /
+//! `mlp.experts.down_proj` parameters (current transformers) and
+//! per-expert `mlp.experts.{e}.gate_proj/up_proj/down_proj` ModuleList
+//! weights (older checkpoints) — and stacked into the GGUF
+//! `ffn_gate_exps`/`ffn_up_exps`/`ffn_down_exps` layout the runtime
+//! consumes (dims [embd, ff_exp, n_expert] etc., per llama-arch tensor
+//! table + vendored conversion `Qwen2MoeModel.modify_tensors` gate/up
+//! split); dtypes F32/F16/BF16 passed through to ggml
 //! types 0/1/30 with tensor bytes copied as-is and dims reversed into ggml
 //! order (ggml `dims[0]` = safetensors last dim = contiguous) — with one
 //! llama.cpp-mandated exception: 1-D tensors (norms, biases) are written as
@@ -364,6 +372,15 @@ struct ArchParams {
     /// Fold +1 into every norm weight at conversion (Gemma RMSNorm semantics:
     /// HF computes x * (1 + w); GGUF/squeeze runtime stores w' = w + 1).
     norm_shift: bool,
+    /// Explicit `head_dim` in config.json (qwen3moe: 128 != hidden/heads).
+    head_dim_explicit: bool,
+    // MoE (qwen3moe) fields; None/0 on dense archs.
+    num_experts: Option<u64>,
+    num_experts_per_tok: Option<u64>,
+    moe_intermediate_size: Option<u64>,
+    shared_expert_intermediate_size: Option<u64>,
+    /// GGUF `expert_gating_func` U32 enum (1 softmax, 2 sigmoid, 4 sqrt_softplus).
+    expert_gating_func: Option<u32>,
 }
 
 fn is_gemma_arch(arch: &str) -> bool {
@@ -375,11 +392,18 @@ fn parse_config(cfg: &Json) -> Result<ArchParams> {
         .ok_or("config.json: missing model_type")?.to_string();
     // Standalone Gemma3 text checkpoints carry model_type "gemma3_text"
     // (transformers >= 5.x Gemma3TextConfig); GGUF arch stays "gemma3".
-    let arch = if arch_raw == "gemma3_text" { "gemma3".to_string() } else { arch_raw };
-    if !matches!(arch.as_str(), "llama" | "qwen2" | "qwen3" | "gemma2" | "gemma3") {
+    // Qwen3-MoE checkpoints carry model_type "qwen3_moe" (verified on
+    // released Qwen/Qwen3-30B-A3B config.json); GGUF arch is "qwen3moe".
+    let arch = match arch_raw.as_str() {
+        "gemma3_text" => "gemma3".to_string(),
+        "qwen3_moe" => "qwen3moe".to_string(),
+        _ => arch_raw,
+    };
+    if !matches!(arch.as_str(), "llama" | "qwen2" | "qwen3" | "gemma2" | "gemma3" | "qwen3moe") {
         return Err(format!(
-            "unsupported arch {arch:?}: squeeze convert v1 supports llama, qwen2, qwen3, gemma2, gemma3"));
+            "unsupported arch {arch:?}: squeeze convert v1 supports llama, qwen2, qwen3, qwen3moe, gemma2, gemma3"));
     }
+    let moe = arch == "qwen3moe";
     let gemma = is_gemma_arch(&arch);
     // Gemma3 multimodal checkpoints nest the text config (llama.cpp base.py
     // merges text_config over the root): text_config fields win.
@@ -399,9 +423,14 @@ fn parse_config(cfg: &Json) -> Result<ArchParams> {
     // Gemma-family checkpoints carry an explicit head_dim that may differ
     // from hidden/heads (written as attention.key_length; the squeeze
     // runtime honours the override). Other archs must agree with derived.
+    let head_dim_explicit = eff_u64(&["head_dim"]).is_some();
     let head_dim = match eff_u64(&["head_dim"]) {
         Some(hd) => {
-            if hd != derived_hd && !gemma {
+            // Explicit head_dim honoured for gemma and qwen3moe (released
+            // Qwen3-30B-A3B: head_dim 128 vs hidden/heads 64; written as
+            // attention.key_length, which the runtime honours). Other
+            // archs must agree with derived.
+            if hd != derived_hd && !gemma && !moe {
                 return Err(format!(
                     "config.json head_dim {hd} != hidden_size/num_attention_heads ({derived_hd}): \
                      squeeze derives head_dim from embedding/heads for non-gemma archs"));
@@ -419,7 +448,7 @@ fn parse_config(cfg: &Json) -> Result<ArchParams> {
     let rms_eps = eff_f64(&["rms_norm_eps", "norm_eps"])
         .unwrap_or(if arch == "llama" { 1e-5 } else { 1e-6 });
     let rope = rope_cfg(cfg);
-    let rope_theta = rope.theta.unwrap_or(if arch == "qwen3" || arch == "gemma3" { 1_000_000.0 } else { 10_000.0 });
+    let rope_theta = rope.theta.unwrap_or(if arch == "qwen3" || arch == "qwen3moe" || arch == "gemma3" { 1_000_000.0 } else { 10_000.0 });
     // Sliding window: gated on use_sliding_window (HF configs carry a window
     // value even when disabled) or on an explicit layer_types list. Gemma2
     // always slides (alternating); Gemma3 slides unless pattern == 1
@@ -475,6 +504,47 @@ fn parse_config(cfg: &Json) -> Result<ArchParams> {
         }
         _ => (attn_logit_softcapping, final_logit_softcapping),
     };
+    // MoE fields (qwen3moe): num_experts (+num_local_experts alias per HF
+    // attribute_map), num_experts_per_tok, moe_intermediate_size,
+    // shared_expert_intermediate_size. norm_topk_prob must be true: the
+    // GGUF runtime (llama.cpp build_moe_ffn norm_w=true, squeeze alike)
+    // always renormalizes top-k weights, so a false/absent value cannot
+    // be represented faithfully — fail loudly instead of mis-converting.
+    let (num_experts, num_experts_per_tok, moe_intermediate_size,
+         shared_expert_intermediate_size, expert_gating_func) = if moe {
+        let n_exp = eff_u64(&["num_experts", "num_local_experts"])
+            .ok_or("config.json: qwen3moe requires num_experts (or num_local_experts)")?;
+        let n_per = eff_u64(&["num_experts_per_tok", "num_experts_per_token", "top_k_experts"])
+            .ok_or("config.json: qwen3moe requires num_experts_per_tok")?;
+        let moe_ff = eff_u64(&["moe_intermediate_size"])
+            .ok_or("config.json: qwen3moe requires moe_intermediate_size")?;
+        match tc.and_then(|t| t.get("norm_topk_prob")).or_else(|| cfg.get("norm_topk_prob")) {
+            Some(Json::Bool(true)) => {}
+            Some(Json::Bool(false)) => return Err(
+                "config.json norm_topk_prob=false: squeeze/llama.cpp GGUF runtime always \
+                 renormalizes top-k router weights; refusing to mis-convert".into()),
+            _ => return Err(
+                "config.json norm_topk_prob missing: cannot tell whether the checkpoint \
+                 renormalizes top-k weights (GGUF runtime always does)".into()),
+        }
+        // Router scoring function keys mirror llama.cpp base.py find_hparam list.
+        let score = ["score_function", "scoring_func", "score_func", "moe_router_activation",
+                     "moe_router_activation_func", "expert_selection_fn", "router_score_func",
+                     "router_score_function", "scorer", "routing_func"]
+            .iter().find_map(|k| tc.and_then(|t| opt_str(t, &[k])).or_else(|| opt_str(cfg, &[k])));
+        let gating = match score.as_deref() {
+            None => None,
+            Some("softmax") => Some(1),
+            Some("sigmoid") => Some(2),
+            Some("sqrt_softplus") | Some("sqrtsoftplus") => Some(4),
+            Some(other) => return Err(format!(
+                "unsupported MoE router scoring function {other:?} (softmax/sigmoid/sqrt_softplus only)")),
+        };
+        (Some(n_exp), Some(n_per), Some(moe_ff),
+         eff_u64(&["shared_expert_intermediate_size"]), gating)
+    } else {
+        (None, None, None, None, None)
+    };
     Ok(ArchParams {
         arch: arch.clone(),
         context_length,
@@ -494,6 +564,12 @@ fn parse_config(cfg: &Json) -> Result<ArchParams> {
         attn_logit_softcapping,
         final_logit_softcapping,
         norm_shift: gemma,
+        head_dim_explicit,
+        num_experts,
+        num_experts_per_tok,
+        moe_intermediate_size,
+        shared_expert_intermediate_size,
+        expert_gating_func,
     })
 }
 
@@ -551,6 +627,38 @@ fn map_tensor_name(hf: &str, block_count: u64, gemma: bool) -> Result<Option<Str
         return Ok(None);
     };
     Ok(Some(format!("{mapped}{suffix}")))
+}
+
+/// MoE 1:1 mappings (router + shared expert), per llama.cpp
+/// TensorNameMap (FFN_GATE_INP / FFN_*_SHEXP / FFN_GATE_INP_SHEXP).
+/// Stacked/per-expert expert weights are NOT 1:1 — handled by the
+/// expert-plan pass in convert(), not here.
+fn map_moe_tensor_name(hf: &str, block_count: u64) -> Result<Option<String>> {
+    let (base, suffix) = if let Some(b) = hf.strip_suffix(".weight") {
+        (b, ".weight")
+    } else if let Some(b) = hf.strip_suffix(".bias") {
+        (b, ".bias")
+    } else {
+        return Ok(None);
+    };
+    let b = base.strip_prefix("model.").unwrap_or(base);
+    let Some(rest) = b.strip_prefix("layers.") else { return Ok(None) };
+    let (idx_str, sub) = rest.split_once('.')
+        .ok_or_else(|| format!("tensor {hf:?}: malformed layer name"))?;
+    let i: u64 = idx_str.parse()
+        .map_err(|_| format!("tensor {hf:?}: layer index {idx_str:?} is not a number"))?;
+    if i >= block_count {
+        return Err(format!("tensor {hf:?}: layer index {i} >= block_count {block_count}"));
+    }
+    let kind = match sub {
+        "mlp.gate" => "ffn_gate_inp",
+        "mlp.shared_expert.gate_proj" => "ffn_gate_shexp",
+        "mlp.shared_expert.up_proj" => "ffn_up_shexp",
+        "mlp.shared_expert.down_proj" => "ffn_down_shexp",
+        "mlp.shared_expert_gate" => "ffn_gate_inp_shexp",
+        _ => return Ok(None),
+    };
+    Ok(Some(format!("blk.{i}.{kind}{suffix}")))
 }
 
 /// llama.cpp `LlamaModel.permute` row order: for each head, dst rows
@@ -664,7 +772,7 @@ fn detect_pre(tok: &Json, arch: &str) -> Result<String> {
     // No explicit pattern: arch family's canonical pre-tokeniser (llama.cpp
     // llama-vocab families), documented fallback — not a vocab-size guess.
     Ok(match arch {
-        "qwen2" | "qwen3" => "qwen2",
+        "qwen2" | "qwen3" | "qwen3moe" => "qwen2",
         _ => "llama-bpe",
     }.into())
 }
@@ -1311,7 +1419,45 @@ enum TensorData {
             upcast_f32: bool, dtype: String,
             /// Gemma norm fold: write elementwise (x + 1) as f32.
             norm_shift: bool },
+    /// Byte segments (shard, start, end; data-section-relative) written
+    /// sequentially — MoE expert stacking/splitting gathers.
+    Gathered(Vec<(usize, u64, u64)>),
     Generated(Vec<u8>),
+}
+
+/// Byte segments (tensor-relative offsets) for one part of a stacked HF
+/// expert tensor. Gate/up come from `gate_up_proj` shape [E, 2*ff, embd]
+/// (gate = first ff rows per expert — llama.cpp Qwen2MoeModel split,
+/// HF Qwen3MoeExperts chunk(2) agrees); down from `down_proj` shape
+/// [E, embd, ff]. Returns (segments, ff).
+fn stacked_expert_segments(shape: &[u64], dtype: &str, part: u32,
+                           num_experts: u64) -> Result<(Vec<(u64, u64)>, u64)> {
+    let elem = dtype_size(dtype).ok_or_else(|| format!("stacked experts: unknown dtype {dtype}"))?;
+    if part == 2 {
+        if shape.len() != 3 || shape[0] != num_experts {
+            return Err(format!("experts.down_proj: expected shape [num_experts={num_experts}, embd, ff], got {shape:?}"));
+        }
+        let (embd, ff) = (shape[1], shape[2]);
+        let block = embd.checked_mul(ff).and_then(|n| n.checked_mul(elem))
+            .ok_or("experts.down_proj: size overflow")?;
+        let segs = (0..num_experts).map(|e| (e * block, (e + 1) * block)).collect();
+        Ok((segs, ff))
+    } else {
+        if shape.len() != 3 || shape[0] != num_experts || shape[1] % 2 != 0 {
+            return Err(format!("experts.gate_up_proj: expected shape [num_experts={num_experts}, 2*ff, embd], got {shape:?}"));
+        }
+        let (two_ff, embd) = (shape[1], shape[2]);
+        let ff = two_ff / 2;
+        let block = ff.checked_mul(embd).and_then(|n| n.checked_mul(elem))
+            .ok_or("experts.gate_up_proj: size overflow")?;
+        let segs = (0..num_experts)
+            .map(|e| {
+                let base = e * 2 * block + part as u64 * block;
+                (base, base + block)
+            })
+            .collect();
+        Ok((segs, ff))
+    }
 }
 
 struct OutTensor {
@@ -1357,15 +1503,26 @@ pub fn convert(hf_dir: &Path, out_path: &Path) -> Result<Report> {
 
     // HF name -> GGUF name, detecting collisions.
     let gemma = is_gemma_arch(&params.arch);
+    let moe_arch = params.arch == "qwen3moe";
     let mut gguf_of: HashMap<String, String> = HashMap::new(); // gguf -> hf
     for hf in by_hf.keys() {
-        if let Some(g) = map_tensor_name(hf, params.block_count, gemma)? {
+        let mapped = if moe_arch {
+            match map_moe_tensor_name(hf, params.block_count)? {
+                Some(g) => Some(g),
+                None => map_tensor_name(hf, params.block_count, gemma)?,
+            }
+        } else {
+            map_tensor_name(hf, params.block_count, gemma)?
+        };
+        if let Some(g) = mapped {
             if let Some(prev) = gguf_of.insert(g.clone(), hf.clone()) {
                 return Err(format!("tensors {prev:?} and {hf:?} both map to GGUF tensor {g:?}"));
             }
         } else if !(gemma && (hf.contains("vision_tower") || hf.contains("multi_modal_projector")
-            || hf.contains("vision_model"))) {
+            || hf.contains("vision_model")))
+            && !(moe_arch && hf.contains(".mlp.experts.")) {
             // Text-only converter: Gemma3 vision tensors are expected here.
+            // MoE expert tensors are consumed by the expert-plan pass below.
             eprintln!("warning: skipping unmapped tensor {hf}");
         }
     }
@@ -1383,17 +1540,155 @@ pub fn convert(hf_dir: &Path, out_path: &Path) -> Result<Report> {
         params.vocab_size = Some(e.entry.shape[0]);
     }
     if params.feed_forward_length.is_none() {
-        let d = src("blk.0.ffn_down.weight")
-            .ok_or("missing required tensor model.layers.0.mlp.down_proj.weight")?;
-        if d.entry.shape.len() != 2 {
-            return Err(format!("model.layers.0.mlp.down_proj.weight: expected 2-D [hidden, ff], got {:?}", d.entry.shape));
+        if moe_arch {
+            params.feed_forward_length = params.moe_intermediate_size;
+        } else {
+            let d = src("blk.0.ffn_down.weight")
+                .ok_or("missing required tensor model.layers.0.mlp.down_proj.weight")?;
+            if d.entry.shape.len() != 2 {
+                return Err(format!("model.layers.0.mlp.down_proj.weight: expected 2-D [hidden, ff], got {:?}", d.entry.shape));
+            }
+            params.feed_forward_length = Some(d.entry.shape[1]);
         }
-        params.feed_forward_length = Some(d.entry.shape[1]);
     }
     let ff = params.feed_forward_length.unwrap();
     let embd = params.embedding_length;
     let hd = params.head_dim;
     let vocab = params.vocab_size.unwrap();
+
+    // ---- MoE expert plan (qwen3moe): stacked gate_up/down parameters or
+    // per-expert ModuleList weights -> stacked GGUF expert tensors.
+    // Presence is per layer: a layer with neither form falls back to a
+    // dense FFN triple (HF mlp_only_layers / decoder_sparse_step > 1).
+    let mut layer_is_moe: Vec<bool> = vec![false; params.block_count as usize];
+    let mut expert_tensors: Vec<OutTensor> = Vec::new();
+    let mut moe_ff_detected: Option<u64> = None;
+    let mut shared_ff_detected: Option<u64> = None;
+    if moe_arch {
+        let n_exp = params.num_experts.unwrap_or(0);
+        let moe_ff_cfg = params.moe_intermediate_size.unwrap_or(0);
+        if n_exp == 0 {
+            return Err("qwen3moe: num_experts is 0".into());
+        }
+        for i in 0..params.block_count as usize {
+            let pfx = format!("model.layers.{i}.mlp.experts");
+            // HF stacked experts are bare nn.Parameters (no .weight suffix
+            // in safetensors); accept both spellings.
+            let gu_name = format!("{pfx}.gate_up_proj.weight");
+            let dn_name = format!("{pfx}.down_proj.weight");
+            let gu = by_hf.get(&gu_name).or_else(|| by_hf.get(&format!("{pfx}.gate_up_proj")));
+            let dn = by_hf.get(&dn_name).or_else(|| by_hf.get(&format!("{pfx}.down_proj")));
+            let mut segs_gate: Vec<(usize, u64, u64)> = Vec::new();
+            let mut segs_up: Vec<(usize, u64, u64)> = Vec::new();
+            let mut segs_down: Vec<(usize, u64, u64)> = Vec::new();
+            let mut dtype_gu = String::new();
+            let mut dtype_dn = String::new();
+            let mut ff_layer: u64 = 0;
+            if gu.is_some() || dn.is_some() {
+                let gu = gu.ok_or_else(|| format!("layer {i}: {dn_name} present but {gu_name} missing"))?;
+                let dn = dn.ok_or_else(|| format!("layer {i}: {gu_name} present but {dn_name} missing"))?;
+                if gu.entry.shape.get(2) != Some(&embd) {
+                    return Err(format!("layer {i} {gu_name}: expected shape [num_experts, 2*ff, embd={embd}], got {:?}", gu.entry.shape));
+                }
+                if dn.entry.shape.get(1) != Some(&embd) {
+                    return Err(format!("layer {i} {dn_name}: expected shape [num_experts, embd={embd}, ff], got {:?}", dn.entry.shape));
+                }
+                let (gsegs, ff) = stacked_expert_segments(&gu.entry.shape, &gu.entry.dtype, 0, n_exp)
+                    .map_err(|e| format!("layer {i} {gu_name}: {e}"))?;
+                let (usegs, _) = stacked_expert_segments(&gu.entry.shape, &gu.entry.dtype, 1, n_exp)
+                    .map_err(|e| format!("layer {i} {gu_name}: {e}"))?;
+                let (dsegs, ffd) = stacked_expert_segments(&dn.entry.shape, &dn.entry.dtype, 2, n_exp)
+                    .map_err(|e| format!("layer {i} {dn_name}: {e}"))?;
+                if ff != ffd {
+                    return Err(format!("layer {i}: gate_up ff {ff} != down ff {ffd}"));
+                }
+                ff_layer = ff;
+                dtype_gu = gu.entry.dtype.clone();
+                dtype_dn = dn.entry.dtype.clone();
+                segs_gate = gsegs.iter().map(|&(a, b)| (gu.shard, gu.entry.start + a, gu.entry.start + b)).collect();
+                segs_up = usegs.iter().map(|&(a, b)| (gu.shard, gu.entry.start + a, gu.entry.start + b)).collect();
+                segs_down = dsegs.iter().map(|&(a, b)| (dn.shard, dn.entry.start + a, dn.entry.start + b)).collect();
+            } else if by_hf.contains_key(&format!("{pfx}.0.gate_proj.weight")) {
+                for e in 0..n_exp {
+                    let gn = format!("{pfx}.{e}.gate_proj.weight");
+                    let un = format!("{pfx}.{e}.up_proj.weight");
+                    let dn2 = format!("{pfx}.{e}.down_proj.weight");
+                    let g = by_hf.get(&gn).ok_or_else(|| format!("missing per-expert tensor {gn} (num_experts={n_exp})"))?;
+                    let u = by_hf.get(&un).ok_or_else(|| format!("missing per-expert tensor {un}"))?;
+                    let d = by_hf.get(&dn2).ok_or_else(|| format!("missing per-expert tensor {dn2}"))?;
+                    if g.entry.shape.len() != 2 || g.entry.shape[1] != embd {
+                        return Err(format!("{gn}: expected shape [ff, embd={embd}], got {:?}", g.entry.shape));
+                    }
+                    if u.entry.shape != g.entry.shape {
+                        return Err(format!("{un}: shape {:?} != gate shape {:?}", u.entry.shape, g.entry.shape));
+                    }
+                    if d.entry.shape.len() != 2 || d.entry.shape != vec![embd, g.entry.shape[0]] {
+                        return Err(format!("{dn2}: expected shape [embd={embd}, ff={}], got {:?}", g.entry.shape[0], d.entry.shape));
+                    }
+                    if e == 0 {
+                        ff_layer = g.entry.shape[0];
+                        dtype_gu = g.entry.dtype.clone();
+                        dtype_dn = d.entry.dtype.clone();
+                    }
+                    if g.entry.shape[0] != ff_layer {
+                        return Err(format!("layer {i} expert {e}: ff {} != {ff_layer} (uniform expert size required)", g.entry.shape[0]));
+                    }
+                    segs_gate.push((g.shard, g.entry.start, g.entry.end));
+                    segs_up.push((u.shard, u.entry.start, u.entry.end));
+                    segs_down.push((d.shard, d.entry.start, d.entry.end));
+                }
+            } else if src(&format!("blk.{i}.ffn_gate.weight")).is_some() {
+                continue; // dense layer (mlp_only_layers / sparse step)
+            } else {
+                return Err(format!(
+                    "layer {i}: no MoE experts ({gu_name} or per-expert {pfx}.{{e}}.*.weight) and no dense FFN triple"));
+            }
+            layer_is_moe[i] = true;
+            if moe_ff_cfg > 0 && ff_layer != moe_ff_cfg {
+                return Err(format!("layer {i}: expert ff {ff_layer} != moe_intermediate_size {moe_ff_cfg}"));
+            }
+            match moe_ff_detected {
+                None => moe_ff_detected = Some(ff_layer),
+                Some(prev) if prev != ff_layer => {
+                    return Err(format!("layer {i}: ff_exp {ff_layer} != {prev} from earlier layers (uniform required in v1)"));
+                }
+                _ => {}
+            }
+            let mk = |name: String, dims: Vec<u64>, dtype: &str,
+                      segs: Vec<(usize, u64, u64)>| -> Result<OutTensor> {
+                let ty = ggml_type(dtype, &name)?;
+                let size_bytes: u64 = segs.iter().map(|(_, a, b)| b - a).sum();
+                Ok(OutTensor { name, dims_ggml: dims, ty, data: TensorData::Gathered(segs), size_bytes })
+            };
+            expert_tensors.push(mk(format!("blk.{i}.ffn_gate_exps.weight"),
+                vec![embd, ff_layer, n_exp], &dtype_gu, segs_gate)?);
+            expert_tensors.push(mk(format!("blk.{i}.ffn_up_exps.weight"),
+                vec![embd, ff_layer, n_exp], &dtype_gu, segs_up)?);
+            expert_tensors.push(mk(format!("blk.{i}.ffn_down_exps.weight"),
+                vec![ff_layer, embd, n_exp], &dtype_dn, segs_down)?);
+        }
+        // Shared-expert width from tensors (any layer) for metadata.
+        for i in 0..params.block_count as usize {
+            if let Some(s) = src(&format!("blk.{i}.ffn_gate_shexp.weight")) {
+                // HF shape [shared_ff, embd]; GGUF dims reversed to [embd, shared_ff].
+                if s.entry.shape.len() != 2 || s.entry.shape[1] != embd {
+                    return Err(format!("blk.{i}.ffn_gate_shexp.weight: expected HF shape [shared_ff, embd={embd}], got {:?}", s.entry.shape));
+                }
+                match shared_ff_detected {
+                    None => shared_ff_detected = Some(s.entry.shape[0]),
+                    Some(prev) if prev != s.entry.shape[0] => {
+                        return Err(format!("layer {i}: shared_ff {} != {prev} (uniform required in v1)", s.entry.shape[0]));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if let (Some(want), Some(got)) = (params.shared_expert_intermediate_size, shared_ff_detected) {
+            if want != got {
+                return Err(format!("shared_expert_intermediate_size {want} != tensor shared_ff {got}"));
+            }
+        }
+    }
 
     // Validate required tensors + shapes against config.
     let mut required: Vec<String> = vec![
@@ -1401,9 +1696,21 @@ pub fn convert(hf_dir: &Path, out_path: &Path) -> Result<Report> {
     ];
     for i in 0..params.block_count {
         for k in ["attn_norm.weight", "attn_q.weight", "attn_k.weight", "attn_v.weight",
-                  "attn_output.weight", "ffn_norm.weight", "ffn_gate.weight",
-                  "ffn_up.weight", "ffn_down.weight"] {
+                  "attn_output.weight", "ffn_norm.weight"] {
             required.push(format!("blk.{i}.{k}"));
+        }
+        if moe_arch {
+            if layer_is_moe[i as usize] {
+                required.push(format!("blk.{i}.ffn_gate_inp.weight"));
+            } else {
+                for k in ["ffn_gate.weight", "ffn_up.weight", "ffn_down.weight"] {
+                    required.push(format!("blk.{i}.{k}"));
+                }
+            }
+        } else {
+            for k in ["ffn_gate.weight", "ffn_up.weight", "ffn_down.weight"] {
+                required.push(format!("blk.{i}.{k}"));
+            }
         }
         if gemma {
             // Gemma sandwich norms are mandatory (runtime rejects layers
@@ -1450,9 +1757,23 @@ pub fn convert(hf_dir: &Path, out_path: &Path) -> Result<Report> {
         // [embd, heads*hd]: == [embd, embd] except Gemma explicit head_dim.
         check(&format!("{p}.attn_output.weight"), &[embd, q_rows])?;
         check(&format!("{p}.ffn_norm.weight"), &[embd])?;
-        check(&format!("{p}.ffn_gate.weight"), &[ff, embd])?;
-        check(&format!("{p}.ffn_up.weight"), &[ff, embd])?;
-        check(&format!("{p}.ffn_down.weight"), &[embd, ff])?;
+        if moe_arch && layer_is_moe[i as usize] {
+            // Expert tensor shapes validated in the expert-plan pass.
+            check(&format!("{p}.ffn_gate_inp.weight"), &[params.num_experts.unwrap(), embd])?;
+        } else if moe_arch {
+            // Dense layer in a MoE checkpoint: ff from its own tensors.
+            let gs = src(&format!("{p}.ffn_gate.weight")).unwrap().entry.shape.clone();
+            if gs.len() != 2 || gs[1] != embd {
+                return Err(format!("{p}.ffn_gate.weight: expected [ff, embd={embd}], got {gs:?}"));
+            }
+            let ffi = gs[0];
+            check(&format!("{p}.ffn_up.weight"), &[ffi, embd])?;
+            check(&format!("{p}.ffn_down.weight"), &[embd, ffi])?;
+        } else {
+            check(&format!("{p}.ffn_gate.weight"), &[ff, embd])?;
+            check(&format!("{p}.ffn_up.weight"), &[ff, embd])?;
+            check(&format!("{p}.ffn_down.weight"), &[embd, ff])?;
+        }
         if gemma {
             check(&format!("{p}.post_attention_norm.weight"), &[embd])?;
             check(&format!("{p}.post_ffw_norm.weight"), &[embd])?;
@@ -1513,12 +1834,25 @@ pub fn convert(hf_dir: &Path, out_path: &Path) -> Result<Report> {
     if let Some(t) = params.rope.swa_theta {
         meta.push((get("rope.freq_base_swa"), Meta::F32(t as f32)));
     }
-    if gemma {
+    if gemma || (moe_arch && params.head_dim_explicit) {
         // llama.cpp writes explicit key/value lengths for the Gemma family;
         // the runtime's head_dim_override needs them when head_dim was
-        // carried explicitly in config (e.g. 256 with hidden/heads = 288).
+        // carried explicitly in config (e.g. Gemma 256 vs 288 derived,
+        // Qwen3-MoE 128 vs 64 on the 30B-A3B checkpoint).
         meta.push((get("attention.key_length"), Meta::U32(hd as u32)));
         meta.push((get("attention.value_length"), Meta::U32(hd as u32)));
+    }
+    if moe_arch {
+        meta.push((get("expert_count"), Meta::U32(params.num_experts.unwrap() as u32)));
+        meta.push((get("expert_used_count"), Meta::U32(params.num_experts_per_tok.unwrap() as u32)));
+        meta.push((get("expert_feed_forward_length"), Meta::U32(moe_ff_detected.unwrap_or(params.moe_intermediate_size.unwrap()) as u32)));
+        if shared_ff_detected.is_some() {
+            meta.push((get("expert_shared_count"), Meta::U32(1)));
+            meta.push((get("expert_shared_feed_forward_length"), Meta::U32(shared_ff_detected.unwrap() as u32)));
+        }
+        if let Some(g) = params.expert_gating_func {
+            meta.push((get("expert_gating_func"), Meta::U32(g)));
+        }
     }
     if let Some(sc) = params.attn_logit_softcapping {
         meta.push((get("attn_logit_softcapping"), Meta::F32(sc as f32)));
@@ -1613,6 +1947,12 @@ pub fn convert(hf_dir: &Path, out_path: &Path) -> Result<Report> {
             order.push(format!("{p}.post_attention_norm.weight"));
             order.push(format!("{p}.post_ffw_norm.weight"));
         }
+        if moe_arch {
+            for k in ["ffn_gate_inp.weight", "ffn_gate_inp.bias", "ffn_gate_shexp.weight",
+                      "ffn_up_shexp.weight", "ffn_down_shexp.weight", "ffn_gate_inp_shexp.weight"] {
+                order.push(format!("{p}.{k}"));
+            }
+        }
     }
     let is_llama = params.arch == "llama";
     let mut out_tensors: Vec<OutTensor> = Vec::new();
@@ -1651,6 +1991,8 @@ pub fn convert(hf_dir: &Path, out_path: &Path) -> Result<Report> {
             size_bytes,
         });
     }
+    // Stacked expert tensors (built by the expert-plan pass).
+    out_tensors.extend(expert_tensors);
     if gen_rope_freqs {
         let bytes = llama3_rope_freqs(&params.rope, params.rope_theta, hd)?;
         out_tensors.push(OutTensor {
@@ -1743,6 +2085,14 @@ pub fn convert(hf_dir: &Path, out_path: &Path) -> Result<Report> {
                         let shape = &by_hf[hf_name].entry.shape;
                         write_permuted(&mut w, slice, shape, heads, dtype, *upcast_f32)?;
                     }
+                }
+            }
+            TensorData::Gathered(segs) => {
+                for (shard_i, start, end) in segs {
+                    let shard_ref = &shards[*shard_i];
+                    let a = shard_ref.data_start + *start as usize;
+                    let b = shard_ref.data_start + *end as usize;
+                    put(&mut w, &shard_ref.map[a..b])?;
                 }
             }
             TensorData::Generated(bytes) => put(&mut w, bytes)?,
@@ -2158,6 +2508,77 @@ mod tests {
         let mut m = fld_bytes(1, &[0xff, 0xfe]);
         m.extend(fld_varint(3, 1));
         assert!(parse_sentencepiece(&fld_bytes(1, &m)).is_err());
+    }
+
+    #[test]
+    fn qwen3moe_config_parsing() {
+        // Released Qwen3-30B-A3B shape: model_type qwen3_moe, explicit
+        // head_dim 128 != hidden/heads (64), norm_topk_prob true.
+        let v: Json = crate::json::parse(r#"{
+            "model_type": "qwen3_moe", "hidden_size": 2048, "intermediate_size": 6144,
+            "num_hidden_layers": 2, "num_attention_heads": 32, "num_key_value_heads": 4,
+            "head_dim": 128, "max_position_embeddings": 40960, "rms_norm_eps": 1e-6,
+            "rope_theta": 1000000.0, "vocab_size": 151936,
+            "num_experts": 128, "num_experts_per_tok": 8,
+            "moe_intermediate_size": 768, "norm_topk_prob": true
+        }"#).unwrap();
+        let p = parse_config(&v).unwrap();
+        assert_eq!(p.arch, "qwen3moe");
+        assert_eq!(p.head_dim, 128);
+        assert!(p.head_dim_explicit);
+        assert_eq!(p.num_experts, Some(128));
+        assert_eq!(p.num_experts_per_tok, Some(8));
+        assert_eq!(p.moe_intermediate_size, Some(768));
+        assert_eq!(p.rope_theta, 1_000_000.0);
+        // norm_topk_prob=false cannot be represented (runtime always renorms).
+        let v2: Json = crate::json::parse(r#"{
+            "model_type": "qwen3_moe", "hidden_size": 64, "intermediate_size": 128,
+            "num_hidden_layers": 1, "num_attention_heads": 4, "max_position_embeddings": 4096,
+            "num_experts": 4, "num_experts_per_tok": 2, "moe_intermediate_size": 32,
+            "norm_topk_prob": false
+        }"#).unwrap();
+        assert!(parse_config(&v2).err().unwrap().contains("norm_topk_prob"));
+        // Unknown scorer rejected loudly.
+        let v3: Json = crate::json::parse(r#"{
+            "model_type": "qwen3_moe", "hidden_size": 64, "intermediate_size": 128,
+            "num_hidden_layers": 1, "num_attention_heads": 4, "max_position_embeddings": 4096,
+            "num_experts": 4, "num_experts_per_tok": 2, "moe_intermediate_size": 32,
+            "norm_topk_prob": true, "scorer": "topk_softmax"
+        }"#).unwrap();
+        assert!(parse_config(&v3).is_err());
+    }
+
+    #[test]
+    fn moe_tensor_name_mapping() {
+        assert_eq!(map_moe_tensor_name("model.layers.1.mlp.gate.weight", 2).unwrap().as_deref(),
+                   Some("blk.1.ffn_gate_inp.weight"));
+        assert_eq!(map_moe_tensor_name("model.layers.0.mlp.shared_expert_gate.weight", 2).unwrap().as_deref(),
+                   Some("blk.0.ffn_gate_inp_shexp.weight"));
+        assert_eq!(map_moe_tensor_name("model.layers.0.mlp.shared_expert.down_proj.weight", 2).unwrap().as_deref(),
+                   Some("blk.0.ffn_down_shexp.weight"));
+        assert_eq!(map_moe_tensor_name("model.layers.0.mlp.experts.gate_up_proj.weight", 2).unwrap(), None);
+        assert!(map_moe_tensor_name("model.layers.5.mlp.gate.weight", 2).is_err());
+    }
+
+    #[test]
+    fn stacked_expert_segments_slicing() {
+        // gate_up [E=3, 2*ff=4, embd=2] F32: per-expert block = 4 elems*4B = 16B;
+        // gate segs at e*32, up at e*32+16.
+        let shape = [3u64, 4, 2];
+        let (g, ff) = stacked_expert_segments(&shape, "F32", 0, 3).unwrap();
+        assert_eq!(ff, 2);
+        assert_eq!(g, vec![(0, 16), (32, 48), (64, 80)]);
+        let (u, _) = stacked_expert_segments(&shape, "F32", 1, 3).unwrap();
+        assert_eq!(u, vec![(16, 32), (48, 64), (80, 96)]);
+        // down [E=3, embd=2, ff=2]: block 16B sequential.
+        let (d, ff2) = stacked_expert_segments(&[3, 2, 2], "F32", 2, 3).unwrap();
+        assert_eq!(ff2, 2);
+        assert_eq!(d, vec![(0, 16), (16, 32), (32, 48)]);
+        // BF16 elem size halves byte offsets.
+        let (g16, _) = stacked_expert_segments(&shape, "BF16", 0, 3).unwrap();
+        assert_eq!(g16, vec![(0, 8), (16, 24), (32, 40)]);
+        assert!(stacked_expert_segments(&[3, 3, 2], "F32", 0, 3).is_err()); // odd 2*ff
+        assert!(stacked_expert_segments(&[2, 4, 2], "F32", 0, 3).is_err()); // E mismatch
     }
 
     #[test]
