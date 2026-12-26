@@ -2099,4 +2099,31 @@ extern "C" __global__ void f32_axpy_kernel(const float* __restrict__ src, float*
     if (i < n) dst[i] += w * src[i];
 }
 
+// ---- bf16 producer variants (arch transfer of the CudaQwen2 fused path) ----
+// Same math as the f32 kernels; values rounded once via pack_bf16_pair.
+extern "C" __global__ void gelu_mul_bf16_kernel(const float* __restrict__ g, const float* __restrict__ u,
+                                                uint16_t* __restrict__ out, int n) {
+    uint32_t* o2 = (uint32_t*)out;
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n / 2; i += gridDim.x * blockDim.x) {
+        int j = 2 * i;
+        float g0 = g[j], g1 = g[j + 1];
+        float v0 = (0.5f * g0 * (1.0f + erff(g0 * 0.7071067811865476f))) * u[j];
+        float v1 = (0.5f * g1 * (1.0f + erff(g1 * 0.7071067811865476f))) * u[j + 1];
+        o2[i] = pack_bf16_pair(v0, v1);
+    }
+}
+
+// q35 attn *= sigmoid(gate) with f32 sigmoid math, bf16 store (bitwise
+// identical to q35_sigmoid_mul_kernel followed by f32_to_bf16_kernel).
+extern "C" __global__ void q35_sigmoid_mul_bf16_kernel(const float* __restrict__ x, const float* __restrict__ gate,
+                                                       uint16_t* __restrict__ out, int n) {
+    uint32_t* o2 = (uint32_t*)out;
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n / 2; i += gridDim.x * blockDim.x) {
+        int j = 2 * i;
+        float v0 = x[j] * (1.0f / (1.0f + expf(-gate[j])));
+        float v1 = x[j + 1] * (1.0f / (1.0f + expf(-gate[j + 1])));
+        o2[i] = pack_bf16_pair(v0, v1);
+    }
+}
+
 

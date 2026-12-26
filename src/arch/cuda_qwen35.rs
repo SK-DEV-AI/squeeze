@@ -88,6 +88,10 @@ pub struct CudaQwen35 {
     logits: CudaSlice<f32>,
     act_codes: CudaSlice<i8>,
     act_scales: CudaSlice<f32>,
+    // bf16 conversion scratch (convert-inside GEMM fallbacks; mirrors
+    // CudaQwen2's fused bf16-activation prefill staging).
+    act_bf16: CudaSlice<u16>,
+    act_bf16_cap: usize,
     // GPU Q8_0 KV for full-attention layers only (compact slots):
     // [slot][pos][kv_dim] i8 codes + f32 scales [slot][pos][kv_dim/32]
     kv_k_codes: CudaSlice<i8>, kv_k_scales: CudaSlice<f32>,
@@ -186,7 +190,7 @@ impl CudaQwen35 {
         for name in ["gemv_kernel", "copy_dequant_kernel", "rmsnorm_kernel", "add_bias_kernel",
                      "add_inplace_kernel", "silu_mul_kernel", "mul_scalar_kernel", "copy_f32_kernel",
                      "attn_kernel_q8", "attn_batched_kernel_q8", "attn_fa2_kernel_q8_128", "attn_fa2_kernel_q8_256", "attn_kernel_q8s128", "quantize_q8_batched_kernel", "quantize_q8_kernel", "gemv_int8_kernel", "gemv_q6k_int8_kernel",
-                     "rmsnorm_batched_kernel", "gemm_tiled_kernel", "gemm_mma_kernel", "gemm_mma_128x64", "gemm_mma_64x128", "gemm_mma_128x128", "add_bias_batched_kernel", "qknorm_kernel", "gemv_q4k_int8_kernel",
+                     "rmsnorm_batched_kernel", "rmsnorm_batched_bf16_kernel", "silu_mul_bf16_kernel", "q35_sigmoid_mul_bf16_kernel", "f32_to_bf16_kernel", "gemm_mma_bf16x_64x128", "gemm_tiled_kernel", "gemm_mma_kernel", "gemm_mma_128x64", "gemm_mma_64x128", "gemm_mma_128x128", "add_bias_batched_kernel", "qknorm_kernel", "gemv_q4k_int8_kernel",
                      "copy_rows_dequant_kernel",
                      "q35_conv_kernel", "q35_beta_alpha_kernel", "q35_l2norm_kernel", "q35_scan_kernel", "q35_scan2_dk128_kernel", "q35_scan2_dk16_kernel",
                      "q35_gated_norm_kernel", "q35_qgate_split_kernel", "q35_sigmoid_mul_kernel",
@@ -342,6 +346,8 @@ impl CudaQwen35 {
             logits: alloc(vocab)?,
             act_codes: alloc_stream.alloc_zeros::<i8>(8192).map_err(|e| e.to_string())?,
             act_scales: alloc(256)?,
+            act_bf16: alloc_stream.alloc_zeros::<u16>(0).map_err(|e| e.to_string())?,
+            act_bf16_cap: 0,
             kv_k_codes: alloc_stream.alloc_zeros::<i8>(n_full * kv_cap * kv_dim).map_err(|e| e.to_string())?,
             kv_k_scales: alloc(n_full * kv_cap * (kv_dim / 32))?,
             kv_v_codes: alloc_stream.alloc_zeros::<i8>(n_full * kv_cap * kv_dim).map_err(|e| e.to_string())?,
@@ -530,13 +536,52 @@ impl CudaQwen35 {
                 [src, &self.tensors_dev[ti], &ty, dst, &ni, &eps]);
         Ok(())
     }
-    fn gemm_batched(&self, ti: usize, x: &CudaSlice<f32>, y: &CudaSlice<f32>,
+    /// bf16-activation cp.async GEMM gate — same semantics as CudaQwen2
+    /// (default ON, SQUEEZE_MMA_BF16ACT=0 disables, SQUEEZE_NO_MMA wins).
+    /// Duplicated per arch module (no shared Rust helper location is owned
+    /// by the CUDA arch files; keep the predicate textually identical).
+    fn bf16act_enabled(&self) -> bool {
+        std::env::var_os("SQUEEZE_NO_MMA").is_none()
+            && std::env::var("SQUEEZE_MMA_BF16ACT")
+                .map(|v| v != "0").unwrap_or(true)
+    }
+    /// GEMM with pre-converted bf16 activations (producer-fused path).
+    fn gemm_batched_bf16(&self, ti: usize, xb: &CudaSlice<u16>, y: &CudaSlice<f32>,
+                         rows: usize, cols: usize, t_count: usize) -> Res<()> {
+        let ty = self.ty_of(ti) as i32;
+        let row_bytes = self.row_bytes(ti, cols) as i32;
+        let (rows_i, cols_i, t_i) = (rows as i32, cols as i32, t_count as i32);
+        let grid = (((rows as u32) + 63) / 64, ((t_count as u32) + 127) / 128, 1);
+        launch!(self, "gemm_mma_bf16x_64x128", grid, BLOCK, 0,
+                [&self.tensors_dev[ti], xb, y, &rows_i, &cols_i, &ty, &row_bytes, &t_i]);
+        Ok(())
+    }
+    fn gemm_batched(&mut self, ti: usize, x: &CudaSlice<f32>, y: &CudaSlice<f32>,
                     rows: usize, cols: usize, t_count: usize) -> Res<()> {
         if cols % 32 != 0 { return Err("gemm_batched: cols%32!=0".into()); }
         let ty = self.ty_of(ti) as i32;
         let row_bytes = self.row_bytes(ti, cols) as i32;
         let (rows_i, cols_i, t_i) = (rows as i32, cols as i32, t_count as i32);
         if cols % 32 == 0 && std::env::var_os("SQUEEZE_NO_MMA").is_none() {
+            // bf16act convert-inside fallback for f32 inputs no producer
+            // fusion covers (GDN gated-norm out, lm head all-logits).
+            if self.bf16act_enabled() {
+                let n = t_count * cols;
+                if n > self.act_bf16_cap {
+                    self.stream.synchronize().map_err(|e| e.to_string())?;
+                    self.act_bf16 = unsafe { self.stream.alloc::<u16>(n) }.map_err(|e| e.to_string())?;
+                    self.act_bf16_cap = n;
+                }
+                let n_i = n as i32;
+                let n4 = (n / 4) as u32;
+                let cgrid = (((n4 + BLOCK - 1) / BLOCK).min(2048), 1, 1);
+                launch!(self, "f32_to_bf16_kernel", cgrid, BLOCK, 0,
+                        [x, &self.act_bf16, &n_i]);
+                let grid = (((rows as u32) + 63) / 64, ((t_count as u32) + 127) / 128, 1);
+                launch!(self, "gemm_mma_bf16x_64x128", grid, BLOCK, 0,
+                        [&self.tensors_dev[ti], &self.act_bf16, y, &rows_i, &cols_i, &ty, &row_bytes, &t_i]);
+                return Ok(());
+            }
             let (name, bm, bn): (&str, u32, u32) = match std::env::var("SQUEEZE_MMA_CFG").ok().as_deref() {
                 Some("128x64") => ("gemm_mma_128x64", 128, 64),
                 Some("64x128") => ("gemm_mma_64x128", 64, 128),
@@ -1166,7 +1211,8 @@ impl CudaQwen35 {
         let eps = self.cfg.norm_rms_eps as f32;
         let (hk, hv) = (self.hk, self.hv);
         let (key_dim, value_dim, conv_dim) = (self.key_dim, self.value_dim, self.conv_dim);
-        let alloc = |n: usize| self.stream.alloc_zeros::<f32>(n).map_err(|e| e.to_string());
+        let alloc_stream = self.stream.clone();
+        let alloc = |n: usize| alloc_stream.alloc_zeros::<f32>(n).map_err(|e| e.to_string());
         let mut xbuf = alloc(t_count * embd)?;
         let mut hbuf = alloc(t_count * embd)?;
         let mut tmpbuf = alloc(t_count * embd)?;
@@ -1187,6 +1233,15 @@ impl CudaQwen35 {
         let mut zbuf = alloc(t_count * value_dim)?;
         let mut postbuf = alloc(t_count * conv_dim)?;
         let mut obuf = alloc(t_count * value_dim)?;
+        // Producer-fused bf16 activations (transferred from CudaQwen2):
+        // norms/silu/gated-attn write bf16 directly. GDN gated-norm output
+        // (gt.out input) and the final norm stay f32 (convert-inside GEMM /
+        // MTP catch-up reads hbuf rows).
+        let bf16act = self.bf16act_enabled();
+        let alloc16 = |n: usize| alloc_stream.alloc_zeros::<u16>(n).map_err(|e| e.to_string());
+        let mut hbf16 = if bf16act { alloc16(t_count * embd)? } else { alloc16(0)? };
+        let mut abf16 = if bf16act { alloc16(t_count * q_dim)? } else { alloc16(0)? };
+        let mut mbf16 = if bf16act { alloc16(t_count * ff)? } else { alloc16(0)? };
         // embedding rows
         {
             let ty = self.ty_of(self.tok_embd) as i32;
@@ -1208,13 +1263,24 @@ impl CudaQwen35 {
             {
                 let ty = self.ty_of(l.attn_norm) as i32;
                 let ni = embd as i32;
-                launch!(self, "rmsnorm_batched_kernel", (t_count as u32, 1, 1), BLOCK, 0,
-                        [&xbuf, &self.tensors_dev[l.attn_norm], &ty, &mut hbuf, &ni, &eps, &ni]);
+                if bf16act {
+                    launch!(self, "rmsnorm_batched_bf16_kernel", (t_count as u32, 1, 1), BLOCK, 0,
+                            [&xbuf, &self.tensors_dev[l.attn_norm], &ty, &mut hbf16, &ni, &eps, &ni]);
+                } else {
+                    launch!(self, "rmsnorm_batched_kernel", (t_count as u32, 1, 1), BLOCK, 0,
+                            [&xbuf, &self.tensors_dev[l.attn_norm], &ty, &mut hbuf, &ni, &eps, &ni]);
+                }
             }
             if let Some(f) = l.full {
-                self.gemm_batched(f.attn_q, &hbuf, &qgbuf, 2 * q_dim, embd, t_count)?;
-                self.gemm_batched(f.attn_k, &hbuf, &kbuf, kv_dim, embd, t_count)?;
-                self.gemm_batched(f.attn_v, &hbuf, &vbuf, kv_dim, embd, t_count)?;
+                if bf16act {
+                    self.gemm_batched_bf16(f.attn_q, &hbf16, &qgbuf, 2 * q_dim, embd, t_count)?;
+                    self.gemm_batched_bf16(f.attn_k, &hbf16, &kbuf, kv_dim, embd, t_count)?;
+                    self.gemm_batched_bf16(f.attn_v, &hbf16, &vbuf, kv_dim, embd, t_count)?;
+                } else {
+                    self.gemm_batched(f.attn_q, &hbuf, &qgbuf, 2 * q_dim, embd, t_count)?;
+                    self.gemm_batched(f.attn_k, &hbuf, &kbuf, kv_dim, embd, t_count)?;
+                    self.gemm_batched(f.attn_v, &hbuf, &vbuf, kv_dim, embd, t_count)?;
+                }
                 {
                     let (hd_i, qd_i) = (hd as i32, q_dim as i32);
                     let n = (t_count * q_dim) as i32;
@@ -1275,13 +1341,21 @@ impl CudaQwen35 {
                                 [&qbuf, &kk, &ks, &vv, &vs, &mut abuf, &pos_i, &hd_i, &group, &kvd_i, &cap_i, &scale, &qd_i, &swin, &softcap0]);
                     }
                 }
-                {
+                if bf16act {
+                    // sigmoid in f32, bf16 store: identical to classic
+                    // sigmoid_mul followed by the convert-inside GEMM.
+                    let n = (t_count * q_dim) as i32;
+                    let grid = ((((t_count * q_dim) / 2) as u32) + BLOCK - 1) / BLOCK;
+                    launch!(self, "q35_sigmoid_mul_bf16_kernel", (grid, 1, 1), BLOCK, 0,
+                            [&abuf, &gatebuf, &mut abf16, &n]);
+                    self.gemm_batched_bf16(f.attn_out, &abf16, &tmpbuf, embd, q_dim, t_count)?;
+                } else {
                     let n = (t_count * q_dim) as i32;
                     let grid = (((t_count * q_dim) as u32) + BLOCK - 1) / BLOCK;
                     launch!(self, "q35_sigmoid_mul_kernel", (grid, 1, 1), BLOCK, 0,
                             [&mut abuf, &gatebuf, &n]);
+                    self.gemm_batched(f.attn_out, &abuf, &tmpbuf, embd, q_dim, t_count)?;
                 }
-                self.gemm_batched(f.attn_out, &abuf, &tmpbuf, embd, q_dim, t_count)?;
                 self.add_inplace(&xbuf, &tmpbuf, t_count * embd)?;
                 if li < 6 && std::env::var_os("SQUEEZE_DEBUG_LOGITS").is_some() {
                     let v = self.stream.clone_dtoh(&xbuf.slice(0..4)).map_err(|e| e.to_string())?;
@@ -1290,21 +1364,39 @@ impl CudaQwen35 {
             } else if let Some(gt) = l.gdn {
                 let slot = self.gdn_slot_of_layer[li].unwrap();
                 let fused = gt.qkvz.is_some();
-                if let Some(ti) = gt.qkvz {
+                if bf16act {
+                    if let Some(ti) = gt.qkvz {
+                        self.gemm_batched_bf16(ti, &hbf16, &qkvzbuf, 2 * key_dim + 2 * value_dim, embd, t_count)?;
+                    } else {
+                        self.gemm_batched_bf16(gt.qkv.unwrap(), &hbf16, &gdnubuf, conv_dim, embd, t_count)?;
+                        self.gemm_batched_bf16(gt.gate_z.unwrap(), &hbf16, &zbuf, value_dim, embd, t_count)?;
+                    }
+                    if let Some(ti) = gt.beta_alpha {
+                        self.gemm_batched_bf16(ti, &hbf16, &babuf, 2 * hv, embd, t_count)?;
+                    }
+                } else if let Some(ti) = gt.qkvz {
                     self.gemm_batched(ti, &hbuf, &qkvzbuf, 2 * key_dim + 2 * value_dim, embd, t_count)?;
                 } else {
                     self.gemm_batched(gt.qkv.unwrap(), &hbuf, &gdnubuf, conv_dim, embd, t_count)?;
                     self.gemm_batched(gt.gate_z.unwrap(), &hbuf, &zbuf, value_dim, embd, t_count)?;
                 }
-                if let Some(ti) = gt.beta_alpha {
-                    self.gemm_batched(ti, &hbuf, &babuf, 2 * hv, embd, t_count)?;
-                } else {
+                if !bf16act {
+                    if let Some(ti) = gt.beta_alpha {
+                        self.gemm_batched(ti, &hbuf, &babuf, 2 * hv, embd, t_count)?;
+                    }
+                }
+                if gt.beta_alpha.is_none() {
                     // Split raw beta/alpha into temp allocs (kernel outputs
                     // land in betabuf/alphabuf; no strided gemm needed).
                     let mut braw = alloc(t_count * hv)?;
                     let mut araw = alloc(t_count * hv)?;
-                    self.gemm_batched(gt.beta.unwrap(), &hbuf, &braw, hv, embd, t_count)?;
-                    self.gemm_batched(gt.alpha.unwrap(), &hbuf, &araw, hv, embd, t_count)?;
+                    if bf16act {
+                        self.gemm_batched_bf16(gt.beta.unwrap(), &hbf16, &braw, hv, embd, t_count)?;
+                        self.gemm_batched_bf16(gt.alpha.unwrap(), &hbf16, &araw, hv, embd, t_count)?;
+                    } else {
+                        self.gemm_batched(gt.beta.unwrap(), &hbuf, &braw, hv, embd, t_count)?;
+                        self.gemm_batched(gt.alpha.unwrap(), &hbuf, &araw, hv, embd, t_count)?;
+                    }
                     let (hv_i, n_i) = (hv as i32, (t_count * hv) as i32);
                     let a_ty = self.ty_of(gt.a) as i32;
                     let dt_ty = self.ty_of(gt.dt_bias) as i32;
@@ -1429,18 +1521,38 @@ impl CudaQwen35 {
             {
                 let ty = self.ty_of(l.post_norm) as i32;
                 let ni = embd as i32;
-                launch!(self, "rmsnorm_batched_kernel", (t_count as u32, 1, 1), BLOCK, 0,
-                        [&xbuf, &self.tensors_dev[l.post_norm], &ty, &mut hbuf, &ni, &eps, &ni]);
+                if bf16act {
+                    launch!(self, "rmsnorm_batched_bf16_kernel", (t_count as u32, 1, 1), BLOCK, 0,
+                            [&xbuf, &self.tensors_dev[l.post_norm], &ty, &mut hbf16, &ni, &eps, &ni]);
+                } else {
+                    launch!(self, "rmsnorm_batched_kernel", (t_count as u32, 1, 1), BLOCK, 0,
+                            [&xbuf, &self.tensors_dev[l.post_norm], &ty, &mut hbuf, &ni, &eps, &ni]);
+                }
             }
-            self.gemm_batched(l.ffn_gate, &hbuf, &gbuf, ff, embd, t_count)?;
-            self.gemm_batched(l.ffn_up, &hbuf, &ubuf, ff, embd, t_count)?;
+            if bf16act {
+                self.gemm_batched_bf16(l.ffn_gate, &hbf16, &gbuf, ff, embd, t_count)?;
+                self.gemm_batched_bf16(l.ffn_up, &hbf16, &ubuf, ff, embd, t_count)?;
+            } else {
+                self.gemm_batched(l.ffn_gate, &hbuf, &gbuf, ff, embd, t_count)?;
+                self.gemm_batched(l.ffn_up, &hbuf, &ubuf, ff, embd, t_count)?;
+            }
             {
                 let ni = (t_count * ff) as i32;
-                let grid = (((t_count * ff) as u32) + BLOCK - 1) / BLOCK;
-                launch!(self, "silu_mul_kernel", (grid, 1, 1), BLOCK, 0,
-                        [&gbuf, &ubuf, &mut mbuf, &ni]);
+                if bf16act {
+                    let grid = ((((t_count * ff) / 2) as u32) + BLOCK - 1) / BLOCK;
+                    launch!(self, "silu_mul_bf16_kernel", (grid, 1, 1), BLOCK, 0,
+                            [&gbuf, &ubuf, &mut mbf16, &ni]);
+                } else {
+                    let grid = (((t_count * ff) as u32) + BLOCK - 1) / BLOCK;
+                    launch!(self, "silu_mul_kernel", (grid, 1, 1), BLOCK, 0,
+                            [&gbuf, &ubuf, &mut mbuf, &ni]);
+                }
             }
-            self.gemm_batched(l.ffn_down, &mbuf, &tmpbuf, embd, ff, t_count)?;
+            if bf16act {
+                self.gemm_batched_bf16(l.ffn_down, &mbf16, &tmpbuf, embd, ff, t_count)?;
+            } else {
+                self.gemm_batched(l.ffn_down, &mbuf, &tmpbuf, embd, ff, t_count)?;
+            }
             self.add_inplace(&xbuf, &tmpbuf, t_count * embd)?;
             if li < 6 && std::env::var_os("SQUEEZE_DEBUG_LOGITS").is_some() {
                 let v = self.stream.clone_dtoh(&xbuf.slice(0..4)).map_err(|e| e.to_string())?;
