@@ -994,7 +994,12 @@ pub(crate) fn matmat_inner(ty: u32, weight: *const u8, rows: usize, cols: usize,
     // Tiled GEMM for long prompts: dequantise a 32-row weight tile ONCE and
     // FMA it against every token from cache. Per-token unpack (shuffle-port
     // bound) is amortised over all T tokens instead of paid per token.
-    if t_count >= 8 {
+    // Small-T (MTP verify rounds, T=2..7): the Q4_K/Q6_K/q8_0 integer-tile
+    // paths also run here — measured they beat the generic small paths at
+    // T=2..7 (2048x2048 bench: Q4_K T7 0.97->0.54ms, Q6_K T7 0.90->0.54,
+    // q8_0 T7 0.78->0.33; Q5_0/Q4_0 tiled measured WORSE at small T — their
+    // scalar unpack is not amortized — so they stay on the direct path).
+    if t_count >= 8 || (t_count >= 2 && matches!(ty, 12 | 14 | 8)) {
         // Q6_K integer-tile path: unpack rows to i8 + per-16 scales once.
         #[cfg(target_arch = "x86_64")]
         if ty == 14 && cols % 256 == 0 && cols <= 8192 && isa_level() != Isa::Scalar {
@@ -1615,6 +1620,90 @@ mod tests {
                     assert_eq!(ws.aq[blk * 32 + j] as i32, expect, "blk{blk} j{j} v={v}");
                 }
             }
+        }
+    }
+    #[test]
+    fn matmat_smallt_matches_scalar() {
+        // Small-T (2..7) must take the tiled integer paths for q4_K/q6_K/q8_0
+        // and match the scalar dequant reference within activation-quant
+        // tolerance; T=1 stays on the generic path (also checked).
+        let cols = 512usize;
+        let rows = 3usize;
+        // Q4_K weights (2 K-blocks/row)
+        let mut w4 = Vec::new();
+        for r in 0..rows {
+            let mut row = lcg_bytes(288, 3100 + r as u32 * 77);
+            for blk in 0..2 {
+                let base = blk * 144;
+                row[base..base + 2].copy_from_slice(&f16_bits(1.0).to_le_bytes());
+                row[base + 2..base + 4].copy_from_slice(&f16_bits(0.5).to_le_bytes());
+                for s in &mut row[base + 4..base + 16] { *s &= 63; }
+            }
+            w4.extend_from_slice(&row);
+        }
+        // Q6_K weights (2 blocks/row)
+        let mut w6 = Vec::new();
+        for r in 0..rows {
+            let mut row = lcg_bytes(420, 999 + r as u32 * 31);
+            for blk in 0..2 {
+                let base = blk * 210;
+                row[base + 208..base + 210].copy_from_slice(&f16_bits(1.0).to_le_bytes());
+                for s in &mut row[base + 192..base + 208] { *s = ((*s % 5) as i32 - 2) as u8; }
+            }
+            w6.extend_from_slice(&row);
+        }
+        // Q8_0 weights (16 blocks/row)
+        let mut w8 = Vec::new();
+        for r in 0..rows {
+            let mut row = lcg_bytes(16 * 34, 555 + r as u32 * 13);
+            for blk in 0..16 {
+                row[blk * 34..blk * 34 + 2].copy_from_slice(&f16_bits(0.5).to_le_bytes());
+            }
+            w8.extend_from_slice(&row);
+        }
+        for (ty, w, rb) in [(12u32, &w4, 288usize), (14, &w6, 420), (8, &w8, 544)] {
+            for t in [1usize, 2, 3, 4, 7, 8] {
+                // Activations in {-1,0,1}: exactly representable in Q8_0, so
+                // the integer tile path must match scalar dequant to ~1%.
+                let x: Vec<f32> = (0..t * cols).map(|i| ((i * 7 + i / cols * 3) % 3) as f32 - 1.0).collect();
+                let mut y = vec![0f32; t * rows];
+                let mut ws = Workspace::new();
+                matmat(ty, w, rows, cols, &x, t, &mut y, &mut ws).unwrap();
+                for tt in 0..t {
+                    for r in 0..rows {
+                        let expect = scalar_dot(ty, &w[r * rb..(r + 1) * rb], &x[tt * cols..(tt + 1) * cols]);
+                        assert!((y[tt * rows + r] - expect).abs() < 0.02 * expect.abs().max(1.0) + 0.01,
+                            "ty{ty} T{t} t{tt} r{r}: {} vs {expect}", y[tt * rows + r]);
+                    }
+                }
+            }
+        }
+    }
+    #[test]
+    #[ignore = "bench: run with --ignored --nocapture"]
+    fn matmat_smallt_bench() {
+        // Per-call wall time for matmat() (pooled path) by type and T.
+        // Weights are patterned bytes (timing only; values irrelevant).
+        let (rows, cols) = (2048usize, 2048usize);
+        let x: Vec<f32> = (0..16 * cols).map(|i| ((i % 29) as f32) * 0.03 - 0.4).collect();
+        for ty in [12u32, 14, 6, 2, 8] {
+            let (per, bb, _) = crate::gguf::type_block(ty).unwrap();
+            let rb = cols / per as usize * bb as usize;
+            let w = lcg_bytes(rows * rb, 4242 + ty);
+            let mut line = format!("ty={ty}");
+            for t in [1usize, 2, 3, 4, 6, 7, 8, 16] {
+                let iters = if t <= 4 { 20 } else { 8 };
+                let mut y = vec![0f32; t * rows];
+                let mut ws = Workspace::new();
+                let x_t = &x[..t * cols];
+                let t0 = std::time::Instant::now();
+                for _ in 0..iters {
+                    matmat(ty, &w, rows, cols, x_t, t, &mut y, &mut ws).unwrap();
+                }
+                let ms = t0.elapsed().as_secs_f64() * 1000.0 / iters as f64;
+                line.push_str(&format!(" T{t}={ms:.2}ms"));
+            }
+            eprintln!("{line}");
         }
     }
     #[test]
