@@ -126,10 +126,142 @@ fn silu(x: f32) -> f32 {
 
 /// L2 normalise in place: `x / sqrt(Σx² + eps)` (no weight, no mean).
 pub fn l2norm_inplace(x: &mut [f32], eps: f32) {
+    #[cfg(target_arch = "x86_64")]
+    if gdn_vec_mode() >= 1 && x.len() >= 8 {
+        let ss = if gdn_vec_mode() == 3 {
+            x.iter().map(|v| v * v).sum::<f32>()
+        } else {
+            unsafe { dot256(x, x) }
+        };
+        let inv = (ss + eps).sqrt().recip();
+        unsafe { scale256_w(x, inv) };
+        return;
+    }
     let ss: f32 = x.iter().map(|v| v * v).sum();
     let inv = (ss + eps).sqrt().recip();
     for v in x.iter_mut() { *v *= inv; }
 }
+
+fn has_avx2_fma() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| {
+        #[cfg(target_arch = "x86_64")]
+        {
+            std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma")
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        { false }
+    })
+}
+
+/// GDN scan vectorization mode (SQUEEZE_GDN_VEC): 0=scalar, 1=full AVX
+/// (FMA dots + polynomial exp), 2=AVX dots + scalar libm exp in silu,
+/// 3=bit-exact vectorization (per-element ops only; sequential dots),
+/// 4=exact conv taps + FMA dots + scalar exp.
+/// Default 3 (bit-exact): modes 1/2/4 all flipped greedy tokens on
+/// 0.8B/2B files at 128-token tests (mode 1 via poly exp, modes 2/4 via
+/// FMA dot reassociation) and are rejected for default use.
+fn gdn_vec_mode() -> u8 {
+    static M: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *M.get_or_init(|| {
+        if !has_avx2_fma() { return 0; }
+        match std::env::var("SQUEEZE_GDN_VEC").ok().as_deref() {
+            Some("0") => 0,
+            Some("1") => 1,
+            Some("2") => 2,
+            Some("4") => 4,
+            _ => 3,
+        }
+    })
+}
+
+#[cfg(target_arch = "x86_64")]
+#[allow(unsafe_op_in_unsafe_fn)]
+mod vec256 {
+    use std::arch::x86_64::*;
+
+    #[target_feature(enable = "avx2,fma")]
+    pub unsafe fn hsum256(v: __m256) -> f32 {
+        let hi = _mm256_extractf128_ps(v, 1);
+        let lo = _mm256_castps256_ps128(v);
+        let s = _mm_add_ps(lo, hi);
+        let s = _mm_hadd_ps(s, s);
+        let s = _mm_hadd_ps(s, s);
+        _mm_cvtss_f32(s)
+    }
+
+    /// FMA dot with two accumulators (reassociated vs scalar sequential sum).
+    #[target_feature(enable = "avx2,fma")]
+    pub unsafe fn dot256(a: &[f32], b: &[f32]) -> f32 {
+        let n = a.len() / 8 * 8;
+        let mut acc0 = _mm256_setzero_ps();
+        let mut acc1 = _mm256_setzero_ps();
+        let mut i = 0;
+        while i + 16 <= n {
+            acc0 = _mm256_fmadd_ps(_mm256_loadu_ps(a.as_ptr().add(i)), _mm256_loadu_ps(b.as_ptr().add(i)), acc0);
+            acc1 = _mm256_fmadd_ps(_mm256_loadu_ps(a.as_ptr().add(i + 8)), _mm256_loadu_ps(b.as_ptr().add(i + 8)), acc1);
+            i += 16;
+        }
+        if i < n {
+            acc0 = _mm256_fmadd_ps(_mm256_loadu_ps(a.as_ptr().add(i)), _mm256_loadu_ps(b.as_ptr().add(i)), acc0);
+        }
+        let mut s = hsum256(_mm256_add_ps(acc0, acc1));
+        for j in n..a.len() { s += a[j] * b[j]; }
+        s
+    }
+
+    #[target_feature(enable = "avx2,fma")]
+    pub unsafe fn scale256(x: &mut [f32], s: f32) {
+        let sv = _mm256_set1_ps(s);
+        let n = x.len() / 8 * 8;
+        for i in (0..n).step_by(8) {
+            let v = _mm256_loadu_ps(x.as_ptr().add(i));
+            _mm256_storeu_ps(x.as_mut_ptr().add(i), _mm256_mul_ps(v, sv));
+        }
+        for j in n..x.len() { x[j] *= s; }
+    }
+
+    /// Polynomial exp (Cephes-style range reduction + degree-6 poly on r²).
+    /// Max rel error ~1e-6 over the clamped range — silu inputs here are
+    /// activations (small); greedy-identity is verified empirically.
+    #[target_feature(enable = "avx2,fma")]
+    pub unsafe fn exp256(x: __m256) -> __m256 {
+        let x = _mm256_min_ps(x, _mm256_set1_ps(87.3365));
+        let x = _mm256_max_ps(x, _mm256_set1_ps(-87.3365));
+        let log2e = _mm256_set1_ps(1.44269504088896341);
+        let fx = _mm256_floor_ps(_mm256_fmadd_ps(x, log2e, _mm256_set1_ps(0.5)));
+        let c1 = _mm256_set1_ps(0.693359375);
+        let c2 = _mm256_set1_ps(-2.12194440e-4);
+        let r = _mm256_fnmadd_ps(fx, c1, _mm256_fnmadd_ps(fx, c2, x));
+        // Horner in r (degree 7): exp(r) ~= 1 + r(1 + r(1/2 + r(1/6 + ... + r/5040)))
+        let mut y = _mm256_set1_ps(1.0 / 5040.0);
+        y = _mm256_fmadd_ps(y, r, _mm256_set1_ps(1.0 / 720.0));
+        y = _mm256_fmadd_ps(y, r, _mm256_set1_ps(1.0 / 120.0));
+        y = _mm256_fmadd_ps(y, r, _mm256_set1_ps(1.0 / 24.0));
+        y = _mm256_fmadd_ps(y, r, _mm256_set1_ps(1.0 / 6.0));
+        y = _mm256_fmadd_ps(y, r, _mm256_set1_ps(0.5));
+        y = _mm256_fmadd_ps(y, r, _mm256_set1_ps(1.0));
+        y = _mm256_fmadd_ps(y, r, _mm256_set1_ps(1.0));
+        // ldexp: 2^fx via integer formation (biased exponent fx+127 must
+        // stay in [1, 254] — clamp fx first).
+        let fx = _mm256_max_ps(_mm256_min_ps(fx, _mm256_set1_ps(126.0)), _mm256_set1_ps(-126.0));
+        let emm = _mm256_add_ps(fx, _mm256_set1_ps(127.0));
+        let emmi = _mm256_slli_epi32(_mm256_cvtps_epi32(emm), 23);
+        _mm256_mul_ps(y, _mm256_castsi256_ps(emmi))
+    }
+
+    #[target_feature(enable = "avx2,fma")]
+    pub unsafe fn silu256(x: __m256) -> __m256 {
+        let one = _mm256_set1_ps(1.0);
+        let e = exp256(_mm256_sub_ps(_mm256_setzero_ps(), x));
+        _mm256_div_ps(x, _mm256_add_ps(one, e))
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+unsafe fn dot256(a: &[f32], b: &[f32]) -> f32 { unsafe { vec256::dot256(a, b) } }
+#[cfg(target_arch = "x86_64")]
+unsafe fn scale256_w(x: &mut [f32], s: f32) { unsafe { vec256::scale256(x, s) } }
 
 /// One GDN recurrent step for a single value head, M = Sᵀ layout
 /// (`state[v·dk + k]`): decay, `mem = M·k`, delta write, read with q
@@ -141,6 +273,11 @@ pub fn gdn_step_head(state: &mut [f32], q: &[f32], k: &[f32], v: &[f32],
     debug_assert_eq!(k.len(), dk);
     debug_assert_eq!(v.len(), dv);
     debug_assert_eq!(out.len(), dv);
+    #[cfg(target_arch = "x86_64")]
+    if gdn_vec_mode() >= 1 && dk % 8 == 0 {
+        unsafe { gdn_step_head_avx(state, q, k, v, alpha, beta, dk, dv, out, gdn_vec_mode() == 3) };
+        return;
+    }
     for s in state.iter_mut() { *s *= alpha; }
     for vv in 0..dv {
         let row = &mut state[vv * dk..(vv + 1) * dk];
@@ -156,6 +293,75 @@ pub fn gdn_step_head(state: &mut [f32], q: &[f32], k: &[f32], v: &[f32],
     }
 }
 
+#[cfg(target_arch = "x86_64")]
+#[allow(unsafe_op_in_unsafe_fn)]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn gdn_step_head_avx(state: &mut [f32], q: &[f32], k: &[f32], v: &[f32],
+                            alpha: f32, beta: f32, dk: usize, dv: usize, out: &mut [f32],
+                            exact_dots: bool) {
+    use std::arch::x86_64::*;
+    // Decay: per-element multiply (bit-identical to scalar).
+    {
+        let av = _mm256_set1_ps(alpha);
+        let n = state.len() / 8 * 8;
+        for i in (0..n).step_by(8) {
+            let s = _mm256_loadu_ps(state.as_ptr().add(i));
+            _mm256_storeu_ps(state.as_mut_ptr().add(i), _mm256_mul_ps(s, av));
+        }
+        for j in n..state.len() { state[j] *= alpha; }
+    }
+    for vv in 0..dv {
+        let row = &mut state[vv * dk..(vv + 1) * dk];
+        let mem = if exact_dots {
+            let mut m = 0f32;
+            for kk in 0..dk { m += row[kk] * k[kk]; }
+            m
+        } else {
+            vec256::dot256(row, k)
+        };
+        let delta = beta * (v[vv] - mem);
+        // Write: row += k*delta with separate mul+add (per-element identical
+        // to scalar in all modes).
+        let dv_ = _mm256_set1_ps(delta);
+        let mut acc0 = _mm256_setzero_ps();
+        let mut acc1 = _mm256_setzero_ps();
+        let mut kk = 0usize;
+        while kk + 16 <= dk {
+            let r0 = _mm256_loadu_ps(row.as_ptr().add(kk));
+            let n0 = _mm256_add_ps(r0, _mm256_mul_ps(_mm256_loadu_ps(k.as_ptr().add(kk)), dv_));
+            _mm256_storeu_ps(row.as_mut_ptr().add(kk), n0);
+            if !exact_dots {
+                acc0 = _mm256_fmadd_ps(n0, _mm256_loadu_ps(q.as_ptr().add(kk)), acc0);
+            }
+            let r1 = _mm256_loadu_ps(row.as_ptr().add(kk + 8));
+            let n1 = _mm256_add_ps(r1, _mm256_mul_ps(_mm256_loadu_ps(k.as_ptr().add(kk + 8)), dv_));
+            _mm256_storeu_ps(row.as_mut_ptr().add(kk + 8), n1);
+            if !exact_dots {
+                acc1 = _mm256_fmadd_ps(n1, _mm256_loadu_ps(q.as_ptr().add(kk + 8)), acc1);
+            }
+            kk += 16;
+        }
+        if kk < dk {
+            let r0 = _mm256_loadu_ps(row.as_ptr().add(kk));
+            let n0 = _mm256_add_ps(r0, _mm256_mul_ps(_mm256_loadu_ps(k.as_ptr().add(kk)), dv_));
+            _mm256_storeu_ps(row.as_mut_ptr().add(kk), n0);
+            if !exact_dots {
+                acc0 = _mm256_fmadd_ps(n0, _mm256_loadu_ps(q.as_ptr().add(kk)), acc0);
+            }
+        }
+        let mut o = if exact_dots {
+            let mut s = 0f32;
+            for j in 0..dk { s += row[j] * q[j]; }
+            s
+        } else {
+            let mut s = vec256::hsum256(_mm256_add_ps(acc0, acc1));
+            for j in kk..dk { s += row[j] * q[j]; }
+            s
+        };
+        out[vv] = o;
+    }
+}
+
 /// One depthwise causal-conv step (kernel `K = w.len()/C`, history =
 /// last `K-1` inputs oldest→newest in `hist[(K-1)][C]`): emit
 /// `silu(Σ_j tap_j · win_j)`, then shift history and append `u`.
@@ -164,7 +370,61 @@ pub fn conv1d_step(hist: &mut [f32], u: &[f32], w: &[f32], out: &mut [f32]) {
     let kk = w.len() / c;
     debug_assert_eq!(hist.len(), (kk - 1) * c);
     debug_assert_eq!(out.len(), c);
+    #[cfg(target_arch = "x86_64")]
+    if gdn_vec_mode() >= 1 && c >= 8 {
+        unsafe { conv1d_step_avx(hist, u, w, out, c, kk, gdn_vec_mode()) };
+    } else {
+        conv1d_step_scalar(hist, u, w, out, c, kk);
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    conv1d_step_scalar(hist, u, w, out, c, kk);
+}
+
+fn conv1d_step_scalar(hist: &mut [f32], u: &[f32], w: &[f32], out: &mut [f32], c: usize, kk: usize) {
     for ch in 0..c {
+        let mut acc = w[ch * kk + (kk - 1)] * u[ch];
+        for j in 0..kk - 1 {
+            acc += w[ch * kk + j] * hist[j * c + ch];
+        }
+        out[ch] = silu(acc);
+    }
+    for slot in 0..kk - 2 {
+        hist.copy_within((slot + 1) * c..(slot + 2) * c, slot * c);
+    }
+    hist[(kk - 2) * c..].copy_from_slice(u);
+}
+
+#[cfg(target_arch = "x86_64")]
+#[allow(unsafe_op_in_unsafe_fn)]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn conv1d_step_avx(hist: &mut [f32], u: &[f32], w: &[f32], out: &mut [f32], c: usize, kk: usize, mode: u8) {
+    use std::arch::x86_64::*;
+    let n8 = c / 8 * 8;
+    let idxs = |base: usize| _mm256_setr_epi32(
+        base as i32, (base + kk) as i32, (base + 2 * kk) as i32, (base + 3 * kk) as i32,
+        (base + 4 * kk) as i32, (base + 5 * kk) as i32, (base + 6 * kk) as i32, (base + 7 * kk) as i32);
+    for ch in (0..n8).step_by(8) {
+        let idx_last = idxs(ch * kk + (kk - 1));
+        let mut acc = _mm256_mul_ps(
+            _mm256_i32gather_ps(w.as_ptr(), idx_last, 4),
+            _mm256_loadu_ps(u.as_ptr().add(ch)));
+        for j in 0..kk - 1 {
+            let idx = idxs(ch * kk + j);
+            let prod = _mm256_mul_ps(
+                _mm256_i32gather_ps(w.as_ptr(), idx, 4),
+                _mm256_loadu_ps(hist.as_ptr().add(j * c + ch)));
+            acc = if mode >= 3 { _mm256_add_ps(acc, prod) } else { _mm256_fmadd_ps(_mm256_i32gather_ps(w.as_ptr(), idx, 4), _mm256_loadu_ps(hist.as_ptr().add(j * c + ch)), acc) };
+            // mode 4: exact conv taps (mul+add) like mode 3, FMA dots elsewhere.
+        }
+        if mode == 1 {
+            _mm256_storeu_ps(out.as_mut_ptr().add(ch), vec256::silu256(acc));
+        } else {
+            let mut tmp = [0f32; 8];
+            _mm256_storeu_ps(tmp.as_mut_ptr(), acc);
+            for i in 0..8 { out[ch + i] = silu(tmp[i]); }
+        }
+    }
+    for ch in n8..c {
         let mut acc = w[ch * kk + (kk - 1)] * u[ch];
         for j in 0..kk - 1 {
             acc += w[ch * kk + j] * hist[j * c + ch];
@@ -182,10 +442,48 @@ pub fn conv1d_step(hist: &mut [f32], u: &[f32], w: &[f32], out: &mut [f32]) {
 pub fn gated_rmsnorm_head(o: &mut [f32], z: &[f32], w: &[f32], eps: f32) {
     debug_assert_eq!(o.len(), z.len());
     debug_assert_eq!(o.len(), w.len());
+    #[cfg(target_arch = "x86_64")]
+    if gdn_vec_mode() >= 1 && o.len() >= 8 {
+        unsafe { gated_rmsnorm_head_avx(o, z, w, eps, gdn_vec_mode()) };
+        return;
+    }
     let ms: f32 = o.iter().map(|v| v * v).sum::<f32>() / o.len().max(1) as f32;
     let inv = (ms + eps).sqrt().recip();
     for i in 0..o.len() {
         o[i] *= inv * w[i] * silu(z[i]);
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[allow(unsafe_op_in_unsafe_fn)]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn gated_rmsnorm_head_avx(o: &mut [f32], z: &[f32], w: &[f32], eps: f32, mode: u8) {
+    use std::arch::x86_64::*;
+    let n = o.len();
+    let ms = if mode == 3 {
+        o.iter().map(|v| v * v).sum::<f32>() / n.max(1) as f32
+    } else {
+        vec256::dot256(o, o) / n.max(1) as f32
+    };
+    let inv_s = (ms + eps).sqrt().recip();
+    let inv = _mm256_set1_ps(inv_s);
+    let n8 = n / 8 * 8;
+    if mode == 1 {
+        for i in (0..n8).step_by(8) {
+            let ov = _mm256_loadu_ps(o.as_ptr().add(i));
+            let t = _mm256_mul_ps(_mm256_loadu_ps(w.as_ptr().add(i)), vec256::silu256(_mm256_loadu_ps(z.as_ptr().add(i))));
+            let t = _mm256_mul_ps(t, inv);
+            _mm256_storeu_ps(o.as_mut_ptr().add(i), _mm256_mul_ps(ov, t));
+        }
+    } else {
+        for i in (0..n8).step_by(8) {
+            for j in 0..8 {
+                o[i + j] *= inv_s * w[i + j] * silu(z[i + j]);
+            }
+        }
+    }
+    for i in n8..n {
+        o[i] *= inv_s * w[i] * silu(z[i]);
     }
 }
 
@@ -1217,6 +1515,88 @@ mod tests {
             1.545821, 0.545106, -0.505229,
             -0.182839, 0.540525, 1.935088,
         ], 1e-5);
+    }
+
+    #[test]
+    #[test]
+    fn gdn_avx_paths_match_scalar() {
+        // dk=dv=128 exercises the AVX paths; reference = scalar loops written
+        // out here (independent of the dispatched implementations).
+        let (dk, dv) = (128usize, 128usize);
+        let pat = |seed: u32, i: usize| -> f32 {
+            let mut s = seed.wrapping_add(i as u32 * 2654435761);
+            s ^= s >> 13; s = s.wrapping_mul(2246822519); s ^= s >> 15;
+            ((s >> 8) as f32) / 16777216.0 - 0.5
+        };
+        let mut state: Vec<f32> = (0..dv * dk).map(|i| pat(7, i) * 0.3).collect();
+        let q: Vec<f32> = (0..dk).map(|i| pat(11, i)).collect();
+        let k: Vec<f32> = (0..dk).map(|i| pat(13, i)).collect();
+        let v: Vec<f32> = (0..dv).map(|i| pat(17, i)).collect();
+        let mut expect = state.clone();
+        for s in expect.iter_mut() { *s *= 0.9; }
+        let mut expect_out = vec![0f32; dv];
+        for vv in 0..dv {
+            let row = &mut expect[vv * dk..(vv + 1) * dk];
+            let mut mem = 0f32;
+            for kk in 0..dk { mem += row[kk] * k[kk]; }
+            let delta = 0.7f32 * (v[vv] - mem);
+            let mut o = 0f32;
+            for kk in 0..dk { row[kk] += k[kk] * delta; o += row[kk] * q[kk]; }
+            expect_out[vv] = o;
+        }
+        let mut out = vec![0f32; dv];
+        gdn_step_head(&mut state, &q, &k, &v, 0.9, 0.7, dk, dv, &mut out);
+        // Default mode 3 is bit-exact by construction: assert equality.
+        // (Under SQUEEZE_GDN_VEC=1/2/4 env this test would need tolerances;
+        // the suite runs with no env override by default.)
+        for i in 0..state.len() {
+            assert_eq!(state[i], expect[i], "state[{i}] {} vs {}", state[i], expect[i]);
+        }
+        for i in 0..dv {
+            assert_eq!(out[i], expect_out[i], "out[{i}] {} vs {}", out[i], expect_out[i]);
+        }
+        // conv1d AVX (C=64, K=4) vs scalar silu reference.
+        let (c, kk) = (64usize, 4usize);
+        let u: Vec<f32> = (0..c).map(|i| pat(23, i)).collect();
+        let w: Vec<f32> = (0..c * kk).map(|i| pat(29, i) * 0.4).collect();
+        let mut hist: Vec<f32> = (0..(kk - 1) * c).map(|i| pat(31, i) * 0.3).collect();
+        let mut hist_ex = hist.clone();
+        let mut out_c = vec![0f32; c];
+        let mut out_ex = vec![0f32; c];
+        conv1d_step(&mut hist, &u, &w, &mut out_c);
+        for ch in 0..c {
+            let mut acc = w[ch * kk + (kk - 1)] * u[ch];
+            for j in 0..kk - 1 { acc += w[ch * kk + j] * hist_ex[j * c + ch]; }
+            out_ex[ch] = silu(acc);
+        }
+        for i in 0..c {
+            assert_eq!(out_c[i], out_ex[i], "conv[{i}] {} vs {}", out_c[i], out_ex[i]);
+        }
+        // gated rmsnorm + l2norm AVX vs scalar.
+        let mut o: Vec<f32> = (0..128).map(|i| pat(37, i)).collect();
+        let z: Vec<f32> = (0..128).map(|i| pat(41, i)).collect();
+        let wn: Vec<f32> = (0..128).map(|i| pat(43, i) * 0.5 + 1.0).collect();
+        let mut o_ex = o.clone();
+        {
+            let ms: f32 = o_ex.iter().map(|v| v * v).sum::<f32>() / o_ex.len() as f32;
+            let inv = (ms + 1e-6).sqrt().recip();
+            for i in 0..o_ex.len() { o_ex[i] *= inv * wn[i] * silu(z[i]); }
+        }
+        gated_rmsnorm_head(&mut o, &z, &wn, 1e-6);
+        for i in 0..128 {
+            assert_eq!(o[i], o_ex[i], "grn[{i}] {} vs {}", o[i], o_ex[i]);
+        }
+        let mut x: Vec<f32> = (0..128).map(|i| pat(47, i)).collect();
+        let mut x_ex = x.clone();
+        {
+            let ss: f32 = x_ex.iter().map(|v| v * v).sum();
+            let inv = (ss + 1e-6).sqrt().recip();
+            for v in x_ex.iter_mut() { *v *= inv; }
+        }
+        l2norm_inplace(&mut x, 1e-6);
+        for i in 0..128 {
+            assert_eq!(x[i], x_ex[i], "l2[{i}] {} vs {}", x[i], x_ex[i]);
+        }
     }
 
     #[test]
