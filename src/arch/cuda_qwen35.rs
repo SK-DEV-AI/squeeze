@@ -196,7 +196,11 @@ impl CudaQwen35 {
                      "q35_gated_norm_kernel", "q35_qgate_split_kernel", "q35_sigmoid_mul_kernel",
                      "q35_rope_partial_kernel", "q35_rope_partial_batched_kernel",
                      "copy_dequant_token_graph_kernel", "quantize_q8_kv_graph_kernel",
-                     "attn_kernel_q8_graph", "attn_kernel_q8s128_graph", "q35_rope_partial_kernel_graph"] {
+                     "attn_kernel_q8_graph", "attn_kernel_q8s128_graph", "q35_rope_partial_kernel_graph",
+                      "gemm_batched_int8_t2", "gemm_batched_int8_t3", "gemm_batched_int8_t4",
+                      "gemm_batched_q6k_t2", "gemm_batched_q6k_t3", "gemm_batched_q6k_t4",
+                      "gemm_batched_q4k_t2", "gemm_batched_q4k_t3", "gemm_batched_q4k_t4",
+                      "gemm_batched_scalar_t2", "gemm_batched_scalar_t3", "gemm_batched_scalar_t4"] {
             let f = module.load_function(name).map_err(|e| e.to_string())?;
             fns.insert(name, f);
         }
@@ -502,6 +506,55 @@ impl CudaQwen35 {
             return Ok(());
         }
         launch!(self, "gemv_kernel", (rows as u32, 1, 1), BLOCK, 0,
+                [&self.tensors_dev[ti], x, y, &rows_i, &cols_i, &ty, &row_bytes]);
+        Ok(())
+    }
+    /// Batched small-T GEMM mirroring gemv()'s dispatch exactly (same
+    /// type conditions, same quantize math, same warp accumulation order):
+    /// Y[t][r] is bitwise identical to calling gemv(ti, x_t, y_t, ..) per
+    /// token. codes/scales are [T][cols] / [T][cols/32] scratch.
+    fn gemm_batched_dp4a(&self, ti: usize, x: &CudaSlice<f32>, y: &CudaSlice<f32>,
+                         rows: usize, cols: usize, t_count: usize,
+                         codes: &CudaSlice<i8>, ascales: &CudaSlice<f32>) -> Res<()> {
+        let ty = self.ty_of(ti) as i32;
+        let row_bytes = self.row_bytes(ti, cols) as i32;
+        let (rows_i, cols_i, t_i) = (rows as i32, cols as i32, t_count as i32);
+        let grid = (rows as u32, 1, 1);
+        let (k_int8, k_q6k, k_q4k, k_scalar): (&'static str, &'static str, &'static str, &'static str) = match t_count {
+            2 => ("gemm_batched_int8_t2", "gemm_batched_q6k_t2", "gemm_batched_q4k_t2", "gemm_batched_scalar_t2"),
+            3 => ("gemm_batched_int8_t3", "gemm_batched_q6k_t3", "gemm_batched_q4k_t3", "gemm_batched_scalar_t3"),
+            4 => ("gemm_batched_int8_t4", "gemm_batched_q6k_t4", "gemm_batched_q4k_t4", "gemm_batched_scalar_t4"),
+            _ => return Err(format!("dp4a batched: unsupported T={t_count}")),
+        };
+        let quantize = |this: &Self| -> Res<()> {
+            let ni = cols_i;
+            if cols % 32 != 0 { return Err("dp4a batched: cols%32!=0".into()); }
+            launch!(this, "quantize_q8_batched_kernel", ((t_count * (cols / 32)) as u32, 1, 1), 32, 0,
+                    [x, codes, ascales, &t_i, &ni]);
+            Ok(())
+        };
+        if ty == 14 && cols % 256 == 0 && cols <= 8192 {
+            quantize(self)?;
+            launch!(self, k_q6k, grid, 32, 0,
+                    [&self.tensors_dev[ti], codes, ascales, y,
+                     &rows_i, &cols_i, &row_bytes]);
+            return Ok(());
+        }
+        if matches!(ty, 8 | 6 | 2) && cols % 32 == 0 && cols <= 8192 {
+            quantize(self)?;
+            launch!(self, k_int8, grid, 32, 0,
+                    [&self.tensors_dev[ti], codes, ascales, y,
+                     &rows_i, &cols_i, &ty, &row_bytes]);
+            return Ok(());
+        }
+        if ty == 12 && cols % 256 == 0 && cols <= 8192 {
+            quantize(self)?;
+            launch!(self, k_q4k, grid, 32, 0,
+                    [&self.tensors_dev[ti], codes, ascales, y,
+                     &rows_i, &cols_i, &row_bytes]);
+            return Ok(());
+        }
+        launch!(self, k_scalar, grid, BLOCK, 0,
                 [&self.tensors_dev[ti], x, y, &rows_i, &cols_i, &ty, &row_bytes]);
         Ok(())
     }
@@ -1172,20 +1225,318 @@ impl CudaQwen35 {
     pub fn forward_prompt_cuda(&mut self, ids: &[u32], start_pos: usize) -> Res<Vec<f32>> {
         self.forward_prompt_cuda_inner(ids, start_pos, false)
     }
-    /// Logits for every input position, via the token loop. The batched
-    /// path's bf16-MMA GEMM numerics flip near-tie argmaxes vs the GEMV
-    /// decode path (measured on the 2B-MTP code prompt: MTP-on text diverged
-    /// from trunk-only), which would break speculative verify's
-    /// byte-identical-greedy guarantee. Token-loop verify runs the exact
-    /// decode kernels per token (incl. MTP catch-up), so emitted tokens are
-    /// numerics-identical to the non-speculative path. Only caller is the
-    /// server's MTP verify (prompt-lookup is disabled for recurrent archs).
+    /// Batched small-T forward for MTP verify/replay: GEMMs go through the
+    /// dp4a batched kernels (bitwise vs token-loop GEMV by construction);
+    /// everything else either is per-row elementwise/norm (bitwise) or is
+    /// launched per token with the exact decode kernels (attention staged,
+    /// conv, l2norm, scan, gated norm at T=1 on row slices). Returns
+    /// logits for every position; advances state + MTP catch-up exactly
+    /// like the token loop.
+    fn forward_prompt_dp4a_batched(&mut self, ids: &[u32], start_pos: usize) -> Res<Vec<f32>> {
+        let t_count = ids.len();
+        let embd = self.cfg.embedding_length as usize;
+        let ff = self.cfg.feed_forward_length as usize;
+        let hd = self.cfg.head_dim() as usize;
+        let kv_dim = (self.cfg.head_count_kv * hd as u64) as usize;
+        let heads = self.cfg.head_count as usize;
+        let kv_heads = self.cfg.head_count_kv as usize;
+        let q_dim = heads * hd;
+        let group = (heads / kv_heads.max(1)) as i32;
+        let eps = self.cfg.norm_rms_eps as f32;
+        let (hk, hv) = (self.hk, self.hv);
+        let (key_dim, value_dim, conv_dim) = (self.key_dim, self.value_dim, self.conv_dim);
+        let alloc_stream = self.stream.clone();
+        let alloc = |n: usize| alloc_stream.alloc_zeros::<f32>(n).map_err(|e| e.to_string());
+        let mut xbuf = alloc(t_count * embd)?;
+        let mut hbuf = alloc(t_count * embd)?;
+        let mut tmpbuf = alloc(t_count * embd)?;
+        let mut qgbuf = alloc(t_count * 2 * q_dim)?;
+        let mut qbuf = alloc(t_count * q_dim)?;
+        let mut gatebuf = alloc(t_count * q_dim)?;
+        let mut kbuf = alloc(t_count * kv_dim)?;
+        let mut vbuf = alloc(t_count * kv_dim)?;
+        let mut abuf = alloc(t_count * q_dim)?;
+        let mut gbuf = alloc(t_count * ff)?;
+        let mut ubuf = alloc(t_count * ff)?;
+        let mut mbuf = alloc(t_count * ff)?;
+        let mut qkvzbuf = alloc(t_count * (2 * key_dim + 2 * value_dim))?;
+        let mut gdnubuf = alloc(t_count * conv_dim)?;
+        let mut babuf = alloc(t_count * 2 * hv)?;
+        let mut betabuf = alloc(t_count * hv)?;
+        let mut alphabuf = alloc(t_count * hv)?;
+        let mut zbuf = alloc(t_count * value_dim)?;
+        let mut postbuf = alloc(t_count * conv_dim)?;
+        let mut obuf = alloc(t_count * value_dim)?;
+        let max_cols = embd.max(ff);
+        let mut act_codes = alloc_stream.alloc_zeros::<i8>(t_count * max_cols).map_err(|e| e.to_string())?;
+        let mut act_scales = alloc(t_count * (max_cols / 32))?;
+        // embedding rows
+        {
+            let ty = self.ty_of(self.tok_embd) as i32;
+            let rb = self.row_bytes(self.tok_embd, embd) as i32;
+            let ids_i32: Vec<i32> = ids.iter().map(|&i| i as i32).collect();
+            let ids_dev = self.stream.clone_htod(&ids_i32[..]).map_err(|e| e.to_string())?;
+            let total = (t_count * embd) as u32;
+            let grid = (total + BLOCK - 1) / BLOCK;
+            let (t_i, cols_i) = (t_count as i32, embd as i32);
+            launch!(self, "copy_rows_dequant_kernel", (grid, 1, 1), BLOCK, 0,
+                    [&self.tensors_dev[self.tok_embd], &ids_dev, &mut xbuf, &ty, &rb, &t_i, &cols_i]);
+        }
+        for li in 0..self.layers.len() {
+            let l = self.layers[li];
+            {
+                let ty = self.ty_of(l.attn_norm) as i32;
+                let ni = embd as i32;
+                launch!(self, "rmsnorm_batched_kernel", (t_count as u32, 1, 1), BLOCK, 0,
+                        [&xbuf, &self.tensors_dev[l.attn_norm], &ty, &mut hbuf, &ni, &eps, &ni]);
+            }
+            if let Some(f) = l.full {
+                self.gemm_batched_dp4a(f.attn_q, &hbuf, &qgbuf, 2 * q_dim, embd, t_count, &act_codes, &act_scales)?;
+                self.gemm_batched_dp4a(f.attn_k, &hbuf, &kbuf, kv_dim, embd, t_count, &act_codes, &act_scales)?;
+                self.gemm_batched_dp4a(f.attn_v, &hbuf, &vbuf, kv_dim, embd, t_count, &act_codes, &act_scales)?;
+                {
+                    let (hd_i, qd_i) = (hd as i32, q_dim as i32);
+                    let n = (t_count * q_dim) as i32;
+                    let grid = (((t_count * q_dim) as u32) + BLOCK - 1) / BLOCK;
+                    launch!(self, "q35_qgate_split_kernel", (grid, 1, 1), BLOCK, 0,
+                            [&qgbuf, &mut qbuf, &mut gatebuf, &n, &hd_i, &qd_i]);
+                }
+                self.qknorm(f.attn_q_norm, &qbuf, heads, hd, q_dim, t_count)?;
+                self.qknorm(f.attn_k_norm, &kbuf, kv_heads, hd, kv_dim, t_count)?;
+                {
+                    let pairs = (t_count * heads * self.n_rot / 2) as u32;
+                    let pairs_i = pairs as i32;
+                    let (pos_i, nr_i) = (start_pos as i32, self.n_rot as i32);
+                    let (h_i, hd_i, sq_i) = (heads as i32, hd as i32, q_dim as i32);
+                    launch!(self, "q35_rope_partial_batched_kernel", ((pairs + BLOCK - 1) / BLOCK, 1, 1), BLOCK, 0,
+                            [&mut qbuf, &h_i, &hd_i, &nr_i, &pos_i, &self.freqs_dev, &self.rope_attn, &sq_i, &pairs_i]);
+                    let pairs_k = (t_count * kv_heads * self.n_rot / 2) as u32;
+                    let pairs_k_i = pairs_k as i32;
+                    let (kh_i, sk_i) = (kv_heads as i32, kv_dim as i32);
+                    launch!(self, "q35_rope_partial_batched_kernel", ((pairs_k + BLOCK - 1) / BLOCK, 1, 1), BLOCK, 0,
+                            [&mut kbuf, &kh_i, &hd_i, &nr_i, &pos_i, &self.freqs_dev, &self.rope_attn, &sk_i, &pairs_k_i]);
+                }
+                let slot = self.kv_slot_of_layer[li].unwrap();
+                {
+                    let loff = slot * self.kv_cap * kv_dim + start_pos * kv_dim;
+                    let soff = slot * self.kv_cap * (kv_dim / 32) + start_pos * (kv_dim / 32);
+                    let (t_i, kvd_i) = (t_count as i32, kv_dim as i32);
+                    let grid = (t_count * (kv_dim / 32)) as u32;
+                    let mut kd = self.kv_k_codes.slice_mut(loff..loff + t_count * kv_dim);
+                    let mut ks = self.kv_k_scales.slice_mut(soff..soff + t_count * (kv_dim / 32));
+                    launch!(self, "quantize_q8_batched_kernel", (grid, 1, 1), 32, 0,
+                            [&kbuf, &mut kd, &mut ks, &t_i, &kvd_i]);
+                    let mut vd = self.kv_v_codes.slice_mut(loff..loff + t_count * kv_dim);
+                    let mut vs = self.kv_v_scales.slice_mut(soff..soff + t_count * (kv_dim / 32));
+                    launch!(self, "quantize_q8_batched_kernel", (grid, 1, 1), 32, 0,
+                            [&vbuf, &mut vd, &mut vs, &t_i, &kvd_i]);
+                }
+                // Attention per token with the decode kernels (bitwise vs
+                // token loop; FA2 batched numerics differ by reduction order).
+                {
+                    let loff = slot * self.kv_cap * kv_dim;
+                    let soff = slot * self.kv_cap * (kv_dim / 32);
+                    let kk = self.kv_k_codes.slice(loff..loff + self.kv_cap * kv_dim);
+                    let ks = self.kv_k_scales.slice(soff..soff + self.kv_cap * (kv_dim / 32));
+                    let vv = self.kv_v_codes.slice(loff..loff + self.kv_cap * kv_dim);
+                    let vs = self.kv_v_scales.slice(soff..soff + self.kv_cap * (kv_dim / 32));
+                    let (hd_i, kvd_i, cap_i) = (hd as i32, kv_dim as i32, self.kv_cap as i32);
+                    let scale = self.attn_scale;
+                    let softcap0 = 0.0f32;
+                    let swin = self.cfg.layer_window(li).map(|w| w as i32).unwrap_or(0);
+                    let aname = if hd == 128 { "attn_kernel_q8s128" } else { "attn_kernel_q8" };
+                    for t in 0..t_count {
+                        let pos_i = (start_pos + t) as i32;
+                        let qrow = qbuf.slice(t * q_dim..(t + 1) * q_dim);
+                        let mut arow = abuf.slice_mut(t * q_dim..(t + 1) * q_dim);
+                        launch!(self, aname, (heads as u32, 1, 1), 128, 0,
+                                [&qrow, &kk, &ks, &vv, &vs, &mut arow,
+                                 &pos_i, &hd_i, &group, &kvd_i, &cap_i, &scale, &swin, &softcap0]);
+                    }
+                }
+                {
+                    let n = (t_count * q_dim) as i32;
+                    let grid = (((t_count * q_dim) as u32) + BLOCK - 1) / BLOCK;
+                    launch!(self, "q35_sigmoid_mul_kernel", (grid, 1, 1), BLOCK, 0,
+                            [&mut abuf, &gatebuf, &n]);
+                }
+                self.gemm_batched_dp4a(f.attn_out, &abuf, &tmpbuf, embd, q_dim, t_count, &act_codes, &act_scales)?;
+                self.add_inplace(&xbuf, &tmpbuf, t_count * embd)?;
+            } else if let Some(gt) = l.gdn {
+                let slot = self.gdn_slot_of_layer[li].unwrap();
+                let fused = gt.qkvz.is_some();
+                if let Some(ti) = gt.qkvz {
+                    self.gemm_batched_dp4a(ti, &hbuf, &qkvzbuf, 2 * key_dim + 2 * value_dim, embd, t_count, &act_codes, &act_scales)?;
+                } else {
+                    self.gemm_batched_dp4a(gt.qkv.unwrap(), &hbuf, &gdnubuf, conv_dim, embd, t_count, &act_codes, &act_scales)?;
+                    self.gemm_batched_dp4a(gt.gate_z.unwrap(), &hbuf, &zbuf, value_dim, embd, t_count, &act_codes, &act_scales)?;
+                }
+                if let Some(ti) = gt.beta_alpha {
+                    self.gemm_batched_dp4a(ti, &hbuf, &babuf, 2 * hv, embd, t_count, &act_codes, &act_scales)?;
+                } else {
+                    let mut braw = alloc(t_count * hv)?;
+                    let mut araw = alloc(t_count * hv)?;
+                    self.gemm_batched_dp4a(gt.beta.unwrap(), &hbuf, &braw, hv, embd, t_count, &act_codes, &act_scales)?;
+                    self.gemm_batched_dp4a(gt.alpha.unwrap(), &hbuf, &araw, hv, embd, t_count, &act_codes, &act_scales)?;
+                    let (hv_i, n_i) = (hv as i32, (t_count * hv) as i32);
+                    let a_ty = self.ty_of(gt.a) as i32;
+                    let dt_ty = self.ty_of(gt.dt_bias) as i32;
+                    let grid = (((t_count * hv) as u32) + BLOCK - 1) / BLOCK;
+                    let (bs_i, as_i) = (hv as i32, hv as i32);
+                    launch!(self, "q35_beta_alpha_kernel", (grid, 1, 1), BLOCK, 0,
+                            [&braw, &bs_i, &araw, &as_i, &hv_i,
+                             &self.tensors_dev[gt.a], &a_ty, &self.tensors_dev[gt.dt_bias], &dt_ty,
+                             &mut betabuf, &mut alphabuf, &n_i]);
+                }
+                if fused {
+                    let (hv_i, n_i) = (hv as i32, (t_count * hv) as i32);
+                    let a_ty = self.ty_of(gt.a) as i32;
+                    let dt_ty = self.ty_of(gt.dt_bias) as i32;
+                    let grid = (((t_count * hv) as u32) + BLOCK - 1) / BLOCK;
+                    let (bs_i, as_i) = ((2 * hv) as i32, (2 * hv) as i32);
+                    let alpha_src = babuf.slice(hv..);
+                    launch!(self, "q35_beta_alpha_kernel", (grid, 1, 1), BLOCK, 0,
+                            [&babuf, &bs_i, &alpha_src, &as_i, &hv_i,
+                             &self.tensors_dev[gt.a], &a_ty, &self.tensors_dev[gt.dt_bias], &dt_ty,
+                             &mut betabuf, &mut alphabuf, &n_i]);
+                }
+                // conv + l2norm + scan + gated norm: per-token T=1 launches
+                // of the decode kernels on row slices (bitwise vs token loop;
+                // the batched-T launches fuse the same math but conv/scan
+                // state threading is only replicated exactly at T=1).
+                let mixed_stride = (if fused { 2 * key_dim + 2 * value_dim } else { conv_dim }) as i32;
+                let hist_lo = slot * (self.d_conv - 1) * conv_dim;
+                let hist = self.conv_hist.slice(hist_lo..hist_lo + (self.d_conv - 1) * conv_dim);
+                let w_ty = self.ty_of(gt.conv1d) as i32;
+                let w_rb = self.row_bytes(gt.conv1d, self.d_conv) as i32;
+                let (c1_i, k_i) = (1i32, self.d_conv as i32);
+                let c_i = conv_dim as i32;
+                let st_lo = slot * hv * self.dv * self.dk;
+                let state = self.gdn_state.slice(st_lo..st_lo + hv * self.dv * self.dk);
+                let norm_ty = self.ty_of(gt.norm) as i32;
+                for t in 0..t_count {
+                    {
+                        let mixed = if fused {
+                            qkvzbuf.slice(t * mixed_stride as usize..(t + 1) * mixed_stride as usize)
+                        } else {
+                            gdnubuf.slice(t * conv_dim..(t + 1) * conv_dim)
+                        };
+                        let mut postrow = postbuf.slice_mut(t * conv_dim..(t + 1) * conv_dim);
+                        let grid = ((conv_dim as u32) + BLOCK - 1) / BLOCK;
+                        launch!(self, "q35_conv_kernel", (grid, 1, 1), BLOCK, 0,
+                                [&mixed, &mixed_stride, &hist, &self.tensors_dev[gt.conv1d], &w_ty, &w_rb,
+                                 &mut postrow, &c1_i, &c_i, &k_i]);
+                    }
+                    {
+                        let mut postrow = postbuf.slice_mut(t * conv_dim..(t + 1) * conv_dim);
+                        let q_scale = (self.dk as f32).sqrt().recip();
+                        let grid = ((hk as u32) + 3) / 4;
+                        let (hk_i, dk_i) = (hk as i32, self.dk as i32);
+                        let (off0, offk) = (0i32, key_dim as i32);
+                        launch!(self, "q35_l2norm_kernel", (grid, 1, 1), 128, 0,
+                                [&mut postrow, &c1_i, &hk_i, &dk_i, &off0, &c_i, &q_scale, &eps]);
+                        let one = 1.0f32;
+                        launch!(self, "q35_l2norm_kernel", (grid, 1, 1), 128, 0,
+                                [&mut postrow, &c1_i, &hk_i, &dk_i, &offk, &c_i, &one, &eps]);
+                    }
+                    {
+                        let postrow = postbuf.slice(t * conv_dim..(t + 1) * conv_dim);
+                        let brow = betabuf.slice(t * hv..(t + 1) * hv);
+                        let arow2 = alphabuf.slice(t * hv..(t + 1) * hv);
+                        let mut orow = obuf.slice_mut(t * value_dim..(t + 1) * value_dim);
+                        let (hk_i, hv_i, dk_i, dv_i, kd_i, vd_i) =
+                            (hk as i32, hv as i32, self.dk as i32, self.dv as i32,
+                             key_dim as i32, value_dim as i32);
+                        if self.scan2_enabled() {
+                            let col_groups = ((self.dv as u32) + 3) / 4;
+                            let grid = (hv as u32 * col_groups + 3) / 4;
+                            let sname = if self.dk == 128 { "q35_scan2_dk128_kernel" } else { "q35_scan2_dk16_kernel" };
+                            launch!(self, sname, (grid, 1, 1), 128, 0,
+                                    [&state, &postrow, &brow, &arow2, &mut orow,
+                                     &c1_i, &c_i, &hk_i, &hv_i, &dk_i, &dv_i, &kd_i, &vd_i]);
+                        } else {
+                            launch!(self, "q35_scan_kernel", (hv as u32, 1, 1), 128, 0,
+                                    [&state, &postrow, &brow, &arow2, &mut orow,
+                                     &c1_i, &c_i, &hk_i, &hv_i, &dk_i, &dv_i, &kd_i, &vd_i]);
+                        }
+                    }
+                    {
+                        let (z_stride, z_off) = if fused { ((2 * key_dim + 2 * value_dim) as i32, conv_dim as i32) }
+                                                else { (value_dim as i32, 0i32) };
+                        let mut orow = obuf.slice_mut(t * value_dim..(t + 1) * value_dim);
+                        let zrow = if fused {
+                            qkvzbuf.slice(t * (2 * key_dim + 2 * value_dim)..(t + 1) * (2 * key_dim + 2 * value_dim))
+                        } else {
+                            zbuf.slice(t * value_dim..(t + 1) * value_dim)
+                        };
+                        let grid = ((hv as u32) + 3) / 4;
+                        let (hv_i, dv_i, vd_i) = (hv as i32, self.dv as i32, value_dim as i32);
+                        launch!(self, "q35_gated_norm_kernel", (grid, 1, 1), 128, 0,
+                                [&mut orow, &zrow, &z_stride, &z_off,
+                                 &self.tensors_dev[gt.norm], &norm_ty, &c1_i, &hv_i, &dv_i, &vd_i, &eps]);
+                    }
+                }
+                self.gemm_batched_dp4a(gt.out, &obuf, &tmpbuf, embd, value_dim, t_count, &act_codes, &act_scales)?;
+                self.add_inplace(&xbuf, &tmpbuf, t_count * embd)?;
+            }
+            // ---- ffn ----
+            {
+                let ty = self.ty_of(l.post_norm) as i32;
+                let ni = embd as i32;
+                launch!(self, "rmsnorm_batched_kernel", (t_count as u32, 1, 1), BLOCK, 0,
+                        [&xbuf, &self.tensors_dev[l.post_norm], &ty, &mut hbuf, &ni, &eps, &ni]);
+            }
+            self.gemm_batched_dp4a(l.ffn_gate, &hbuf, &gbuf, ff, embd, t_count, &act_codes, &act_scales)?;
+            self.gemm_batched_dp4a(l.ffn_up, &hbuf, &ubuf, ff, embd, t_count, &act_codes, &act_scales)?;
+            {
+                let ni = (t_count * ff) as i32;
+                let grid = (((t_count * ff) as u32) + BLOCK - 1) / BLOCK;
+                launch!(self, "silu_mul_kernel", (grid, 1, 1), BLOCK, 0,
+                        [&gbuf, &ubuf, &mut mbuf, &ni]);
+            }
+            self.gemm_batched_dp4a(l.ffn_down, &mbuf, &tmpbuf, embd, ff, t_count, &act_codes, &act_scales)?;
+            self.add_inplace(&xbuf, &tmpbuf, t_count * embd)?;
+        }
+        // final norm (all rows into h)
+        {
+            let ty = self.ty_of(self.output_norm) as i32;
+            let ni = embd as i32;
+            launch!(self, "rmsnorm_batched_kernel", (t_count as u32, 1, 1), BLOCK, 0,
+                    [&xbuf, &self.tensors_dev[self.output_norm], &ty, &mut hbuf, &ni, &eps, &ni]);
+        }
+        self.state_pos += t_count;
+        if self.mtp_active {
+            self.mtp_catchup_rows(ids, &hbuf, start_pos)?;
+        }
+        let all = alloc(t_count * self.vocab)?;
+        self.gemm_batched_dp4a(self.output, &hbuf, &all, self.vocab, embd, t_count, &act_codes, &act_scales)?;
+        self.bias_batched(self.output_bias, &all, self.vocab, t_count)?;
+        let out = self.stream.clone_dtoh(&all).map_err(|e| e.to_string())?;
+        self.mtp_refresh_pending_host()?;
+        Ok(out)
+    }
+
+    /// Logits for every input position. T=2..=4 (MTP verify/replay rounds)
+    /// uses forward_prompt_dp4a_batched: dp4a GEMM bodies copied verbatim
+    /// from the token-loop GEMV kernels (same quantize math, lane mapping,
+    /// reduction order) so outputs are bitwise-identical to the token
+    /// loop; the bf16-MMA batched path is NOT used here (its staging flips
+    /// near-tie argmaxes vs the GEMV decode path — measured on the 2B-MTP
+    /// code prompt). Other T falls back to the token loop. Only caller is
+    /// the server's MTP verify/replay (prompt-lookup is disabled for
+    /// recurrent archs). SQUEEZE_NO_DP4A_VERIFY=1 forces the token loop.
     pub fn forward_prompt_cuda_all(&mut self, ids: &[u32], start_pos: usize) -> Res<Vec<f32>> {
         if ids.is_empty() { return Err("empty prompt".into()); }
         if start_pos != self.state_pos {
             return Err(format!("qwen35 state_pos mismatch: start_pos {start_pos} != state_pos {} (reset_state first)", self.state_pos));
         }
         if start_pos + ids.len() > self.kv_cap { return Err("kv cap exceeded".into()); }
+        if (2..=4).contains(&ids.len()) && std::env::var_os("SQUEEZE_NO_DP4A_VERIFY").is_none() {
+            if std::env::var_os("SQUEEZE_DEBUG_SPEC").is_some() {
+                eprintln!("mtp verify: batched dp4a T={}", ids.len());
+            }
+            return self.forward_prompt_dp4a_batched(ids, start_pos);
+        }
         let mut out = Vec::with_capacity(ids.len() * self.vocab);
         for (i, &id) in ids.iter().enumerate() {
             let logits = self.forward_token(id, start_pos + i)?;
