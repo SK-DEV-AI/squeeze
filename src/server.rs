@@ -239,6 +239,10 @@ fn generate(
     let mtp_on = allow_spec && recurrent && model.mtp_available() && crate::spec::mtp_n() > 0;
     let allow_spec = allow_spec && !recurrent;
     let (mut mtp_rounds, mut mtp_drafted, mut mtp_accepted) = (0u64, 0u64, 0u64);
+    // Env-gated per-phase MTP round timing (SQUEEZE_MTP_PROFILE=1): draft /
+    // snapshot / verify-forward / restore+replay cumulative seconds.
+    let mtp_profile = std::env::var_os("SQUEEZE_MTP_PROFILE").is_some();
+    let (mut prof_draft, mut prof_snap, mut prof_verify, mut prof_restore) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
     let mut pending: u32;
     {
         let logits = model.forward_prompt(prefill, start_pos)?;
@@ -263,6 +267,7 @@ fn generate(
         // --- MTP draft/verify (hybrid archs with a NextN head) ---
         if mtp_on {
             if let Some(h0) = model.mtp_pending_h().map(|h| h.to_vec()) {
+                let prof_t0 = if mtp_profile { Some(std::time::Instant::now()) } else { None };
                 let mut drafts: Vec<u32> = Vec::new();
                 let mut h_chain = h0;
                 let mut cur_tok = pending;
@@ -275,12 +280,18 @@ fn generate(
                     }
                 }
                 if draft_ok && !drafts.is_empty() {
+                    if let Some(t) = prof_t0 { prof_draft += t.elapsed().as_secs_f64(); }
+                    let prof_t1 = if mtp_profile { Some(std::time::Instant::now()) } else { None };
                     let vocab = model.vocab();
                     model.snapshot_state()?;
+                    if let Some(t) = prof_t1 { prof_snap += t.elapsed().as_secs_f64(); }
+                    let prof_t2 = if mtp_profile { Some(std::time::Instant::now()) } else { None };
                     let mut inputs: Vec<u32> = Vec::with_capacity(drafts.len() + 1);
                     inputs.push(pending);
                     inputs.extend_from_slice(&drafts);
                     let logits_all = model.forward_prompt_all(&inputs, pos)?;
+                    if let Some(t) = prof_t2 { prof_verify += t.elapsed().as_secs_f64(); }
+                    let prof_t3 = if mtp_profile { Some(std::time::Instant::now()) } else { None };
                     mtp_rounds += 1;
                     mtp_drafted += drafts.len() as u64;
                     // Walk acceptance without emitting (eos stops the walk too).
@@ -325,11 +336,16 @@ fn generate(
                     if !full {
                         // Partial/eos-terminal: restore snapshot, replay the
                         // emitted inputs so trunk+MTP state matches seq.
+                        // NOTE: batched replay via forward_prompt was tried and
+                        // reverted — its numerics diverge from the token loop
+                        // enough to flip later argmaxes (acceptance changed),
+                        // violating greedy byte-identical MTP-on vs nospec.
                         model.restore_state()?;
                         for i in 0..(1 + emitted) {
                             model.forward_token(inputs[i], pos)?;
                             pos += 1;
                         }
+                        if let Some(t) = prof_t3 { prof_restore += t.elapsed().as_secs_f64(); }
                         if stop.is_none() {
                             pending = mismatch.expect("partial accept without stop implies mismatch");
                         }
@@ -434,6 +450,9 @@ fn generate(
     if mtp_rounds > 0 && std::env::var_os("SQUEEZE_DEBUG_SPEC").is_some() {
         let rate = if mtp_drafted > 0 { mtp_accepted as f64 / mtp_drafted as f64 } else { 0.0 };
         eprintln!("mtp summary: rounds={mtp_rounds} drafted={mtp_drafted} accepted={mtp_accepted} rate={rate:.3}");
+    }
+    if mtp_profile && mtp_rounds > 0 {
+        eprintln!("mtp profile: rounds={mtp_rounds} draft={prof_draft:.3}s snapshot={prof_snap:.3}s verify={prof_verify:.3}s restore_replay={prof_restore:.3}s");
     }
     *history = seq;
     *kv_len = (*kv_len).min(history.len());

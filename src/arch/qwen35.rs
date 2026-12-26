@@ -78,6 +78,15 @@ pub struct Qwen35<'m> {
     mtp_logits: Vec<f32>,
     // Partial-rotary width (first n_rot elems of each full-attn head rotated).
     n_rot: usize,
+    // Persistent prompt-inner block buffers (take/putback per call): the
+    // verify path calls forward_prompt_inner with T=3 dozens of times per
+    // generation; per-call allocation+zeroing of 17 buffers dominated it.
+    pbuf_x: Vec<f32>, pbuf_h: Vec<f32>, pbuf_tmp: Vec<f32>,
+    pbuf_qg: Vec<f32>, pbuf_k: Vec<f32>, pbuf_v: Vec<f32>, pbuf_a: Vec<f32>,
+    pbuf_gate: Vec<f32>, pbuf_up: Vec<f32>, pbuf_qkvz: Vec<f32>,
+    pbuf_u: Vec<f32>, pbuf_ba: Vec<f32>, pbuf_z: Vec<f32>,
+    pbuf_post: Vec<f32>, pbuf_o: Vec<f32>, pbuf_cos: Vec<f32>, pbuf_sin: Vec<f32>,
+    pbuf_bb: Vec<f32>, pbuf_ab2: Vec<f32>,
     // Decode scratch.
     x: Vec<f32>,
     h: Vec<f32>,
@@ -400,6 +409,12 @@ impl<'m> Qwen35<'m> {
             concat2: vec![0.0; 2 * embd],
             mtp_logits: vec![0.0; vocab],
             n_rot,
+            pbuf_x: Vec::new(), pbuf_h: Vec::new(), pbuf_tmp: Vec::new(),
+            pbuf_qg: Vec::new(), pbuf_k: Vec::new(), pbuf_v: Vec::new(), pbuf_a: Vec::new(),
+            pbuf_gate: Vec::new(), pbuf_up: Vec::new(), pbuf_qkvz: Vec::new(),
+            pbuf_u: Vec::new(), pbuf_ba: Vec::new(), pbuf_z: Vec::new(),
+            pbuf_post: Vec::new(), pbuf_o: Vec::new(), pbuf_cos: Vec::new(), pbuf_sin: Vec::new(),
+            pbuf_bb: Vec::new(), pbuf_ab2: Vec::new(),
             x: vec![0.0; embd], h: vec![0.0; embd], tmp: vec![0.0; embd],
             qgate: vec![0.0; 2 * q_dim], k_full: vec![0.0; kv_dim], v_full: vec![0.0; kv_dim],
             attn: vec![0.0; q_dim],
@@ -789,6 +804,13 @@ impl<'m> Qwen35<'m> {
         }
         if start_pos + ids.len() > self.kv_cap { return Err("kv cache capacity exceeded".into()); }
         const BLOCK_TOK: usize = 512;
+        // Env-gated section timers (SQUEEZE_MTP_PROFILE=1): attn / gdn / ffn /
+        // head buckets; remainder (embed, allocs, MTP catch-up) by subtraction.
+        let prof = std::env::var_os("SQUEEZE_MTP_PROFILE").is_some();
+        let prof_tfn = std::time::Instant::now();
+        let (mut prof_attn, mut prof_gdn, mut prof_ffn, mut prof_head, mut prof_catchup) = (0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64);
+        let mut prof_tl: Option<std::time::Instant> = None;
+        let mut prof_tc: Option<std::time::Instant> = None;
         let t_total = ids.len();
         let bt_cap = t_total.min(BLOCK_TOK);
         let embd = self.cfg.embedding_length as usize;
@@ -803,23 +825,28 @@ impl<'m> Qwen35<'m> {
         let (hk, hv, dk, dv) = (self.hk, self.hv, self.dk, self.dv);
         let (key_dim, value_dim, conv_dim) = (self.key_dim, self.value_dim, self.conv_dim);
         let n_rot = self.n_rot;
-        let mut xbuf = vec![0f32; bt_cap * embd];
-        let mut hbuf = vec![0f32; bt_cap * embd];
-        let mut tmpbuf = vec![0f32; bt_cap * embd];
-        let mut qgbuf = vec![0f32; bt_cap * 2 * q_dim];
-        let mut kbuf = vec![0f32; bt_cap * kv_dim];
-        let mut vbuf = vec![0f32; bt_cap * kv_dim];
-        let mut abuf = vec![0f32; bt_cap * q_dim];
-        let mut gatebuf = vec![0f32; bt_cap * ff];
-        let mut upbuf = vec![0f32; bt_cap * ff];
-        let mut qkvzbuf = vec![0f32; bt_cap * (2 * key_dim + 2 * value_dim)];
-        let mut ubuf = vec![0f32; bt_cap * conv_dim];
-        let mut babuf = vec![0f32; bt_cap * 2 * hv];
-        let mut zbuf = vec![0f32; bt_cap * value_dim];
-        let mut postbuf = vec![0f32; bt_cap * conv_dim];
-        let mut obuf = vec![0f32; bt_cap * value_dim];
-        let mut cosbuf = vec![0f32; bt_cap * (n_rot / 2)];
-        let mut sinbuf = vec![0f32; bt_cap * (n_rot / 2)];
+        // Persistent block buffers (take/putback): resize only zeroes when
+        // growing; steady-state verify calls (bt=3) reuse without touching
+        // the allocator. Every buffer is fully written before read below.
+        let mut xbuf = std::mem::take(&mut self.pbuf_x); xbuf.resize(bt_cap * embd, 0.0);
+        let mut hbuf = std::mem::take(&mut self.pbuf_h); hbuf.resize(bt_cap * embd, 0.0);
+        let mut tmpbuf = std::mem::take(&mut self.pbuf_tmp); tmpbuf.resize(bt_cap * embd, 0.0);
+        let mut qgbuf = std::mem::take(&mut self.pbuf_qg); qgbuf.resize(bt_cap * 2 * q_dim, 0.0);
+        let mut kbuf = std::mem::take(&mut self.pbuf_k); kbuf.resize(bt_cap * kv_dim, 0.0);
+        let mut vbuf = std::mem::take(&mut self.pbuf_v); vbuf.resize(bt_cap * kv_dim, 0.0);
+        let mut abuf = std::mem::take(&mut self.pbuf_a); abuf.resize(bt_cap * q_dim, 0.0);
+        let mut gatebuf = std::mem::take(&mut self.pbuf_gate); gatebuf.resize(bt_cap * ff, 0.0);
+        let mut upbuf = std::mem::take(&mut self.pbuf_up); upbuf.resize(bt_cap * ff, 0.0);
+        let mut qkvzbuf = std::mem::take(&mut self.pbuf_qkvz); qkvzbuf.resize(bt_cap * (2 * key_dim + 2 * value_dim), 0.0);
+        let mut ubuf = std::mem::take(&mut self.pbuf_u); ubuf.resize(bt_cap * conv_dim, 0.0);
+        let mut babuf = std::mem::take(&mut self.pbuf_ba); babuf.resize(bt_cap * 2 * hv, 0.0);
+        let mut zbuf = std::mem::take(&mut self.pbuf_z); zbuf.resize(bt_cap * value_dim, 0.0);
+        let mut postbuf = std::mem::take(&mut self.pbuf_post); postbuf.resize(bt_cap * conv_dim, 0.0);
+        let mut obuf = std::mem::take(&mut self.pbuf_o); obuf.resize(bt_cap * value_dim, 0.0);
+        let mut cosbuf = std::mem::take(&mut self.pbuf_cos); cosbuf.resize(bt_cap * (n_rot / 2), 0.0);
+        let mut sinbuf = std::mem::take(&mut self.pbuf_sin); sinbuf.resize(bt_cap * (n_rot / 2), 0.0);
+        let mut bb = std::mem::take(&mut self.pbuf_bb);
+        let mut ab2 = std::mem::take(&mut self.pbuf_ab2);
         let mut all_out = if all_logits { vec![0f32; t_total * self.vocab] } else { Vec::new() };
         let mut last_logits: Vec<f32> = Vec::new();
         let mut offset = 0usize;
@@ -856,6 +883,7 @@ impl<'m> Qwen35<'m> {
                     do_rmsnorm(self.m, l.attn_norm, eps, &xbuf[t * embd..(t + 1) * embd],
                                &mut hbuf[t * embd..(t + 1) * embd], &mut self.norm_w)?;
                 }
+                prof_tl = if prof { Some(std::time::Instant::now()) } else { None };
                 if let Some(f) = l.full {
                     do_matmat(self.m, f.attn_q, &hbuf[..bt * embd], bt, &mut qgbuf[..bt * 2 * q_dim], &mut self.ws)?;
                     do_matmat(self.m, f.attn_k, &hbuf[..bt * embd], bt, &mut kbuf[..bt * kv_dim], &mut self.ws)?;
@@ -958,8 +986,8 @@ impl<'m> Qwen35<'m> {
                     } else {
                         // Split beta/alpha land in babuf halves via two passes
                         // over a strided view: do them into temporary rows.
-                        let mut bb = vec![0f32; bt * hv];
-                        let mut ab2 = vec![0f32; bt * hv];
+                        bb.resize(bt * hv, 0.0);
+                        ab2.resize(bt * hv, 0.0);
                         do_matmat(self.m, gt.beta.unwrap(), &hbuf[..bt * embd], bt, &mut bb, &mut self.ws)?;
                         do_matmat(self.m, gt.alpha.unwrap(), &hbuf[..bt * embd], bt, &mut ab2, &mut self.ws)?;
                         for t in 0..bt {
@@ -971,15 +999,15 @@ impl<'m> Qwen35<'m> {
                     let small = &self.gdn_small[slot];
                     for t in 0..bt {
                         // u_t: fused rows are [q|k|v|z], u is the conv_dim prefix.
-                        let u_t: Vec<f32> = if gt.qkvz.is_some() {
-                            qkvzbuf[t * (2 * key_dim + 2 * value_dim)..t * (2 * key_dim + 2 * value_dim) + conv_dim].to_vec()
+                        let u_t: &[f32] = if gt.qkvz.is_some() {
+                            &qkvzbuf[t * (2 * key_dim + 2 * value_dim)..t * (2 * key_dim + 2 * value_dim) + conv_dim]
                         } else {
-                            ubuf[t * conv_dim..(t + 1) * conv_dim].to_vec()
+                            &ubuf[t * conv_dim..(t + 1) * conv_dim]
                         };
                         {
                             let hist_off = slot * (self.d_conv - 1) * conv_dim;
                             let hist = &mut self.conv_hist[hist_off..hist_off + (self.d_conv - 1) * conv_dim];
-                            conv1d_step(hist, &u_t, &small.conv, &mut postbuf[t * conv_dim..(t + 1) * conv_dim]);
+                            conv1d_step(hist, u_t, &small.conv, &mut postbuf[t * conv_dim..(t + 1) * conv_dim]);
                         }
                         if li == 0 && t == 0 && std::env::var_os("SQUEEZE_DEBUG_LOGITS").is_some() {
                             eprintln!("DBG L0 conv post[0..4]={:?} post[key..key+2]={:?} post[2key..2key+2]={:?}",
@@ -1031,6 +1059,11 @@ impl<'m> Qwen35<'m> {
                         eprintln!("DBG L{li} post-gdn x[0..4]={:?}", &xbuf[0..4]);
                     }
                 }
+                if let Some(t) = prof_tl {
+                    if l.full.is_some() { prof_attn += t.elapsed().as_secs_f64(); }
+                    else { prof_gdn += t.elapsed().as_secs_f64(); }
+                }
+                prof_tl = if prof { Some(std::time::Instant::now()) } else { None };
                 // ---- ffn ----
                 for t in 0..bt {
                     do_rmsnorm(self.m, l.post_norm, eps, &xbuf[t * embd..(t + 1) * embd],
@@ -1049,7 +1082,9 @@ impl<'m> Qwen35<'m> {
                         eprintln!("DBG L{li} t{t} x[0..4]={:?}", &xbuf[t * embd..t * embd + 4]);
                     }
                 }
+                if let Some(t) = prof_tl { prof_ffn += t.elapsed().as_secs_f64(); }
             }
+            prof_tl = if prof { Some(std::time::Instant::now()) } else { None };
             // ---- final norm (all rows: MTP catch-up needs every h row) ----
             for t in 0..bt {
                 do_rmsnorm(self.m, self.output_norm, eps, &xbuf[t * embd..(t + 1) * embd],
@@ -1069,6 +1104,8 @@ impl<'m> Qwen35<'m> {
                 do_add_bias(self.m, self.output_bias, &mut lg, &mut self.ws.scratch)?;
                 last_logits = lg;
             }
+            if let Some(t) = prof_tl { prof_head += t.elapsed().as_secs_f64(); }
+            prof_tc = if prof { Some(std::time::Instant::now()) } else { None };
             if self.mtp_active {
                 // Catch-up: shifted (token_t, h_{t-1}) pairs over this block;
                 // first token of the sequence has no predecessor (skipped).
@@ -1086,6 +1123,19 @@ impl<'m> Qwen35<'m> {
             self.state_pos += bt;
             offset += bt;
         }
+        if prof {
+            if let Some(t) = prof_tc { prof_catchup += t.elapsed().as_secs_f64(); }
+            let total = prof_tfn.elapsed().as_secs_f64();
+            eprintln!("prompt_inner bt={} total={total:.4}s attn={prof_attn:.4} gdn={prof_gdn:.4} ffn={prof_ffn:.4} head={prof_head:.4} catchup={prof_catchup:.4} rest={:.4}",
+                bt_cap, total - prof_attn - prof_gdn - prof_ffn - prof_head - prof_catchup);
+        }
+        // Put buffers back for reuse (dropped on any early-? error above).
+        self.pbuf_x = xbuf; self.pbuf_h = hbuf; self.pbuf_tmp = tmpbuf;
+        self.pbuf_qg = qgbuf; self.pbuf_k = kbuf; self.pbuf_v = vbuf; self.pbuf_a = abuf;
+        self.pbuf_gate = gatebuf; self.pbuf_up = upbuf; self.pbuf_qkvz = qkvzbuf;
+        self.pbuf_u = ubuf; self.pbuf_ba = babuf; self.pbuf_z = zbuf;
+        self.pbuf_post = postbuf; self.pbuf_o = obuf; self.pbuf_cos = cosbuf; self.pbuf_sin = sinbuf;
+        self.pbuf_bb = bb; self.pbuf_ab2 = ab2;
         if all_logits { Ok(all_out) } else { Ok(last_logits) }
     }
 
