@@ -63,7 +63,19 @@ pub struct Qwen35<'m> {
     gdn_state: Vec<f32>,
     conv_hist: Vec<f32>,
     state_pos: usize,
-    state_snap: Option<(Vec<f32>, Vec<f32>, usize)>,
+    state_snap: Option<(Vec<f32>, Vec<f32>, usize, Vec<f32>, bool)>,
+    // MTP (NextN) draft block (CPU slice): 1 full-attention layer + eh_proj,
+    // own Q8_0 KV (1 layer), pending trunk hidden row for shifted pairing.
+    mtp: Option<crate::config::MtpTensors>,
+    mtp_active: bool,
+    mtp_kv_k_codes: Vec<i8>,
+    mtp_kv_k_scales: Vec<u16>,
+    mtp_kv_v_codes: Vec<i8>,
+    mtp_kv_v_scales: Vec<u16>,
+    pending_h: Vec<f32>,
+    pending_valid: bool,
+    concat2: Vec<f32>,
+    mtp_logits: Vec<f32>,
     // Partial-rotary width (first n_rot elems of each full-attn head rotated).
     n_rot: usize,
     // Decode scratch.
@@ -227,6 +239,7 @@ impl<'m> Qwen35<'m> {
         };
         let idx_opt = |name: &str| m.tensors().iter().position(|t| t.name == name);
         let layers = crate::config::resolve_hybrid_layers(m, &cfg)?;
+        let mtp = crate::config::resolve_mtp_block(m, &cfg)?;
         let tok_embd = idx("token_embd.weight")?;
         let vocab = m.tensors()[tok_embd].dims[1] as usize;
         let output = idx_opt("output.weight").unwrap_or(tok_embd);
@@ -323,6 +336,41 @@ impl<'m> Qwen35<'m> {
                 }
             }
         }
+        if let Some(mt) = &mtp {
+            let l = &mt.layer;
+            expect_rows(m, l.attn_q, "mtp attn_q", 2 * cfg.head_count as usize * hd)?;
+            expect_rows(m, l.attn_k, "mtp attn_k", kv_dim)?;
+            expect_rows(m, l.attn_v, "mtp attn_v", kv_dim)?;
+            let (oc, _) = dims_of(m, l.attn_out);
+            let qd = cfg.head_count as usize * hd;
+            if oc != qd {
+                return Err(format!("mtp attn_output: expected cols {qd}, got {oc}"));
+            }
+            let (ec, er) = dims_of(m, mt.eh_proj);
+            if ec != 2 * embd || er != embd {
+                return Err(format!("nextn.eh_proj: expected dims [{}, {embd}], got [{ec}, {er}]", 2 * embd));
+            }
+            for (ti, what) in [(mt.enorm, "nextn.enorm"), (mt.hnorm, "nextn.hnorm")] {
+                let (c1, _) = dims_of(m, ti);
+                if c1 != embd {
+                    return Err(format!("{what}: expected len {embd}, got {c1}"));
+                }
+            }
+            if let Some(ti) = mt.shared_head_norm {
+                let (c1, _) = dims_of(m, ti);
+                if c1 != embd {
+                    return Err(format!("nextn.shared_head_norm: expected len {embd}, got {c1}"));
+                }
+            }
+            for (oti, what) in [(mt.embed_tokens, "nextn.embed_tokens"), (mt.shared_head_head, "nextn.shared_head_head")] {
+                if let Some(ti) = oti {
+                    let (c1, r1) = dims_of(m, ti);
+                    if c1 != embd || r1 != vocab {
+                        return Err(format!("{what}: expected dims [{embd}, {vocab}], got [{c1}, {r1}]"));
+                    }
+                }
+            }
+        }
         let q_dim = cfg.head_count as usize * hd;
         Ok(Qwen35 {
             m, cfg, layers, tok_embd, vocab,
@@ -341,6 +389,16 @@ impl<'m> Qwen35<'m> {
             conv_hist: vec![0.0; n_gdn * (d_conv - 1) * conv_dim],
             state_pos: 0,
             state_snap: None,
+            mtp_active: mtp.is_some() && std::env::var_os("SQUEEZE_NO_SPEC").is_none(),
+            mtp,
+            mtp_kv_k_codes: vec![0; kv_cap * kv_dim],
+            mtp_kv_k_scales: vec![0; kv_cap * (kv_dim / 32)],
+            mtp_kv_v_codes: vec![0; kv_cap * kv_dim],
+            mtp_kv_v_scales: vec![0; kv_cap * (kv_dim / 32)],
+            pending_h: vec![0.0; embd],
+            pending_valid: false,
+            concat2: vec![0.0; 2 * embd],
+            mtp_logits: vec![0.0; vocab],
             n_rot,
             x: vec![0.0; embd], h: vec![0.0; embd], tmp: vec![0.0; embd],
             qgate: vec![0.0; 2 * q_dim], k_full: vec![0.0; kv_dim], v_full: vec![0.0; kv_dim],
@@ -360,26 +418,163 @@ impl<'m> Qwen35<'m> {
     pub fn vocab(&self) -> usize { self.vocab }
     pub fn state_pos(&self) -> usize { self.state_pos }
 
-    /// Zero all recurrent state (GDN matrices + conv histories); KV rows are
-    /// logically truncated (overwritten by replay from position 0).
+    /// Zero all recurrent state (GDN matrices + conv histories + MTP
+    /// KV/pending); KV rows are logically truncated (overwritten by replay
+    /// from position 0).
     pub fn reset_state(&mut self) {
         for v in self.gdn_state.iter_mut() { *v = 0.0; }
         for v in self.conv_hist.iter_mut() { *v = 0.0; }
+        for v in self.mtp_kv_k_codes.iter_mut() { *v = 0; }
+        for v in self.mtp_kv_k_scales.iter_mut() { *v = 0; }
+        for v in self.mtp_kv_v_codes.iter_mut() { *v = 0; }
+        for v in self.mtp_kv_v_scales.iter_mut() { *v = 0; }
+        self.pending_valid = false;
         self.state_pos = 0;
     }
 
-    /// Snapshot recurrent state into the internal slot (for a future
-    /// speculative-verify restore; server v1 does not use it).
+    /// Snapshot recurrent state (+ MTP pending hidden) into the internal
+    /// slot, for speculative-verify restore. MTP KV rows are NOT snapshotted:
+    /// replay rewrites them by position (same trick as trunk KV garbage).
     pub fn snapshot_state(&mut self) {
-        self.state_snap = Some((self.gdn_state.clone(), self.conv_hist.clone(), self.state_pos));
+        self.state_snap = Some((self.gdn_state.clone(), self.conv_hist.clone(), self.state_pos,
+                                self.pending_h.clone(), self.pending_valid));
     }
 
     pub fn restore_state(&mut self) {
-        if let Some((s, c, p)) = self.state_snap.take() {
+        if let Some((s, c, p, ph, pv)) = self.state_snap.take() {
             self.gdn_state = s;
             self.conv_hist = c;
             self.state_pos = p;
+            self.pending_h = ph;
+            self.pending_valid = pv;
         }
+    }
+
+    pub fn mtp_available(&self) -> bool { self.mtp_active }
+
+    pub fn mtp_pending_h(&self) -> Option<&[f32]> {
+        if self.mtp_active && self.pending_valid { Some(&self.pending_h[..]) } else { None }
+    }
+
+    /// One MTP block step: embed `token_id`, fuse with `h_prev` (trunk hidden
+    /// at pos-1) via eh_proj, run the full-attention block (writing MTP KV at
+    /// `pos`), return the post-shared_head_norm hidden (next step's h_prev).
+    /// No LM head here — catch-up callers skip it (417 MB saved per token);
+    /// `mtp_draft` adds the head and argmaxes.
+    fn mtp_step(&mut self, token_id: u32, h_prev: &[f32], pos: usize) -> Res<Vec<f32>> {
+        let mt = self.mtp.expect("mtp_step requires resolved MTP block");
+        let embd = self.cfg.embedding_length as usize;
+        let ff = self.cfg.feed_forward_length as usize;
+        let hd = self.cfg.head_dim() as usize;
+        let kv_dim = (self.cfg.head_count_kv * hd as u64) as usize;
+        let heads = self.cfg.head_count as usize;
+        let kv_heads = self.cfg.head_count_kv as usize;
+        let group = (heads / kv_heads.max(1)) as usize;
+        let eps = self.cfg.norm_rms_eps as f32;
+        // embed token (dedicated nextn embed table if present, else trunk)
+        let emb_ti = mt.embed_tokens.unwrap_or(self.tok_embd);
+        {
+            let t = &self.m.tensors()[emb_ti];
+            let (per, bb, _) = crate::gguf::type_block(t.ty).unwrap();
+            let rb = embd / per as usize * bb as usize;
+            let bytes = self.m.tensor_bytes(t);
+            let row = &bytes[token_id as usize * rb..(token_id as usize + 1) * rb];
+            quant::dequant_row(t.ty, row, &mut self.x).map_err(|e| e.to_string())?;
+        }
+        do_rmsnorm(self.m, mt.enorm, eps, &self.x, &mut self.concat2[..embd], &mut self.norm_w)?;
+        do_rmsnorm(self.m, mt.hnorm, eps, h_prev, &mut self.concat2[embd..], &mut self.norm_w)?;
+        do_matvec(self.m, mt.eh_proj, &self.concat2.clone(), &mut self.x, &mut self.ws)?;
+        let l = mt.layer;
+        self.rope_tables(pos);
+        do_rmsnorm(self.m, l.attn_norm, eps, &self.x, &mut self.h, &mut self.norm_w)?;
+        do_matvec(self.m, l.attn_q, &self.h, &mut self.qgate, &mut self.ws)?;
+        do_matvec(self.m, l.attn_k, &self.h, &mut self.k_full, &mut self.ws)?;
+        do_matvec(self.m, l.attn_v, &self.h, &mut self.v_full, &mut self.ws)?;
+        if let Some(ti) = l.attn_q_norm {
+            let t = &self.m.tensors()[ti];
+            quant::dequant_row(t.ty, self.m.tensor_bytes(t), &mut self.norm_w[..hd]).map_err(|e| e.to_string())?;
+            let w: Vec<f32> = self.norm_w[..hd].to_vec();
+            for hh in 0..heads {
+                qk_norm_inplace(&mut self.qgate[hh * 2 * hd..hh * 2 * hd + hd], &w, eps);
+            }
+        }
+        if let Some(ti) = l.attn_k_norm {
+            let t = &self.m.tensors()[ti];
+            quant::dequant_row(t.ty, self.m.tensor_bytes(t), &mut self.norm_w[..hd]).map_err(|e| e.to_string())?;
+            let w: Vec<f32> = self.norm_w[..hd].to_vec();
+            for hh in 0..kv_heads {
+                qk_norm_inplace(&mut self.k_full[hh * hd..(hh + 1) * hd], &w, eps);
+            }
+        }
+        rope_partial_rotate(&mut self.qgate, heads, 2 * hd, self.n_rot, &self.rope_cos, &self.rope_sin);
+        rope_partial_rotate(&mut self.k_full, kv_heads, hd, self.n_rot, &self.rope_cos, &self.rope_sin);
+        let kv_off = pos * kv_dim;
+        let kv_soff = pos * (kv_dim / 32);
+        for c in 0..kv_dim / 32 {
+            self.mtp_kv_k_scales[kv_soff + c] = quant::quantize_q8_0_block(
+                &self.k_full[c * 32..(c + 1) * 32], &mut self.mtp_kv_k_codes[kv_off + c * 32..kv_off + (c + 1) * 32]);
+            self.mtp_kv_v_scales[kv_soff + c] = quant::quantize_q8_0_block(
+                &self.v_full[c * 32..(c + 1) * 32], &mut self.mtp_kv_v_codes[kv_off + c * 32..kv_off + (c + 1) * 32]);
+        }
+        let scale = (hd as f32).sqrt().recip();
+        for head in 0..heads {
+            let kvh = head / group;
+            let qb = head * hd;
+            for t in 0..=pos {
+                let row = t * kv_dim;
+                let srow = t * (kv_dim / 32);
+                let s = kv_dot(&self.qgate[head * 2 * hd..head * 2 * hd + hd],
+                               &self.mtp_kv_k_codes[row..row + kv_dim],
+                               &self.mtp_kv_k_scales[srow..srow + kv_dim / 32], kvh * hd, hd);
+                self.scores[t] = s * scale;
+            }
+            softmax(&mut self.scores[..=pos]);
+            self.attn[qb..qb + hd].fill(0.0);
+            for t in 0..=pos {
+                let p = self.scores[t];
+                if p == 0.0 { continue; }
+                let row = t * kv_dim;
+                let srow = t * (kv_dim / 32);
+                let (dst, vc, vs) = (&mut self.attn[qb..qb + hd],
+                                     &self.mtp_kv_v_codes[row..row + kv_dim],
+                                     &self.mtp_kv_v_scales[srow..srow + kv_dim / 32]);
+                kv_accum(dst, p, vc, vs, kvh * hd, hd);
+            }
+            for j in 0..hd {
+                self.attn[qb + j] *= sigmoid(self.qgate[head * 2 * hd + hd + j]);
+            }
+        }
+        do_matvec(self.m, l.attn_out, &self.attn, &mut self.tmp, &mut self.ws)?;
+        for i in 0..embd { self.x[i] += self.tmp[i]; }
+        do_rmsnorm(self.m, l.ffn_norm, eps, &self.x, &mut self.h, &mut self.norm_w)?;
+        do_matvec(self.m, l.ffn_gate, &self.h, &mut self.gate, &mut self.ws)?;
+        do_matvec(self.m, l.ffn_up, &self.h, &mut self.up, &mut self.ws)?;
+        for i in 0..ff {
+            let gv = self.gate[i];
+            self.mid[i] = silu(gv) * self.up[i];
+        }
+        do_matvec(self.m, l.ffn_down, &self.mid, &mut self.tmp, &mut self.ws)?;
+        for i in 0..embd { self.x[i] += self.tmp[i]; }
+        let norm_ti = mt.shared_head_norm.unwrap_or(self.output_norm);
+        do_rmsnorm(self.m, norm_ti, eps, &self.x, &mut self.tmp, &mut self.norm_w)?;
+        Ok(self.tmp.clone())
+    }
+
+    /// Greedy MTP draft step: run the block for `token_id` at `pos` with
+    /// previous hidden `h_prev`, project through the shared head, return
+    /// (argmax token, h_out) for chaining the next draft step.
+    pub fn mtp_draft(&mut self, token_id: u32, h_prev: &[f32], pos: usize) -> Res<(u32, Vec<f32>)> {
+        if !self.mtp_active { return Err("mtp not available".into()); }
+        if token_id as usize >= self.vocab { return Err("token id out of vocab".into()); }
+        if pos >= self.kv_cap { return Err("kv cache capacity exceeded".into()); }
+        let mt = self.mtp.expect("mtp_active implies resolved block");
+        let h_out = self.mtp_step(token_id, h_prev, pos)?;
+        let head_ti = mt.shared_head_head.unwrap_or(self.output);
+        do_matvec(self.m, head_ti, &h_out, &mut self.mtp_logits, &mut self.ws)?;
+        if head_ti == self.output {
+            do_add_bias(self.m, self.output_bias, &mut self.mtp_logits, &mut self.ws.scratch)?;
+        }
+        Ok((crate::sample::argmax(&self.mtp_logits), h_out))
     }
 
     fn rope_tables(&mut self, pos: usize) {
@@ -571,6 +766,18 @@ impl<'m> Qwen35<'m> {
         do_rmsnorm(self.m, self.output_norm, eps, &self.x, &mut self.h, &mut self.norm_w)?;
         do_matvec(self.m, self.output, &self.h, &mut self.logits, &mut self.ws)?;
         do_add_bias(self.m, self.output_bias, &mut self.logits, &mut self.ws.scratch)?;
+        if self.mtp_active {
+            // Catch-up: pair this token with the previous hidden row (shifted
+            // pairing); self.h currently holds h_t — preserve it across the
+            // scratch reuse inside mtp_step.
+            let h_new = self.h.clone();
+            if self.pending_valid {
+                let prev = self.pending_h.clone();
+                self.mtp_step(token_id, &prev, pos)?;
+            }
+            self.pending_h = h_new;
+            self.pending_valid = true;
+        }
         self.state_pos += 1;
         Ok(&self.logits)
     }
@@ -843,12 +1050,12 @@ impl<'m> Qwen35<'m> {
                     }
                 }
             }
-            // ---- logits for this block ----
+            // ---- final norm (all rows: MTP catch-up needs every h row) ----
+            for t in 0..bt {
+                do_rmsnorm(self.m, self.output_norm, eps, &xbuf[t * embd..(t + 1) * embd],
+                           &mut hbuf[t * embd..(t + 1) * embd], &mut self.norm_w)?;
+            }
             if all_logits {
-                for t in 0..bt {
-                    do_rmsnorm(self.m, self.output_norm, eps, &xbuf[t * embd..(t + 1) * embd],
-                               &mut hbuf[t * embd..(t + 1) * embd], &mut self.norm_w)?;
-                }
                 let dst = &mut all_out[offset * self.vocab..(offset + bt) * self.vocab];
                 do_matmat(self.m, self.output, &hbuf[..bt * embd], bt, dst, &mut self.ws)?;
                 for t in 0..bt {
@@ -857,11 +1064,24 @@ impl<'m> Qwen35<'m> {
                 }
             } else if offset + bt == t_total {
                 let last = (bt - 1) * embd;
-                do_rmsnorm(self.m, self.output_norm, eps, &xbuf[last..last + embd], &mut self.h, &mut self.norm_w)?;
                 let mut lg = vec![0f32; self.vocab];
-                do_matvec(self.m, self.output, &self.h, &mut lg, &mut self.ws)?;
+                do_matvec(self.m, self.output, &hbuf[last..last + embd], &mut lg, &mut self.ws)?;
                 do_add_bias(self.m, self.output_bias, &mut lg, &mut self.ws.scratch)?;
                 last_logits = lg;
+            }
+            if self.mtp_active {
+                // Catch-up: shifted (token_t, h_{t-1}) pairs over this block;
+                // first token of the sequence has no predecessor (skipped).
+                for t in 0..bt {
+                    let h_prev: Vec<f32> = if t == 0 {
+                        if self.pending_valid { self.pending_h.clone() } else { continue; }
+                    } else {
+                        hbuf[(t - 1) * embd..t * embd].to_vec()
+                    };
+                    self.mtp_step(ids[offset + t], &h_prev, bstart + t)?;
+                }
+                self.pending_h.copy_from_slice(&hbuf[(bt - 1) * embd..bt * embd]);
+                self.pending_valid = true;
             }
             self.state_pos += bt;
             offset += bt;
@@ -874,9 +1094,9 @@ impl<'m> Qwen35<'m> {
         Ok(&self.logits)
     }
 
-    /// Logits for every input position ([T][vocab]). NOTE: advances state
-    /// like any forward; the server disables speculation for hybrid archs
-    /// in v1 (no rollback of rejected drafts is possible).
+    /// Logits for every input position ([T][vocab]). Advances state like any
+    /// forward (incl. MTP catch-up); the server's MTP verify path snapshots
+    /// before calling this and restores+replays on partial acceptance.
     pub fn forward_prompt_all(&mut self, ids: &[u32], start_pos: usize) -> Res<Vec<f32>> {
         self.forward_prompt_inner(ids, start_pos, true)
     }
