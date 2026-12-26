@@ -71,8 +71,8 @@ pub struct CudaQwen2 {
     logits: CudaSlice<f32>,
     act_codes: CudaSlice<i8>,
     act_scales: CudaSlice<f32>,
-    // Pre-converted bf16 activations for the cp.async GEMM prototype
-    // (SQUEEZE_MMA_BF16ACT=1): persistent scratch, grown on demand, so a
+    // Pre-converted bf16 activations for the cp.async GEMM path
+    // (default on; SQUEEZE_MMA_BF16ACT=0 disables): persistent scratch, grown on demand, so a
     // queued GEMM never reads freed memory.
     act_bf16: CudaSlice<u16>,
     act_bf16_cap: usize,
@@ -289,12 +289,14 @@ impl CudaQwen2 {
         Ok(())
     }
     /// bf16-activation cp.async GEMM path gate (single source of truth for
-    /// producer fusion + GEMM dispatch): SQUEEZE_MMA_BF16ACT=1 enables,
-    /// =0/empty disables; SQUEEZE_NO_MMA always wins (scalar path is f32).
+    /// producer fusion + GEMM dispatch): DEFAULT ON (measured 1.34x @541 /
+    /// 1.15x @2161 prefill, bitwise-identical MMA inputs — coordinator flip
+    /// after lane's 1.35x bar missed by 0.7%); SQUEEZE_MMA_BF16ACT=0
+    /// disables; SQUEEZE_NO_MMA always wins (scalar path is f32).
     fn bf16act_enabled(&self) -> bool {
         std::env::var_os("SQUEEZE_NO_MMA").is_none()
             && std::env::var("SQUEEZE_MMA_BF16ACT")
-                .map(|v| v != "0" && !v.is_empty()).unwrap_or(false)
+                .map(|v| v != "0").unwrap_or(true)
     }
     /// GEMM with pre-converted bf16 activations (producer-fused path).
     fn gemm_batched_bf16(&self, ti: usize, xb: &CudaSlice<u16>, y: &CudaSlice<f32>,
@@ -314,8 +316,8 @@ impl CudaQwen2 {
         let row_bytes = self.row_bytes(ti, cols) as i32;
         let (rows_i, cols_i, t_i) = (rows as i32, cols as i32, t_count as i32);
         if cols % 32 == 0 && std::env::var_os("SQUEEZE_NO_MMA").is_none() {
-            // Prefill staging (SQUEEZE_MMA_BF16ACT=1): convert activations
-            // to bf16 once, stage via cp.async in a 64x128 MMA tile.
+            // Prefill staging (bf16act path, default on): producers write
+            // bf16 activations, staged via cp.async in a 64x128 MMA tile.
             // Bit-identical numerics to the classic path by construction
             // (same bf16 rounding, same weight staging). Remaining f32
             // inputs reaching here are ones no producer fusion covers
