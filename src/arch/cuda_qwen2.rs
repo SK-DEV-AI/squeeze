@@ -71,6 +71,11 @@ pub struct CudaQwen2 {
     logits: CudaSlice<f32>,
     act_codes: CudaSlice<i8>,
     act_scales: CudaSlice<f32>,
+    // Pre-converted bf16 activations for the cp.async GEMM prototype
+    // (SQUEEZE_MMA_BF16ACT=1): persistent scratch, grown on demand, so a
+    // queued GEMM never reads freed memory.
+    act_bf16: CudaSlice<u16>,
+    act_bf16_cap: usize,
     // GPU Q8_0 KV: [layer][pos][kv_dim] i8 codes + f32 scales [layer][pos][kv_dim/32]
     kv_k_codes: CudaSlice<i8>, kv_k_scales: CudaSlice<f32>,
     kv_v_codes: CudaSlice<i8>, kv_v_scales: CudaSlice<f32>,
@@ -127,7 +132,7 @@ impl CudaQwen2 {
         for name in ["gemv_kernel", "copy_dequant_kernel", "rmsnorm_kernel", "add_bias_kernel",
                      "add_inplace_kernel", "silu_mul_kernel", "copy_f32_kernel", "rope_kernel",
                      "attn_kernel_q8", "attn_batched_kernel_q8", "attn_fa2_kernel_q8_128", "attn_fa2_kernel_q8_256", "attn_split_kernel_q8_128", "attn_split_kernel_q8_256", "attn_split_combine_kernel", "attn_kernel_q8s128", "quantize_q8_batched_kernel", "quantize_q8_kernel", "gemv_int8_kernel", "gemv_q6k_int8_kernel",
-                     "rmsnorm_batched_kernel", "gemm_tiled_kernel", "gemm_mma_kernel", "gemm_mma_128x64", "gemm_mma_64x128", "gemm_mma_128x128", "add_bias_batched_kernel", "qknorm_kernel", "gemv_q4k_int8_kernel",
+                     "rmsnorm_batched_kernel", "gemm_tiled_kernel", "gemm_mma_kernel", "gemm_mma_128x64", "gemm_mma_64x128", "gemm_mma_128x128", "f32_to_bf16_kernel", "gemm_mma_bf16x_64x128", "add_bias_batched_kernel", "qknorm_kernel", "gemv_q4k_int8_kernel",
                      "rope_batched_kernel", "copy_rows_dequant_kernel",
                      "copy_dequant_token_graph_kernel", "rope_kernel_graph",
                      "quantize_q8_kv_graph_kernel", "attn_kernel_q8_graph", "attn_kernel_q8s128_graph"] {
@@ -193,6 +198,8 @@ impl CudaQwen2 {
             logits: alloc(vocab)?,
             act_codes: alloc_stream.alloc_zeros::<i8>(8192).map_err(|e| e.to_string())?,
             act_scales: alloc(256)?,
+            act_bf16: alloc_stream.alloc_zeros::<u16>(0).map_err(|e| e.to_string())?,
+            act_bf16_cap: 0,
             kv_k_codes: alloc_stream.alloc_zeros::<i8>(nl * kv_cap * kv_dim).map_err(|e| e.to_string())?,
             kv_k_scales: alloc(nl * kv_cap * (kv_dim / 32))?,
             kv_v_codes: alloc_stream.alloc_zeros::<i8>(nl * kv_cap * kv_dim).map_err(|e| e.to_string())?,
@@ -281,13 +288,36 @@ impl CudaQwen2 {
                 [src, &self.tensors_dev[ti], &ty, dst, &ni, &eps]);
         Ok(())
     }
-    fn gemm_batched(&self, ti: usize, x: &CudaSlice<f32>, y: &CudaSlice<f32>,
+    fn gemm_batched(&mut self, ti: usize, x: &CudaSlice<f32>, y: &CudaSlice<f32>,
                     rows: usize, cols: usize, t_count: usize) -> Res<()> {
         if cols % 32 != 0 { return Err("gemm_batched: cols%32!=0".into()); }
         let ty = self.ty_of(ti) as i32;
         let row_bytes = self.row_bytes(ti, cols) as i32;
         let (rows_i, cols_i, t_i) = (rows as i32, cols as i32, t_count as i32);
         if cols % 32 == 0 && std::env::var_os("SQUEEZE_NO_MMA").is_none() {
+            // Prefill staging prototype (SQUEEZE_MMA_BF16ACT=1): convert
+            // activations to bf16 once, stage via cp.async in a 64x128 MMA
+            // tile. Bit-identical numerics to the classic path by
+            // construction (same bf16 rounding, same weight staging).
+            let bf16act = std::env::var("SQUEEZE_MMA_BF16ACT")
+                .map(|v| v != "0" && !v.is_empty()).unwrap_or(false);
+            if bf16act {
+                let n = t_count * cols;
+                if n > self.act_bf16_cap {
+                    self.stream.synchronize().map_err(|e| e.to_string())?;
+                    self.act_bf16 = unsafe { self.stream.alloc::<u16>(n) }.map_err(|e| e.to_string())?;
+                    self.act_bf16_cap = n;
+                }
+                let n_i = n as i32;
+                let n4 = (n / 4) as u32;
+                let cgrid = (((n4 + BLOCK - 1) / BLOCK).min(2048), 1, 1);
+                launch!(self, "f32_to_bf16_kernel", cgrid, BLOCK, 0,
+                        [x, &self.act_bf16, &n_i]);
+                let grid = (((rows as u32) + 63) / 64, ((t_count as u32) + 127) / 128, 1);
+                launch!(self, "gemm_mma_bf16x_64x128", grid, BLOCK, 0,
+                        [&self.tensors_dev[ti], &self.act_bf16, y, &rows_i, &cols_i, &ty, &row_bytes, &t_i]);
+                return Ok(());
+            }
             let (name, bm, bn): (&str, u32, u32) = match std::env::var("SQUEEZE_MMA_CFG").ok().as_deref() {
                 Some("128x64") => ("gemm_mma_128x64", 128, 64),
                 Some("64x128") => ("gemm_mma_64x128", 64, 128),
@@ -668,7 +698,6 @@ impl CudaQwen2 {
         for li in range.clone() {
             let l = self.layers[li];
             let use_swa_rope = self.cfg.rope_freq_base_swa.is_some() && self.cfg.is_swa(li);
-            let freqs_dev: &CudaSlice<f32> = if use_swa_rope { self.freqs_swa_dev.as_ref().unwrap() } else { &self.freqs_main_dev };
             let attn_f = if use_swa_rope { self.attn_swa } else { self.attn_main };
             // rmsnorm batched x -> h
             {
@@ -692,12 +721,12 @@ impl CudaQwen2 {
                 let pairs = (t_count * heads * hd / 2) as u32;
                 let pairs_i = pairs as i32;
                 launch!(self, "rope_batched_kernel", ((pairs + BLOCK - 1) / BLOCK, 1, 1), BLOCK, 0,
-                        [&mut qbuf, &h_i, &hd_i, &pos_i, freqs_dev, &attn_f, &stride_q, &pairs_i]);
+                        [&mut qbuf, &h_i, &hd_i, &pos_i, if use_swa_rope { self.freqs_swa_dev.as_ref().unwrap() } else { &self.freqs_main_dev }, &attn_f, &stride_q, &pairs_i]);
                 let (kh_i, stride_k) = (kv_heads as i32, kv_dim as i32);
                 let pairs_k = (t_count * kv_heads * hd / 2) as u32;
                 let pairs_k_i = pairs_k as i32;
                 launch!(self, "rope_batched_kernel", ((pairs_k + BLOCK - 1) / BLOCK, 1, 1), BLOCK, 0,
-                        [&mut kbuf, &kh_i, &hd_i, &pos_i, freqs_dev, &attn_f, &stride_k, &pairs_k_i]);
+                        [&mut kbuf, &kh_i, &hd_i, &pos_i, if use_swa_rope { self.freqs_swa_dev.as_ref().unwrap() } else { &self.freqs_main_dev }, &attn_f, &stride_k, &pairs_k_i]);
             }
             // kv store batched (Q8_0 quantize)
             {
