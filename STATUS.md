@@ -39,7 +39,7 @@ Legend: ✅ built+verified · 🟡 partial · ⬜ not built · 🚫 n/a this har
 | 7 | Attention CPU | 🟡 | naive causal loops, correct; SWA clamp implemented (session 2); no flash-style blocking on CPU (fine ≤8k ctx) |
 | 8 | KV cache | 🟡 | Q8_0 KV on CPU (f16 scales) AND GPU (f32 scales, session 2); prefix reuse across server turns ✅. TurboQuant KV ⬜ (fork-only upstream), paged KV ⬜, SSD tier ⬜ |
 | 9 | Threading | ✅ | persistent pool, P-core affinity (verified live cpu 0/2/4/6), 4 workers optimal here |
-| 10 | Speculation | 🟡 | prompt-lookup built (greedy-only, JSON-span guarded, exact-output verified, drafts accept 8/8 on repetitive text). MTP/EAGLE/DFlash draft models ⬜ (need fitting pairs per model-lab MODEL-SWEEP) |
+| 10 | Speculation | 🟡 | prompt-lookup built (greedy-only, JSON-span guarded, exact-output verified, drafts accept 8/8 on repetitive text). **MTP CPU slice done** (Qwen3.5-NextN: byte-identical greedy, acceptance 0.66–0.70 measured, but 0.60–0.69× SLOWER on CPU via small-T verify path → default-off `SQUEEZE_MTP_N=2` enables). CUDA slice + acceptance-parity measurement in flight. EAGLE/DFlash ⬜ |
 | 11 | Sampling | ✅ | greedy/temp/top-k/top-p/repeat-penalty (deterministic RNG; penalty via OpenAI body field, epoch-mark O(n)) |
 | 12 | Chat template | 🟡 | mini-Jinja subset (if/for/set/is-tests/tojson/length/first/last/namespace+set-attr/cond-expr/`in`/slice/methods split-lstrip-rstrip-strip-join), HF-identical ids on Qwen2.5 AND Qwen3 templates (verified vs jinja2+tokenizers). Remaining gaps: macros, other filters/tests (selectattr, cycle...), loopcontrols — loud errors, add per template that needs them |
 | 13 | Server | 🟡 | OpenAI-compat HTTP, SSE streaming, prefix-KV reuse; thread-per-connection + lock-free /health+/v1/models + disconnect cancellation (M24); **multi-model serving (U1 done)**: `model`-field routing (canonical name + stem/filename aliases), lazy load, LRU eviction via SQUEEZE_MAX_MODELS, per-model history/KV. Generations serialise on one mutex (one GPU); continuous batching = U2 phase 2, deferred by decision |
@@ -244,7 +244,7 @@ row updates above; this list is the single place to check "did we forget".
 - ~~FA2 query-blocked prefill attention~~ DONE (749→1058 tok/s @541, 307→630 @2161 on 1.7B; scores-index race found via real Gemma file and fixed).
 - ~~CUDA graphs decode~~ DONE for CudaQwen2 (+3.9%/+5.8%), CudaGemma (+2.8%), CudaQwen35 (+4.7% measured, byte-identical; device token/pos buffers, SQUEEZE_NO_GRAPHS escape).
 - ldmatrix/cp.async double-buffered MMA staging (audit2 #3): prefill GEMM headroom 2-3×.
-- MTP-head speculation (audit2 #4): needs fitting draft pair in 4 GiB; research per target model.
+- MTP: CPU slice done default-OFF (acceptance 0.66–0.70 healthy but CPU verify rounds cost ~2.6 tok-equiv → 0.60–0.69× slower; re-enable triggers: quant.rs small-T matmat lands, or CUDA slice wins). CUDA parity measurement owed (llama issue #26750 CUDA-acceptance-collapse class — draft argmax CPU vs CUDA must be checked before trusting CUDA tok/s). Sampling (temp>0 rejection sampling) not implemented — hard-gated temp==0/repeat==1. CLI run path trunk-only (catch-up runs, no drafting). See ../mtp-research/REPORT.md.
 - CPU split decode/prefill thread pools (audit2 #8): pool resize between phases; measure on 1.7B, not 0.5B.
 - THP hugepages: measure dTLB pressure first (perf), then madvise if real (~2%).
 - CPU small-T (<8) Q4_K matmat generic path (quant lane follow-up; T≥8 tiled ✓).
