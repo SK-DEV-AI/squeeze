@@ -274,6 +274,24 @@ row updates above; this list is the single place to check "did we forget".
 - MoE experts-in-RAM + U4 partial offload: after 16 GiB dual-channel upgrade.
 - Multimodal (audit2 §3 sketch: CPU encoder + GPU projector, Gemma-3 first) and looped transformers (§4: design hooks in Decoder v2 only) — build when target checkpoints/use-case exist.
 
+## Base completion checklist (user order 2026-12-27: NO new model families until base finished + polished)
+
+Definition of done for the base engine. Gemma4 (next family candidate) starts only when every item here is ✅ or explicitly deferred-by-decision with user sign-off.
+
+- [ ] Prefill: weight-repack prototype measured (running); Stream-K/split-K decision (numerics-changing — needs user sanction)
+- [ ] Prefill: FA2 attention share at long T addressed or measured-maxed (NO_FA2 deltas recorded; long-context prefill profile per arch)
+- [ ] Qwen35 CUDA long-context decode measured @8K; split-KV ported if the cliff exists there too
+- [ ] MoE CUDA split-KV decode (≥8K trigger — measure on Franken @8K, port if cliff)
+- [ ] MTP: graph-captured draft steps measured (enable decision); CPU verify numerics-transparency decision (accept near-tie flips or keep token-loop exactness)
+- [ ] GDN scan fast variants decision (modes 1/2/4: +36–45% CPU prefill but flip greedy tokens — accept divergence or keep bit-exact mode 3 only)
+- [ ] SqrtSoftplus logf device port (only if a sqrt-softplus checkpoint is adopted; otherwise stays trigger-deferred)
+- [ ] try_capture_graph dedup (cosmetic refactor follow-up)
+- [ ] inspect support column (minor)
+- [ ] Polish pass: full test suite + all-arch CPU≡CUDA greedy sweep on real files, bench harness refresh, README/CODEMAP factual refresh, remove env-gated dead prototypes or keep-with-reason documented
+- [ ] User-side: suspend/resume unlock test + reboot (toggle module activation already built+embedded)
+
+Explicitly NOT base blockers (trigger-gated by decision/hardware): continuous batching, TurboQuant/Q4_0 KV ≥32K, expert streaming (16 GiB), multimodal (checkpoint-gated), PGO/BOLT (kernel-freeze), SSD KV tiering.
+
 ## Audit-2 merge (2026-12-24, from ../audit2-research/REPORT.md)
 
 Broad field audit (571 lines) of implemented + planned systems.
