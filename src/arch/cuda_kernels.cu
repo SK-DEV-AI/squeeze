@@ -2748,3 +2748,247 @@ extern "C" __global__ void gemm_batched_q4k_t4(const uint8_t* w, const int8_t* c
 extern "C" __global__ void gemm_batched_scalar_t2(const uint8_t* w, const float* x, float* y, int rows, int cols, int ty, int row_bytes) { gemm_batched_scalar_impl<2>(w, x, y, rows, cols, ty, row_bytes); }
 extern "C" __global__ void gemm_batched_scalar_t3(const uint8_t* w, const float* x, float* y, int rows, int cols, int ty, int row_bytes) { gemm_batched_scalar_impl<3>(w, x, y, rows, cols, ty, row_bytes); }
 extern "C" __global__ void gemm_batched_scalar_t4(const uint8_t* w, const float* x, float* y, int rows, int cols, int ty, int row_bytes) { gemm_batched_scalar_impl<4>(w, x, y, rows, cols, ty, row_bytes); }
+
+// ---- Grouped-by-expert GEMM for MoE prefill (bitwise vs per-token GEMV) ----
+// Warp-per-row; up to 8 tokens (one expert group chunk) in registers via
+// idx[] indirect addressing into token-major codes/x. Weight unpack happens
+// once per row per chunk; per-token dp4a sequence, scaling expressions and
+// warp reductions are verbatim gemv_int8/q6k/q4k/scalar, so Y[g][r] is
+// bitwise identical to gemv on token idx[g]. Output is group-major.
+template <int TT>
+__device__ __forceinline__ void gemm_grouped_int8_impl(const uint8_t* __restrict__ w, const int8_t* __restrict__ codes,
+                                                       const float* __restrict__ ascales, float* __restrict__ y,
+                                                       const int* __restrict__ idx,
+                                                       int rows, int cols, int ty, int row_bytes, int tn) {
+    int row = blockIdx.x, lane = threadIdx.x;
+    if (row >= rows) return;
+    const uint8_t* rp = w + row * row_bytes;
+    float acc[TT];
+    #pragma unroll
+    for (int tt = 0; tt < TT; ++tt) acc[tt] = 0.0f;
+    int nb = cols / 32;
+    for (int blk = lane; blk < nb; blk += 32) {
+        int32_t packed[8];
+        float dw;
+        if (ty == 8) {
+            int base = blk * 34;
+            dw = half_at(rp, base);
+            const uint8_t* p = rp + base + 2;
+            for (int k = 0; k < 8; ++k)
+                packed[k] = (int32_t)((uint32_t)p[k * 4] | ((uint32_t)p[k * 4 + 1] << 8) |
+                                      ((uint32_t)p[k * 4 + 2] << 16) | ((uint32_t)p[k * 4 + 3] << 24));
+        } else if (ty == 6) {
+            int base = blk * 22;
+            dw = half_at(rp, base);
+            uint32_t qh = (uint32_t)rp[base + 2] | ((uint32_t)rp[base + 3] << 8) |
+                          ((uint32_t)rp[base + 4] << 16) | ((uint32_t)rp[base + 5] << 24);
+            for (int k = 0; k < 8; ++k) packed[k] = 0;
+            for (int j = 0; j < 16; ++j) {
+                uint8_t q = rp[base + 6 + j];
+                int lo = (int)(q & 0xF) | (int)(((qh >> j) & 1u) << 4);
+                int hi = (int)(q >> 4) | (int)(((qh >> (j + 16)) & 1u) << 4);
+                packed[j / 4] |= (int32_t)(uint32_t)(uint8_t)(lo - 16) << (8 * (j % 4));
+                packed[4 + j / 4] |= (int32_t)(uint32_t)(uint8_t)(hi - 16) << (8 * (j % 4));
+            }
+        } else { // ty == 2 q4_0
+            int base = blk * 18;
+            dw = half_at(rp, base);
+            for (int k = 0; k < 8; ++k) packed[k] = 0;
+            for (int j = 0; j < 16; ++j) {
+                uint8_t q = rp[base + 2 + j];
+                int lo = (int)(q & 0xF) - 8;
+                int hi = (int)(q >> 4) - 8;
+                packed[j / 4] |= (int32_t)(uint32_t)(uint8_t)(lo) << (8 * (j % 4));
+                packed[4 + j / 4] |= (int32_t)(uint32_t)(uint8_t)(hi) << (8 * (j % 4));
+            }
+        }
+        #pragma unroll
+        for (int tt = 0; tt < TT; ++tt) {
+            if (tt >= tn) break;
+            int tok = idx[tt];
+            const int32_t* ap = (const int32_t*)(codes + (size_t)tok * cols + blk * 32);
+            int32_t dot = 0;
+            #pragma unroll
+            for (int k = 0; k < 8; ++k) dot = __dp4a(packed[k], ap[k], dot);
+            acc[tt] += (float)dot * dw * ascales[(size_t)tok * (cols / 32) + blk];
+        }
+        (void)0;
+    }
+    #pragma unroll
+    for (int tt = 0; tt < TT; ++tt) {
+        if (tt >= tn) break;
+        float a = acc[tt];
+        for (int o = 16; o > 0; o >>= 1) a += __shfl_down_sync(0xffffffffu, a, o);
+        if (lane == 0) y[(size_t)tt * rows + row] = a;
+    }
+}
+
+template <int TT>
+__device__ __forceinline__ void gemm_grouped_q6k_impl(const uint8_t* __restrict__ w, const int8_t* __restrict__ codes,
+                                                      const float* __restrict__ ascales, float* __restrict__ y,
+                                                      const int* __restrict__ idx,
+                                                      int rows, int cols, int row_bytes, int tn) {
+    int row = blockIdx.x, lane = threadIdx.x;
+    if (row >= rows) return;
+    const uint8_t* rp = w + row * row_bytes;
+    float acc[TT];
+    #pragma unroll
+    for (int tt = 0; tt < TT; ++tt) acc[tt] = 0.0f;
+    int nseg = cols / 32;
+    for (int seg = lane; seg < nseg; seg += 32) {
+        int blk256 = seg / 8, within = seg % 8;
+        int chunk = within / 4, seg32 = within % 4;
+        int base = blk256 * 210;
+        float d = half_at(rp, base + 208);
+        const uint8_t* ql = rp + base + chunk * 64;
+        const uint8_t* qh = rp + base + 128 + chunk * 32;
+        const int8_t* sc = (const int8_t*)(rp + base + 192 + chunk * 8);
+        const uint8_t* qlb = ql + (seg32 % 2) * 32;
+        int lshift = seg32 * 2;
+        float s0 = d * (float)sc[seg32 * 2];
+        float s1 = d * (float)sc[seg32 * 2 + 1];
+        uint32_t codew[8];
+        #pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            uint32_t qw = (uint32_t)qlb[4 * k] | ((uint32_t)qlb[4 * k + 1] << 8) |
+                          ((uint32_t)qlb[4 * k + 2] << 16) | ((uint32_t)qlb[4 * k + 3] << 24);
+            uint32_t hw = (uint32_t)qh[4 * k] | ((uint32_t)qh[4 * k + 1] << 8) |
+                          ((uint32_t)qh[4 * k + 2] << 16) | ((uint32_t)qh[4 * k + 3] << 24);
+            uint32_t code = (seg32 < 2) ? (qw & 0x0F0F0F0Fu) : ((qw >> 4) & 0x0F0F0F0Fu);
+            code |= (((hw >> lshift) & 0x03030303u) << 4);
+            codew[k] = code;
+        }
+        #pragma unroll
+        for (int tt = 0; tt < TT; ++tt) {
+            if (tt >= tn) break;
+            int tok = idx[tt];
+            const int32_t* ap = (const int32_t*)(codes + (size_t)tok * cols + seg * 32);
+            int32_t dot_lo = 0, dot_hi = 0;
+            #pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                int32_t code = (int32_t)codew[k];
+                if (k < 4) {
+                    dot_lo = __dp4a(code, ap[k], dot_lo);
+                    dot_lo = __dp4a((int32_t)0xE0E0E0E0, ap[k], dot_lo);
+                } else {
+                    dot_hi = __dp4a(code, ap[k], dot_hi);
+                    dot_hi = __dp4a((int32_t)0xE0E0E0E0, ap[k], dot_hi);
+                }
+            }
+            acc[tt] += ((float)dot_lo * s0 + (float)dot_hi * s1) * ascales[(size_t)tok * (cols / 32) + seg];
+        }
+    }
+    #pragma unroll
+    for (int tt = 0; tt < TT; ++tt) {
+        if (tt >= tn) break;
+        float a = acc[tt];
+        for (int o = 16; o > 0; o >>= 1) a += __shfl_down_sync(0xffffffffu, a, o);
+        if (lane == 0) y[(size_t)tt * rows + row] = a;
+    }
+}
+
+template <int TT>
+__device__ __forceinline__ void gemm_grouped_q4k_impl(const uint8_t* __restrict__ w, const int8_t* __restrict__ codes,
+                                                      const float* __restrict__ ascales, float* __restrict__ y,
+                                                      const int* __restrict__ idx,
+                                                      int rows, int cols, int row_bytes, int tn) {
+    int row = blockIdx.x, lane = threadIdx.x;
+    if (row >= rows) return;
+    const uint8_t* rp = w + row * row_bytes;
+    float acc[TT];
+    #pragma unroll
+    for (int tt = 0; tt < TT; ++tt) acc[tt] = 0.0f;
+    int nseg = cols / 32;
+    for (int seg = lane; seg < nseg; seg += 32) {
+        int blk256 = seg / 8, g = seg % 8;
+        int chunk = g / 2, half = g % 2;
+        int base = blk256 * 144;
+        float d = half_at(rp, base), min = half_at(rp, base + 2);
+        uint8_t sc, m;
+        scale_min_k4(g, rp + base + 4, &sc, &m);
+        float dw = d * (float)sc, mm = min * (float)m;
+        const uint32_t* qsw = (const uint32_t*)(rp + base + 16 + chunk * 32);
+        uint32_t nibw[8];
+        #pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            uint32_t w = qsw[k];
+            nibw[k] = (half == 0) ? (w & 0x0F0F0F0Fu) : ((w >> 4) & 0x0F0F0F0Fu);
+        }
+        #pragma unroll
+        for (int tt = 0; tt < TT; ++tt) {
+            if (tt >= tn) break;
+            int tok = idx[tt];
+            const int32_t* ap = (const int32_t*)(codes + (size_t)tok * cols + seg * 32);
+            int32_t dot = 0, sum_codes = 0;
+            #pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                dot = __dp4a((int32_t)nibw[k], ap[k], dot);
+                sum_codes = __dp4a((int32_t)0x01010101, ap[k], sum_codes);
+            }
+            acc[tt] += ascales[(size_t)tok * (cols / 32) + seg] * (dw * (float)dot - mm * (float)sum_codes);
+        }
+    }
+    #pragma unroll
+    for (int tt = 0; tt < TT; ++tt) {
+        if (tt >= tn) break;
+        float a = acc[tt];
+        for (int o = 16; o > 0; o >>= 1) a += __shfl_down_sync(0xffffffffu, a, o);
+        if (lane == 0) y[(size_t)tt * rows + row] = a;
+    }
+}
+
+template <int TT>
+__device__ __forceinline__ void gemm_grouped_scalar_impl(const uint8_t* __restrict__ w, const float* __restrict__ x,
+                                                         float* __restrict__ y, const int* __restrict__ idx,
+                                                         int rows, int cols, int ty, int row_bytes, int tn) {
+    int r = blockIdx.x;
+    if (r >= rows) return;
+    const uint8_t* rowp = w + r * row_bytes;
+    float acc[TT];
+    #pragma unroll
+    for (int tt = 0; tt < TT; ++tt) acc[tt] = 0.0f;
+    for (int i = threadIdx.x; i < cols; i += blockDim.x) {
+        float wv = dequant_elem(rowp, ty, i);
+        #pragma unroll
+        for (int tt = 0; tt < TT; ++tt) {
+            if (tt >= tn) break;
+            acc[tt] += wv * x[(size_t)idx[tt] * cols + i];
+        }
+    }
+    #pragma unroll
+    for (int tt = 0; tt < TT; ++tt) {
+        if (tt >= tn) break;
+        float total = block_reduce_sum(acc[tt]);
+        if (threadIdx.x == 0) y[(size_t)tt * rows + r] = total;
+    }
+}
+
+extern "C" __global__ void gemm_grouped_int8_t8(const uint8_t* w, const int8_t* codes, const float* ascales, float* y, const int* idx, int rows, int cols, int ty, int row_bytes, int tn) { gemm_grouped_int8_impl<8>(w, codes, ascales, y, idx, rows, cols, ty, row_bytes, tn); }
+extern "C" __global__ void gemm_grouped_q6k_t8(const uint8_t* w, const int8_t* codes, const float* ascales, float* y, const int* idx, int rows, int cols, int row_bytes, int tn) { gemm_grouped_q6k_impl<8>(w, codes, ascales, y, idx, rows, cols, row_bytes, tn); }
+extern "C" __global__ void gemm_grouped_q4k_t8(const uint8_t* w, const int8_t* codes, const float* ascales, float* y, const int* idx, int rows, int cols, int row_bytes, int tn) { gemm_grouped_q4k_impl<8>(w, codes, ascales, y, idx, rows, cols, row_bytes, tn); }
+extern "C" __global__ void gemm_grouped_scalar_t8(const uint8_t* w, const float* x, float* y, const int* idx, int rows, int cols, int ty, int row_bytes, int tn) { gemm_grouped_scalar_impl<8>(w, x, y, idx, rows, cols, ty, row_bytes, tn); }
+
+// dst[idx[g]*embd + i] = src[g*embd + i] (group-major -> slot-major scatter).
+extern "C" __global__ void moe_scatter_copy_kernel(float* __restrict__ dst, const float* __restrict__ src,
+                                                   const int* __restrict__ idx, int embd, int g_count) {
+    int g = blockIdx.y;
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (g >= g_count || i >= embd) return;
+    dst[(size_t)idx[g] * embd + i] = src[(size_t)g * embd + i];
+}
+
+// Per-token combine in route order: acc = sum_j w[t][j]*slot[t][j][i] (+ shared).
+extern "C" __global__ void moe_combine_kernel(const float* __restrict__ slots, const float* __restrict__ weights,
+                                              const float* __restrict__ shared_out, const float* __restrict__ shared_gate,
+                                              float* __restrict__ out, int embd, int topk, int use_shared) {
+    int t = blockIdx.y;
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= embd) return;
+    float a = 0.0f;
+    #pragma unroll
+    for (int j = 0; j < topk; ++j) {
+        a += weights[(size_t)t * topk + j] * slots[((size_t)t * topk + j) * embd + i];
+    }
+    if (use_shared) a += shared_gate[t] * shared_out[(size_t)t * embd + i];
+    out[(size_t)t * embd + i] = a;
+}
