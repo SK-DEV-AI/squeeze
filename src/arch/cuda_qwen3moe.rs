@@ -2,18 +2,32 @@
 //! exactly (dense attention + per-layer MoE FFN). Weights uploaded once;
 //! stacked expert tensors stay device-resident and selected experts are
 //! addressed by byte-slice views into them (existing dp4a/quantized GEMV
-//! kernels reused unchanged). Router logits are copied to host per layer
-//! (n_expert floats) for top-k/renorm — the same host-sync pattern
-//! llama.cpp's mul_mat_id uses, which is also why graphs are skipped in
-//! v1 (documented limitation). Prompt path: batched attention (MMA GEMM)
-//! + per-token expert dispatch, mirroring CPU v1 scope.
+//! kernels reused unchanged).
+//!
+//! Decode routing: two implementations behind one interface —
+//! `moe_block` (host `moe_route` on dtoh'd router logits; prompt path
+//! and graph-disabled eager decode) and `moe_block_dev` (device-side
+//! `moe_router_kernel`: gating + renorm/top-k stay on-device, expert
+//! GEMVs take their slice base from the device selection index — the
+//! llama.cpp #12859 mul_mat_id host-sync pattern removed). The device
+//! path enables CUDA-graph capture of the decode step (sibling
+//! CudaQwen2 pattern: dev_state token/pos, lazy capture after two warm
+//! tokens, SQUEEZE_NO_GRAPHS escape). Rollout is env-gated during
+//! bring-up (`SQUEEZE_MOE_GRAPHS=1` / `SQUEEZE_MOE_DEVROUTER=1`);
+//! default-on requires bitwise router parity vs host `moe_route`
+//! (see `SQUEEZE_MOE_PARITY=1` checker in `moe_block_dev`) plus
+//! greedy-identical output — last-bit renorm differences would flip
+//! near-tie selections and keep graphs opt-in.
+//! Prompt path: batched attention (MMA GEMM) + grouped-by-expert FFN
+//! with host routing (one dtoh per layer amortised over T tokens;
+//! graphs target the decode loop only).
 //!
 //! VRAM guard: total upload bytes are checked against free device memory
 //! at load; an oversized checkpoint (e.g. official Qwen3-30B-A3B Q4
 //! ≈17 GB on this 4 GiB card) fails with a loud error — never a silent
 //! CPU fallback.
 
-use crate::arch::cuda_common::{CudaCommon, Res, BLOCK};
+use crate::arch::cuda_common::{CudaCommon, GraphHandle, Res, BLOCK};
 use crate::arch::qwen3moe::moe_route;
 use crate::config::ArchConfig;
 use crate::gguf::Model;
@@ -64,10 +78,44 @@ pub struct CudaQwen3Moe {
     e_gate: CudaSlice<f32>, e_up: CudaSlice<f32>, e_mid: CudaSlice<f32>,
     acc: CudaSlice<f32>,
     router_logits: CudaSlice<f32>,
+    // Device-router scratch (moe_block_dev): gating probs, selected
+    // expert indices + renorm weights — all device-resident so the
+    // decode step contains no host sync and is graph-capturable.
+    router_probs: CudaSlice<f32>,
+    route_idx: CudaSlice<i32>,
+    route_w: CudaSlice<f32>,
     sh_gate: CudaSlice<f32>,
+    // CUDA-graph decode state (sibling CudaQwen2 pattern):
+    // dev_state[0]=token_id, dev_state[1]=pos, updated per replay.
+    dev_state: CudaSlice<i32>,
+    graph: GraphHandle,
+    graph_stage: u8, // 0=warm classic eager next, 1=warm graph-kernel eager next, 2=capture attempted
+    graphs_enabled: bool,
+    capturing: bool,
+    dev_router_eager: bool, // SQUEEZE_MOE_DEVROUTER=1: eager decode uses device router
+    moe_parity: bool,       // SQUEEZE_MOE_PARITY=1: compare device vs host route per layer
     logits: CudaSlice<f32>,
     kv_k_codes: CudaSlice<i8>, kv_k_scales: CudaSlice<f32>,
     kv_v_codes: CudaSlice<i8>, kv_v_scales: CudaSlice<f32>,
+}
+
+/// Graph rollout gate: SQUEEZE_MOE_GRAPHS=0 forces off, =1 forces on,
+/// unset follows MOE_GRAPHS_DEFAULT_ON. DECISION (measured
+/// 2026-12-27): default stays OFF. The device router (correctly-
+/// rounded exp via double) matched host `moe_route` on 3072/3072
+/// selections and 3071/3072 weights bitwise over 128 Franken tokens
+/// (one last-ulp weight — double-rounding edge), greedy output
+/// identical, decode +9.1% opt-in (119.8 vs 109.8 tok/s interleaved).
+/// Not bitwise-exact, so per the lane adoption rule graphs remain
+/// opt-in: a near-tie selection could flip on some future token.
+/// Revisit only with a bit-exact device expf.
+const MOE_GRAPHS_DEFAULT_ON: bool = false;
+fn moe_graphs_wanted() -> bool {
+    match std::env::var("SQUEEZE_MOE_GRAPHS") {
+        Ok(v) if v == "0" => false,
+        Ok(_) => true,
+        Err(_) => MOE_GRAPHS_DEFAULT_ON,
+    }
 }
 
 impl CudaQwen3Moe {
@@ -103,7 +151,12 @@ impl CudaQwen3Moe {
             "gemm_mma_64x128", "gemm_mma_128x128", "add_bias_batched_kernel", "qknorm_kernel",
             "rope_batched_kernel", "copy_rows_dequant_kernel", "f32_axpy_kernel",
             "gemm_grouped_int8_t8", "gemm_grouped_q6k_t8", "gemm_grouped_q4k_t8", "gemm_grouped_scalar_t8",
-            "moe_scatter_copy_kernel", "moe_combine_kernel"])?;
+            "moe_scatter_copy_kernel", "moe_combine_kernel",
+            "copy_dequant_token_graph_kernel", "rope_kernel_graph",
+            "quantize_q8_kv_graph_kernel", "attn_kernel_q8_graph", "attn_kernel_q8s128_graph",
+            "moe_router_kernel", "moe_sigmoid_kernel", "f32_axpy_dev_kernel",
+            "gemv_kernel_graph", "gemv_int8_kernel_graph", "gemv_q6k_int8_kernel_graph",
+            "gemv_q4k_int8_kernel_graph"])?;
         // Upload all weights once (stacked experts included).
         let nl_all = cfg.block_count as usize;
         let tensors_dev = crate::arch::cuda_common::upload_tensors(&stream, m, &(0..nl_all), nl_all)?;
@@ -243,7 +296,17 @@ impl CudaQwen3Moe {
             e_gate: alloc(max_inter)?, e_up: alloc(max_inter)?, e_mid: alloc(max_inter)?,
             acc: alloc(embd)?,
             router_logits: alloc(n_expert.max(1))?,
+            router_probs: alloc(n_expert.max(1))?,
+            route_idx: alloc_stream.alloc_zeros::<i32>(topk.max(1)).map_err(|e| e.to_string())?,
+            route_w: alloc(topk.max(1))?,
             sh_gate: alloc(1)?,
+            dev_state: alloc_stream.alloc_zeros::<i32>(2).map_err(|e| e.to_string())?,
+            graph: GraphHandle(None),
+            graph_stage: 0,
+            graphs_enabled: crate::arch::cuda_common::graphs_enabled_from_env() && moe_graphs_wanted(),
+            capturing: false,
+            dev_router_eager: std::env::var("SQUEEZE_MOE_DEVROUTER").map(|v| v != "0" && !v.is_empty()).unwrap_or(false),
+            moe_parity: std::env::var("SQUEEZE_MOE_PARITY").map(|v| v != "0" && !v.is_empty()).unwrap_or(false),
             logits: alloc(vocab)?,
             kv_k_codes: alloc_stream.alloc_zeros::<i8>(nl * kv_cap * kv_dim).map_err(|e| e.to_string())?,
             kv_k_scales: alloc(nl * kv_cap * (kv_dim / 32))?,
@@ -382,6 +445,134 @@ impl CudaQwen3Moe {
         }
         Ok(())
     }
+    /// Expert GEMV with the slice base selected device-side from
+    /// `expert_sel` (1-elem view into route_idx): same type dispatch,
+    /// kernels and math as `gemv_expert`/`gemv_slice` — only the weight
+    /// pointer computation moves in-kernel, making it capture-safe.
+    fn gemv_expert_graph(&self, ti: usize, expert_sel: &cudarc::driver::CudaView<i32>, rows: usize, cols: usize,
+                         x: &CudaSlice<f32>, y: &CudaSlice<f32>) -> Res<()> {
+        let per_i = self.expert_bytes(ti, rows, cols)? as i64;
+        let total = self.common.tensors_dev[ti].len();
+        if total != per_i as usize * self.n_expert {
+            return Err(format!("expert tensor {ti}: {total} bytes != {} experts x {per_i}", self.n_expert));
+        }
+        let w = &self.common.tensors_dev[ti];
+        let ty = self.common.ty_of(ti);
+        let ty_i = ty as i32;
+        let (per_b, bb, _) = crate::gguf::type_block(ty).unwrap();
+        let row_bytes = (cols / per_b as usize * bb as usize) as i32;
+        let (rows_i, cols_i) = (rows as i32, cols as i32);
+        if ty == 14 && cols % 256 == 0 && cols <= 8192 {
+            crate::launch!(self.common, "quantize_q8_kernel", ((cols / 32) as u32, 1, 1), 32, 0,
+                    [x, &self.common.act_codes, &self.common.act_scales, &cols_i]);
+            crate::launch!(self.common, "gemv_q6k_int8_kernel_graph", (rows as u32, 1, 1), 32, 0,
+                    [w, &self.common.act_codes, &self.common.act_scales, y,
+                     &rows_i, &cols_i, &row_bytes, expert_sel, &per_i]);
+            return Ok(());
+        }
+        if matches!(ty, 8 | 6 | 2) && cols % 32 == 0 && cols <= 8192 {
+            crate::launch!(self.common, "quantize_q8_kernel", ((cols / 32) as u32, 1, 1), 32, 0,
+                    [x, &self.common.act_codes, &self.common.act_scales, &cols_i]);
+            crate::launch!(self.common, "gemv_int8_kernel_graph", (rows as u32, 1, 1), 32, 0,
+                    [w, &self.common.act_codes, &self.common.act_scales, y,
+                     &rows_i, &cols_i, &ty_i, &row_bytes, expert_sel, &per_i]);
+            return Ok(());
+        }
+        if ty == 12 && cols % 256 == 0 && cols <= 8192 {
+            crate::launch!(self.common, "quantize_q8_kernel", ((cols / 32) as u32, 1, 1), 32, 0,
+                    [x, &self.common.act_codes, &self.common.act_scales, &cols_i]);
+            crate::launch!(self.common, "gemv_q4k_int8_kernel_graph", (rows as u32, 1, 1), 32, 0,
+                    [w, &self.common.act_codes, &self.common.act_scales, y,
+                     &rows_i, &cols_i, &row_bytes, expert_sel, &per_i]);
+            return Ok(());
+        }
+        crate::launch!(self.common, "gemv_kernel_graph", (rows as u32, 1, 1), BLOCK, 0,
+                [w, x, y, &rows_i, &cols_i, &ty_i, &row_bytes, expert_sel, &per_i]);
+        Ok(())
+    }
+
+    fn axpy_dev(&self, src: &CudaSlice<f32>, dst: &CudaSlice<f32>, w: &cudarc::driver::CudaView<f32>, n: usize) -> Res<()> {
+        let ni = n as i32;
+        let grid = ((n as u32) + BLOCK - 1) / BLOCK;
+        crate::launch!(self.common, "f32_axpy_dev_kernel", (grid, 1, 1), BLOCK, 0, [src, dst, w, &ni]);
+        Ok(())
+    }
+
+    /// Device-router variant of `moe_block`: gating/renorm/top-k run in
+    /// `moe_router_kernel`; no host sync anywhere (graph-capturable).
+    /// With `SQUEEZE_MOE_PARITY=1` (and not capturing) the device
+    /// selections/weights are compared bitwise against host
+    /// `moe_route` on the same logits and mismatches are printed.
+    fn moe_block_dev(&mut self, li: usize) -> Res<()> {
+        let embd = self.cfg.embedding_length as usize;
+        let l = self.layers[li];
+        self.common.stream.memset_zeros(&mut self.acc).map_err(|e| e.to_string())?;
+        if let Some(moe) = l.moe {
+            self.common.gemv(moe.gate_inp, &self.h, &self.router_logits, self.n_expert, embd)?;
+            self.common.bias(moe.gate_inp_b, &self.router_logits, self.n_expert)?;
+            let gating_i: i32 = match self.cfg.expert_gating {
+                crate::config::ExpertGating::Softmax => 0,
+                crate::config::ExpertGating::Sigmoid => 1,
+                crate::config::ExpertGating::SqrtSoftplus => 2,
+            };
+            let eps = self.cfg.expert_weights_norm_eps as f32;
+            let scale = self.cfg.expert_weights_scale;
+            let scale_f = if scale == 0.0 || scale == 1.0 { 1.0f32 } else { scale as f32 };
+            let (n_i, topk_i) = (self.n_expert as i32, self.topk as i32);
+            crate::launch!(self.common, "moe_router_kernel", (1, 1, 1), 1, 0,
+                    [&self.router_logits, &mut self.router_probs, &mut self.route_idx, &mut self.route_w,
+                     &n_i, &topk_i, &gating_i, &eps, &scale_f]);
+            if self.moe_parity && !self.capturing {
+                let logits: Vec<f32> = self.common.stream.clone_dtoh(&self.router_logits).map_err(|e| e.to_string())?;
+                let didx: Vec<i32> = self.common.stream.clone_dtoh(&self.route_idx).map_err(|e| e.to_string())?;
+                let dw: Vec<f32> = self.common.stream.clone_dtoh(&self.route_w).map_err(|e| e.to_string())?;
+                let (mut hidx, mut hw) = (Vec::new(), Vec::new());
+                moe_route(&logits, self.topk, self.cfg.expert_gating, eps, scale, &mut hidx, &mut hw);
+                let bad_idx = didx.iter().zip(&hidx).any(|(&d, &h)| d != h as i32);
+                let bad_w = dw.iter().zip(&hw).any(|(&d, &h)| d.to_bits() != h.to_bits());
+                if bad_idx || bad_w {
+                    eprintln!("MOE_PARITY layer {li} mismatch idx_bad={bad_idx} w_bad={bad_w} dev_idx={didx:?} host_idx={hidx:?} dev_w={dw:?} host_w={hw:?}");
+                }
+            }
+            let ff = self.ff_exp;
+            for j in 0..self.topk {
+                let sel = self.route_idx.slice(j..j + 1);
+                let wsel = self.route_w.slice(j..j + 1);
+                self.gemv_expert_graph(moe.gate_exps, &sel, ff, embd, &self.h, &self.e_gate)?;
+                self.gemv_expert_graph(moe.up_exps, &sel, ff, embd, &self.h, &self.e_up)?;
+                self.silu_mul(&self.e_gate, &self.e_up, &self.e_mid, ff)?;
+                self.gemv_expert_graph(moe.down_exps, &sel, embd, ff, &self.e_mid, &self.tmp)?;
+                self.axpy_dev(&self.tmp, &self.acc, &wsel, embd)?;
+            }
+        } else if let Some((g, u, d)) = l.dense {
+            let ff = self.m_dims(g)[1] as usize;
+            self.common.gemv(g, &self.h, &self.e_gate, ff, embd)?;
+            self.common.gemv(u, &self.h, &self.e_up, ff, embd)?;
+            self.silu_mul(&self.e_gate, &self.e_up, &self.e_mid, ff)?;
+            self.common.gemv(d, &self.e_mid, &self.tmp, embd, ff)?;
+            self.axpy(&self.tmp, &self.acc, 1.0, embd)?;
+        }
+        if let Some(sh) = l.shared {
+            let sff = self.shared_ff;
+            let use_dev_gate = sh.gate_inp_shexp.is_some();
+            if let Some(gi) = sh.gate_inp_shexp {
+                self.common.gemv(gi, &self.h, &self.sh_gate, 1, embd)?;
+                crate::launch!(self.common, "moe_sigmoid_kernel", (1, 1, 1), 1, 0, [&mut self.sh_gate]);
+            }
+            self.common.gemv(sh.gate_shexp, &self.h, &self.e_gate, sff, embd)?;
+            self.common.gemv(sh.up_shexp, &self.h, &self.e_up, sff, embd)?;
+            self.silu_mul(&self.e_gate, &self.e_up, &self.e_mid, sff)?;
+            self.common.gemv(sh.down_shexp, &self.e_mid, &self.tmp, embd, sff)?;
+            if use_dev_gate {
+                let wsel = self.sh_gate.slice(0..1);
+                self.axpy_dev(&self.tmp, &self.acc, &wsel, embd)?;
+            } else {
+                self.axpy(&self.tmp, &self.acc, 1.0, embd)?;
+            }
+        }
+        Ok(())
+    }
+
     fn m_dims(&self, ti: usize) -> [u64; 4] {
         self.dense_dims[ti]
     }
@@ -507,8 +698,90 @@ impl CudaQwen3Moe {
         Ok(())
     }
 
+    /// Capture the decode step (graph-kernel launches only) into
+    /// `self.graph`, sibling CudaQwen2 pattern. Any failure disables
+    /// graphs permanently for this instance; the caller already
+    /// produced correct logits eagerly for the current token.
+    fn try_capture_graph(&mut self, token_id: u32, pos: usize) {
+        use cudarc::driver::sys;
+        if crate::arch::cuda_common::update_dev_state(&self.common.stream, &mut self.dev_state, token_id, pos).is_err() {
+            self.graphs_enabled = false;
+            return;
+        }
+        if let Err(e) = self.common.stream.begin_capture(sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL) {
+            eprintln!("squeeze: cuda graph begin_capture failed ({e}); continuing eager");
+            self.graphs_enabled = false;
+            return;
+        }
+        self.capturing = true;
+        let launched = self.forward_token_launch(token_id, pos, true);
+        self.capturing = false;
+        if let Err(e) = launched {
+            eprintln!("squeeze: cuda graph capture launch failed ({e}); continuing eager");
+            let _ = self.common.stream.end_capture(sys::CUgraphInstantiate_flags(0));
+            let _ = self.common.stream.synchronize();
+            self.graphs_enabled = false;
+            return;
+        }
+        match self.common.stream.end_capture(sys::CUgraphInstantiate_flags(0)) {
+            Ok(Some(g)) => {
+                if let Err(e) = g.upload() {
+                    eprintln!("squeeze: cuda graph upload failed ({e}); continuing eager");
+                    self.graphs_enabled = false;
+                    return;
+                }
+                self.graph.0 = Some(g);
+            }
+            Ok(None) => {
+                eprintln!("squeeze: cuda graph capture produced no graph; continuing eager");
+                self.graphs_enabled = false;
+            }
+            Err(e) => {
+                eprintln!("squeeze: cuda graph end_capture failed ({e}); continuing eager");
+                self.graphs_enabled = false;
+            }
+        }
+    }
+
     pub fn forward_token(&mut self, token_id: u32, pos: usize) -> Res<Vec<f32>> {
         if pos >= self.kv_cap { return Err("kv cap exceeded".into()); }
+        if self.graphs_enabled {
+            if self.graph.0.is_some() {
+                crate::arch::cuda_common::update_dev_state(&self.common.stream, &mut self.dev_state, token_id, pos)?;
+                let g = self.graph.0.as_ref().unwrap();
+                if let Err(e) = g.launch() {
+                    eprintln!("squeeze: cuda graph launch failed ({e}); falling back to eager");
+                    self.graph.0 = None;
+                    self.graphs_enabled = false;
+                } else {
+                    return self.common.stream.clone_dtoh(&self.logits).map_err(|e| e.to_string());
+                }
+            } else if self.graph_stage == 0 {
+                // Warm token 1: classic eager kernels (host router).
+                self.forward_token_launch(token_id, pos, false)?;
+                let logits = self.common.stream.clone_dtoh(&self.logits).map_err(|e| e.to_string())?;
+                self.graph_stage = 1;
+                return Ok(logits);
+            } else if self.graph_stage == 1 {
+                // Warm token 2: graph-kernel variants eagerly (device
+                // router), then capture the same sequence for replay.
+                crate::arch::cuda_common::update_dev_state(&self.common.stream, &mut self.dev_state, token_id, pos)?;
+                self.forward_token_launch(token_id, pos, true)?;
+                let logits = self.common.stream.clone_dtoh(&self.logits).map_err(|e| e.to_string())?;
+                self.try_capture_graph(token_id, pos);
+                self.graph_stage = 2;
+                return Ok(logits);
+            }
+        }
+        self.forward_token_launch(token_id, pos, false)?;
+        self.common.stream.clone_dtoh(&self.logits).map_err(|e| e.to_string())
+    }
+
+    /// All decode launches, no dtoh. `graph_mode` selects variants whose
+    /// token/pos/selection inputs live in device memory (capture-safe);
+    /// classic variants bake host values and are used eagerly (host
+    /// router unless SQUEEZE_MOE_DEVROUTER=1).
+    fn forward_token_launch(&mut self, token_id: u32, pos: usize, graph_mode: bool) -> Res<()> {
         let embd = self.cfg.embedding_length as usize;
         let hd = self.cfg.head_dim() as usize;
         let kv_dim = (self.cfg.head_count_kv * self.cfg.head_dim()) as usize;
@@ -521,9 +794,16 @@ impl CudaQwen3Moe {
             let rb = self.common.row_bytes(self.tok_embd, embd);
             let cols_i = embd as i32;
             let grid = ((embd as u32) + BLOCK - 1) / BLOCK;
-            let row = self.common.tensors_dev[self.tok_embd].slice(token_id as usize * rb..(token_id as usize + 1) * rb);
-            crate::launch!(self.common, "copy_dequant_kernel", (grid, 1, 1), BLOCK, 0,
-                    [&row, &mut self.x, &ty, &cols_i]);
+            if graph_mode {
+                let tok_view = self.dev_state.slice(0..1);
+                let rb_i = rb as i32;
+                crate::launch!(self.common, "copy_dequant_token_graph_kernel", (grid, 1, 1), BLOCK, 0,
+                        [&self.common.tensors_dev[self.tok_embd], &tok_view, &mut self.x, &ty, &cols_i, &rb_i]);
+            } else {
+                let row = self.common.tensors_dev[self.tok_embd].slice(token_id as usize * rb..(token_id as usize + 1) * rb);
+                crate::launch!(self.common, "copy_dequant_kernel", (grid, 1, 1), BLOCK, 0,
+                        [&row, &mut self.x, &ty, &cols_i]);
+            }
         }
         for li in 0..self.layers.len() {
             let l = self.layers[li];
@@ -540,29 +820,47 @@ impl CudaQwen3Moe {
                 let use_swa = self.cfg.rope_freq_base_swa.is_some() && self.cfg.is_swa(li);
                 let freqs_dev: &CudaSlice<f32> = if use_swa { self.freqs_swa_dev.as_ref().unwrap() } else { &self.freqs_main_dev };
                 let attn_f = if use_swa { self.attn_swa } else { self.attn_main };
-                let pos_i = pos as i32;
                 let (h_i, hd_i) = (heads as i32, hd as i32);
                 let pairs = (heads * hd / 2) as u32;
-                crate::launch!(self.common, "rope_kernel", ((pairs + BLOCK - 1) / BLOCK, 1, 1), BLOCK, 0,
-                        [&mut self.q, &h_i, &hd_i, &pos_i, freqs_dev, &attn_f]);
                 let (kh_i, pairs_k) = (kv_heads as i32, (kv_heads * hd / 2) as u32);
-                crate::launch!(self.common, "rope_kernel", ((pairs_k + BLOCK - 1) / BLOCK, 1, 1), BLOCK, 0,
-                        [&mut self.k, &kh_i, &hd_i, &pos_i, freqs_dev, &attn_f]);
+                if graph_mode {
+                    let pos_view = self.dev_state.slice(1..2);
+                    crate::launch!(self.common, "rope_kernel_graph", ((pairs + BLOCK - 1) / BLOCK, 1, 1), BLOCK, 0,
+                            [&mut self.q, &h_i, &hd_i, &pos_view, freqs_dev, &attn_f]);
+                    crate::launch!(self.common, "rope_kernel_graph", ((pairs_k + BLOCK - 1) / BLOCK, 1, 1), BLOCK, 0,
+                            [&mut self.k, &kh_i, &hd_i, &pos_view, freqs_dev, &attn_f]);
+                } else {
+                    let pos_i = pos as i32;
+                    crate::launch!(self.common, "rope_kernel", ((pairs + BLOCK - 1) / BLOCK, 1, 1), BLOCK, 0,
+                            [&mut self.q, &h_i, &hd_i, &pos_i, freqs_dev, &attn_f]);
+                    crate::launch!(self.common, "rope_kernel", ((pairs_k + BLOCK - 1) / BLOCK, 1, 1), BLOCK, 0,
+                            [&mut self.k, &kh_i, &hd_i, &pos_i, freqs_dev, &attn_f]);
+                }
             }
             {
                 let ni = kv_dim as i32;
                 let nps = (kv_dim / 32) as u32;
-                let off = (li * self.kv_cap + pos) * kv_dim;
-                let soff = (li * self.kv_cap + pos) * (kv_dim / 32);
-                let mut kd = self.kv_k_codes.slice_mut(off..off + kv_dim);
-                let mut ks = self.kv_k_scales.slice_mut(soff..soff + kv_dim / 32);
-                crate::launch!(self.common, "quantize_q8_kernel", (nps, 1, 1), 32, 0, [&self.k, &mut kd, &mut ks, &ni]);
-                let mut vd = self.kv_v_codes.slice_mut(off..off + kv_dim);
-                let mut vs = self.kv_v_scales.slice_mut(soff..soff + kv_dim / 32);
-                crate::launch!(self.common, "quantize_q8_kernel", (nps, 1, 1), 32, 0, [&self.v, &mut vd, &mut vs, &ni]);
+                if graph_mode {
+                    let pos_view = self.dev_state.slice(1..2);
+                    let co = (li * self.kv_cap * kv_dim) as i64;
+                    let so = (li * self.kv_cap * (kv_dim / 32)) as i64;
+                    crate::launch!(self.common, "quantize_q8_kv_graph_kernel", (nps, 1, 1), 32, 0,
+                            [&self.k, &self.kv_k_codes, &self.kv_k_scales, &co, &so, &pos_view, &ni]);
+                    crate::launch!(self.common, "quantize_q8_kv_graph_kernel", (nps, 1, 1), 32, 0,
+                            [&self.v, &self.kv_v_codes, &self.kv_v_scales, &co, &so, &pos_view, &ni]);
+                } else {
+                    let off = (li * self.kv_cap + pos) * kv_dim;
+                    let soff = (li * self.kv_cap + pos) * (kv_dim / 32);
+                    let mut kd = self.kv_k_codes.slice_mut(off..off + kv_dim);
+                    let mut ks = self.kv_k_scales.slice_mut(soff..soff + kv_dim / 32);
+                    crate::launch!(self.common, "quantize_q8_kernel", (nps, 1, 1), 32, 0, [&self.k, &mut kd, &mut ks, &ni]);
+                    let mut vd = self.kv_v_codes.slice_mut(off..off + kv_dim);
+                    let mut vs = self.kv_v_scales.slice_mut(soff..soff + kv_dim / 32);
+                    crate::launch!(self.common, "quantize_q8_kernel", (nps, 1, 1), 32, 0, [&self.v, &mut vd, &mut vs, &ni]);
+                }
             }
             {
-                let (pos_i, hd_i, kvd_i, cap_i) = (pos as i32, hd as i32, kv_dim as i32, self.kv_cap as i32);
+                let (hd_i, kvd_i, cap_i) = (hd as i32, kv_dim as i32, self.kv_cap as i32);
                 let scale = (hd as f32).sqrt().recip();
                 let loff = li * self.kv_cap * kv_dim;
                 let soff = li * self.kv_cap * (kv_dim / 32);
@@ -572,21 +870,34 @@ impl CudaQwen3Moe {
                 let vs = self.kv_v_scales.slice(soff..soff + self.kv_cap * (kv_dim / 32));
                 let swin = self.cfg.layer_window(li).map(|w| w as i32).unwrap_or(0);
                 let softcap0 = 0.0f32;
-                let aname = if hd == 128 { "attn_kernel_q8s128" } else { "attn_kernel_q8" };
-                crate::launch!(self.common, aname, (heads as u32, 1, 1), 128, 0,
-                        [&self.q, &kk, &ks, &vv, &vs, &mut self.attn,
-                         &pos_i, &hd_i, &group, &kvd_i, &cap_i, &scale, &swin, &softcap0]);
+                if graph_mode {
+                    let pos_view = self.dev_state.slice(1..2);
+                    let aname = if hd == 128 { "attn_kernel_q8s128_graph" } else { "attn_kernel_q8_graph" };
+                    crate::launch!(self.common, aname, (heads as u32, 1, 1), 128, 0,
+                            [&self.q, &kk, &ks, &vv, &vs, &mut self.attn,
+                             &pos_view, &hd_i, &group, &kvd_i, &cap_i, &scale, &swin, &softcap0]);
+                } else {
+                    let pos_i = pos as i32;
+                    let aname = if hd == 128 { "attn_kernel_q8s128" } else { "attn_kernel_q8" };
+                    crate::launch!(self.common, aname, (heads as u32, 1, 1), 128, 0,
+                            [&self.q, &kk, &ks, &vv, &vs, &mut self.attn,
+                             &pos_i, &hd_i, &group, &kvd_i, &cap_i, &scale, &swin, &softcap0]);
+                }
             }
             self.common.gemv(l.attn_out, &self.attn, &self.tmp, embd, heads * hd)?;
             self.common.add_inplace(&self.x, &self.tmp, embd)?;
             self.common.rmsnorm(&self.x, l.ffn_norm, &self.h, embd)?;
-            self.moe_block(li)?;
+            if graph_mode || self.dev_router_eager {
+                self.moe_block_dev(li)?;
+            } else {
+                self.moe_block(li)?;
+            }
             self.common.add_inplace(&self.x, &self.acc, embd)?;
         }
         self.common.rmsnorm(&self.x, self.output_norm, &self.h, embd)?;
         self.common.gemv(self.output, &self.h, &self.logits, self.vocab, embd)?;
         self.common.bias(self.output_bias, &self.logits, self.vocab)?;
-        self.common.stream.clone_dtoh(&self.logits).map_err(|e| e.to_string())
+        Ok(())
     }
 
     pub fn forward_prompt_cuda(&mut self, ids: &[u32], start_pos: usize) -> Res<Vec<f32>> {
@@ -786,5 +1097,22 @@ mod tests {
         let ac = crate::sample::argmax(&lc);
         let ag = crate::sample::argmax(&lg);
         assert_eq!(ac, ag, "prompt argmax cpu {ac} gpu {ag}");
+        // Device-router + CUDA-graph path (opt-in env): 8 tokens so
+        // lazy capture (token 2) and graph replay (tokens 3+) are
+        // exercised; argmax must match CPU at every position.
+        unsafe { std::env::set_var("SQUEEZE_MOE_GRAPHS", "1") };
+        let cfg5 = crate::config::ArchConfig::from_model(&m).unwrap();
+        let cfg6 = cfg5.clone();
+        let mut cpu3 = crate::arch::qwen3moe::Qwen3Moe::new(&m, cfg5, 64).unwrap();
+        let mut gpu_g = CudaQwen3Moe::new(&m, cfg6, 64).unwrap();
+        for (pos, tok) in [266u32, 265, 277, 277, 266, 265, 277, 277].iter().enumerate() {
+            let lc = cpu3.forward_token(*tok, pos).unwrap().to_vec();
+            let lg = gpu_g.forward_token(*tok, pos).unwrap();
+            let ac = crate::sample::argmax(&lc);
+            let ag = crate::sample::argmax(&lg);
+            eprintln!("graph pos{pos} tok{tok} cpu_top={ac} gpu_top={ag}");
+            assert_eq!(ac, ag, "graph pos {pos} cpu {ac} gpu {ag}");
+        }
+        unsafe { std::env::remove_var("SQUEEZE_MOE_GRAPHS") };
     }
 }

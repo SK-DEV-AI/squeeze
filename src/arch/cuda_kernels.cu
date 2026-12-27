@@ -3022,3 +3022,216 @@ extern "C" __global__ void moe_combine_kernel(const float* __restrict__ slots, c
     if (use_shared) a += shared_gate[t] * shared_out[(size_t)t * embd + i];
     out[(size_t)t * embd + i] = a;
 }
+
+// ---- MoE device-side router + graph-capturable expert GEMV ----
+// Mirrors host `moe_route` (arch/qwen3moe.rs) op-for-op in a single
+// thread: gating probs, top-k by repeated argmax (prob desc, ties to
+// lowest index — same order as the host sort), renorm, scale. The
+// graph variants of the gemv kernels below compute the expert slice
+// base in-kernel from a device-resident selection index, so every
+// launch descriptor is capture-constant (llama.cpp #12859 analogue).
+
+// Correctly-rounded expf via double precision: host Rust f32::exp maps
+// to glibc expf (correctly rounded), while CUDA expf is ~2 ulp — the
+// double round-trip matches the correctly-rounded result (modulo
+// double-rounding edge cases). Single-thread router: cost is nil.
+__device__ __forceinline__ float moe_exp_cr(float x) { return (float)exp((double)x); }
+
+extern "C" __global__ void moe_router_kernel(const float* __restrict__ logits, float* __restrict__ probs,
+                                             int* __restrict__ idx_out, float* __restrict__ w_out,
+                                             int n, int topk, int gating, float norm_eps, float scale) {
+    if (threadIdx.x != 0 || blockIdx.x != 0) return;
+    if (gating == 0) { // Softmax: max-subtract, sequential sum
+        float mx = logits[0];
+        for (int i = 1; i < n; ++i) mx = fmaxf(mx, logits[i]);
+        float sum = 0.0f;
+        for (int i = 0; i < n; ++i) { float e = moe_exp_cr(logits[i] - mx); probs[i] = e; sum += e; }
+        if (sum > 0.0f) { for (int i = 0; i < n; ++i) probs[i] /= sum; }
+    } else if (gating == 1) { // Sigmoid
+        for (int i = 0; i < n; ++i) {
+            float x = logits[i];
+            probs[i] = (x >= 0.0f) ? 1.0f / (1.0f + moe_exp_cr(-x)) : (moe_exp_cr(x) / (1.0f + moe_exp_cr(x)));
+        }
+    } else { // SqrtSoftplus
+        for (int i = 0; i < n; ++i) {
+            float x = logits[i];
+            float sp = (x > 20.0f) ? x : (x < -30.0f) ? moe_exp_cr(x) : (float)log((double)(1.0f + moe_exp_cr(x)));
+            probs[i] = sqrtf(sp);
+        }
+    }
+    for (int j = 0; j < topk; ++j) {
+        float best = -INFINITY;
+        int bi = 0;
+        for (int i = 0; i < n; ++i) {
+            if (probs[i] > best) { best = probs[i]; bi = i; }
+        }
+        idx_out[j] = bi;
+        w_out[j] = best;
+        probs[bi] = -INFINITY;
+    }
+    float sum = 0.0f;
+    for (int j = 0; j < topk; ++j) sum += w_out[j];
+    float denom = (norm_eps > 0.0f) ? (sum + norm_eps) : fmaxf(sum, 6.103515625e-5f);
+    for (int j = 0; j < topk; ++j) w_out[j] = w_out[j] / denom * scale;
+}
+
+extern "C" __global__ void moe_sigmoid_kernel(float* __restrict__ v) {
+    if (threadIdx.x != 0 || blockIdx.x != 0) return;
+    float x = *v;
+    *v = (x >= 0.0f) ? 1.0f / (1.0f + moe_exp_cr(-x)) : (moe_exp_cr(x) / (1.0f + moe_exp_cr(x)));
+}
+
+extern "C" __global__ void f32_axpy_dev_kernel(const float* __restrict__ src, float* __restrict__ dst,
+                                               const float* __restrict__ w, int n) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) dst[i] += (*w) * src[i];
+}
+
+extern "C" __global__ void gemv_kernel_graph(const uint8_t* __restrict__ w, const float* __restrict__ x,
+                                             float* __restrict__ y, int rows, int cols, int ty, int row_bytes,
+                                             const int* __restrict__ expert_sel, long long per_expert_bytes) {
+    int r = blockIdx.x;
+    if (r >= rows) return;
+    const uint8_t* row = w + (size_t)(*expert_sel) * (size_t)per_expert_bytes + r * row_bytes;
+    float acc = 0.0f;
+    for (int i = threadIdx.x; i < cols; i += blockDim.x) {
+        acc += dequant_elem(row, ty, i) * x[i];
+    }
+    float total = block_reduce_sum(acc);
+    if (threadIdx.x == 0) y[r] = total;
+}
+
+extern "C" __global__ void gemv_int8_kernel_graph(const uint8_t* __restrict__ w, const int8_t* __restrict__ codes,
+                                                  const float* __restrict__ ascales, float* __restrict__ y,
+                                                  int rows, int cols, int ty, int row_bytes,
+                                                  const int* __restrict__ expert_sel, long long per_expert_bytes) {
+    int row = blockIdx.x, lane = threadIdx.x;
+    if (row >= rows) return;
+    const uint8_t* rp = w + (size_t)(*expert_sel) * (size_t)per_expert_bytes + row * row_bytes;
+    float acc = 0.0f;
+    int nb = cols / 32;
+    for (int blk = lane; blk < nb; blk += 32) {
+        int32_t packed[8];
+        float dw;
+        if (ty == 8) {
+            int base = blk * 34;
+            dw = half_at(rp, base);
+            const uint8_t* p = rp + base + 2;
+            for (int k = 0; k < 8; ++k)
+                packed[k] = (int32_t)((uint32_t)p[k * 4] | ((uint32_t)p[k * 4 + 1] << 8) |
+                                      ((uint32_t)p[k * 4 + 2] << 16) | ((uint32_t)p[k * 4 + 3] << 24));
+        } else if (ty == 6) {
+            int base = blk * 22;
+            dw = half_at(rp, base);
+            uint32_t qh = (uint32_t)rp[base + 2] | ((uint32_t)rp[base + 3] << 8) |
+                          ((uint32_t)rp[base + 4] << 16) | ((uint32_t)rp[base + 5] << 24);
+            for (int k = 0; k < 8; ++k) packed[k] = 0;
+            for (int j = 0; j < 16; ++j) {
+                uint8_t q = rp[base + 6 + j];
+                int lo = (int)(q & 0xF) | (int)(((qh >> j) & 1u) << 4);
+                int hi = (int)(q >> 4) | (int)(((qh >> (j + 16)) & 1u) << 4);
+                packed[j / 4] |= (int32_t)(uint32_t)(uint8_t)(lo - 16) << (8 * (j % 4));
+                packed[4 + j / 4] |= (int32_t)(uint32_t)(uint8_t)(hi - 16) << (8 * (j % 4));
+            }
+        } else { // ty == 2 q4_0
+            int base = blk * 18;
+            dw = half_at(rp, base);
+            for (int k = 0; k < 8; ++k) packed[k] = 0;
+            for (int j = 0; j < 16; ++j) {
+                uint8_t q = rp[base + 2 + j];
+                int lo = (int)(q & 0xF) - 8;
+                int hi = (int)(q >> 4) - 8;
+                packed[j / 4] |= (int32_t)(uint32_t)(uint8_t)(lo) << (8 * (j % 4));
+                packed[4 + j / 4] |= (int32_t)(uint32_t)(uint8_t)(hi) << (8 * (j % 4));
+            }
+        }
+        const int32_t* ap = (const int32_t*)(codes + blk * 32);
+        int32_t dot = 0;
+        #pragma unroll
+        for (int k = 0; k < 8; ++k) dot = __dp4a(packed[k], ap[k], dot);
+        acc += (float)dot * dw * ascales[blk];
+        (void)0;
+    }
+    for (int o = 16; o > 0; o >>= 1) acc += __shfl_down_sync(0xffffffffu, acc, o);
+    if (lane == 0) y[row] = acc;
+}
+
+extern "C" __global__ void gemv_q6k_int8_kernel_graph(const uint8_t* __restrict__ w, const int8_t* __restrict__ codes,
+                                                      const float* __restrict__ ascales, float* __restrict__ y,
+                                                      int rows, int cols, int row_bytes,
+                                                      const int* __restrict__ expert_sel, long long per_expert_bytes) {
+    int row = blockIdx.x, lane = threadIdx.x;
+    if (row >= rows) return;
+    const uint8_t* rp = w + (size_t)(*expert_sel) * (size_t)per_expert_bytes + row * row_bytes;
+    float acc = 0.0f;
+    int nseg = cols / 32;
+    for (int seg = lane; seg < nseg; seg += 32) {
+        int blk256 = seg / 8, within = seg % 8;
+        int chunk = within / 4, seg32 = within % 4;
+        int base = blk256 * 210;
+        float d = half_at(rp, base + 208);
+        const uint8_t* ql = rp + base + chunk * 64;
+        const uint8_t* qh = rp + base + 128 + chunk * 32;
+        const int8_t* sc = (const int8_t*)(rp + base + 192 + chunk * 8);
+        const int32_t* ap = (const int32_t*)(codes + seg * 32);
+        const uint8_t* qlb = ql + (seg32 % 2) * 32;
+        int lshift = seg32 * 2;
+        int32_t dot_lo = 0, dot_hi = 0;
+        #pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            uint32_t qw = (uint32_t)qlb[4 * k] | ((uint32_t)qlb[4 * k + 1] << 8) |
+                          ((uint32_t)qlb[4 * k + 2] << 16) | ((uint32_t)qlb[4 * k + 3] << 24);
+            uint32_t hw = (uint32_t)qh[4 * k] | ((uint32_t)qh[4 * k + 1] << 8) |
+                          ((uint32_t)qh[4 * k + 2] << 16) | ((uint32_t)qh[4 * k + 3] << 24);
+            int32_t code = (seg32 < 2) ? (int32_t)(qw & 0x0F0F0F0Fu)
+                                       : (int32_t)((qw >> 4) & 0x0F0F0F0Fu);
+            code |= (int32_t)(((hw >> lshift) & 0x03030303u) << 4);
+            if (k < 4) {
+                dot_lo = __dp4a(code, ap[k], dot_lo);
+                dot_lo = __dp4a((int32_t)0xE0E0E0E0, ap[k], dot_lo);
+            } else {
+                dot_hi = __dp4a(code, ap[k], dot_hi);
+                dot_hi = __dp4a((int32_t)0xE0E0E0E0, ap[k], dot_hi);
+            }
+        }
+        float s0 = d * (float)sc[seg32 * 2];
+        float s1 = d * (float)sc[seg32 * 2 + 1];
+        acc += ((float)dot_lo * s0 + (float)dot_hi * s1) * ascales[seg];
+    }
+    for (int o = 16; o > 0; o >>= 1) acc += __shfl_down_sync(0xffffffffu, acc, o);
+    if (lane == 0) y[row] = acc;
+}
+
+extern "C" __global__ void gemv_q4k_int8_kernel_graph(const uint8_t* __restrict__ w, const int8_t* __restrict__ codes,
+                                                      const float* __restrict__ ascales, float* __restrict__ y,
+                                                      int rows, int cols, int row_bytes,
+                                                      const int* __restrict__ expert_sel, long long per_expert_bytes) {
+    int row = blockIdx.x, lane = threadIdx.x;
+    if (row >= rows) return;
+    const uint8_t* rp = w + (size_t)(*expert_sel) * (size_t)per_expert_bytes + row * row_bytes;
+    float acc = 0.0f;
+    int nseg = cols / 32;
+    for (int seg = lane; seg < nseg; seg += 32) {
+        int blk256 = seg / 8, g = seg % 8;
+        int chunk = g / 2, half = g % 2;
+        int base = blk256 * 144;
+        float d = half_at(rp, base), min = half_at(rp, base + 2);
+        uint8_t sc, m;
+        scale_min_k4(g, rp + base + 4, &sc, &m);
+        float dw = d * (float)sc, mm = min * (float)m;
+        const uint32_t* qsw = (const uint32_t*)(rp + base + 16 + chunk * 32);
+        const int32_t* ap = (const int32_t*)(codes + seg * 32);
+        int32_t dot = 0, sum_codes = 0;
+        #pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            uint32_t wv = qsw[k];
+            int32_t nib = (half == 0) ? (int32_t)(wv & 0x0F0F0F0Fu)
+                                      : (int32_t)((wv >> 4) & 0x0F0F0F0Fu);
+            dot = __dp4a(nib, ap[k], dot);
+            sum_codes = __dp4a((int32_t)0x01010101, ap[k], sum_codes);
+        }
+        acc += ascales[seg] * (dw * (float)dot - mm * (float)sum_codes);
+    }
+    for (int o = 16; o > 0; o >>= 1) acc += __shfl_down_sync(0xffffffffu, acc, o);
+    if (lane == 0) y[row] = acc;
+}
