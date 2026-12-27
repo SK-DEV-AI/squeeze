@@ -83,6 +83,9 @@ pub struct CudaQwen35 {
     // are capture-constant as-is (state in persistent device buffers);
     // only embedding/rope/KV-store/attention need *_graph variants.
     dev_state: CudaSlice<i32>,
+    // Split-KV decode scratch: [heads][16 splits][hd] partials + m/l
+    // (mirrors CudaQwen2; used when pos >= 4096 in full-attention layers).
+    part_acc: CudaSlice<f32>, part_m: CudaSlice<f32>, part_l: CudaSlice<f32>,
     graph: GraphHandle,
     graph_stage: u8,
     graphs_enabled: bool,
@@ -105,7 +108,7 @@ impl CudaQwen35 {
         let module = crate::arch::cuda_common::load_kernel_module(&ctx)?;
         let fns = crate::arch::cuda_common::load_fns(&module, &["gemv_kernel", "copy_dequant_kernel", "rmsnorm_kernel", "add_bias_kernel",
                      "add_inplace_kernel", "silu_mul_kernel", "mul_scalar_kernel", "copy_f32_kernel",
-                     "attn_kernel_q8", "attn_batched_kernel_q8", "attn_fa2_kernel_q8_128", "attn_fa2_kernel_q8_256", "attn_kernel_q8s128", "quantize_q8_batched_kernel", "quantize_q8_kernel", "gemv_int8_kernel", "gemv_q6k_int8_kernel",
+                     "attn_kernel_q8", "attn_batched_kernel_q8", "attn_fa2_kernel_q8_128", "attn_fa2_kernel_q8_256", "attn_split_kernel_q8_128", "attn_split_kernel_q8_256", "attn_split_combine_kernel", "attn_kernel_q8s128", "quantize_q8_batched_kernel", "quantize_q8_kernel", "gemv_int8_kernel", "gemv_q6k_int8_kernel",
                      "rmsnorm_batched_kernel", "rmsnorm_batched_bf16_kernel", "silu_mul_bf16_kernel", "q35_sigmoid_mul_bf16_kernel", "f32_to_bf16_kernel", "gemm_mma_bf16x_64x128", "gemm_tiled_kernel", "gemm_mma_kernel", "gemm_mma_128x64", "gemm_mma_64x128", "gemm_mma_128x128", "add_bias_batched_kernel", "qknorm_kernel", "gemv_q4k_int8_kernel",
                      "copy_rows_dequant_kernel",
                      "q35_conv_kernel", "q35_beta_alpha_kernel", "q35_l2norm_kernel", "q35_scan_kernel", "q35_scan2_dk128_kernel", "q35_scan2_dk16_kernel",
@@ -191,6 +194,9 @@ impl CudaQwen35 {
             pending_host: vec![0.0; embd],
             pending_valid: false,
             dev_state: alloc_stream.alloc_zeros::<i32>(2).map_err(|e| e.to_string())?,
+            part_acc: alloc(q_dim * 16)?,
+            part_m: alloc(q_dim * 16 / hd)?,
+            part_l: alloc(q_dim * 16 / hd)?,
             graph: GraphHandle(None),
             graph_stage: 0,
             // Escape hatch SQUEEZE_NO_GRAPHS=1; debug dtoh paths bypass graphs.
@@ -597,7 +603,13 @@ impl CudaQwen35 {
             self.state_pos += 1;
             return Ok(logits);
         }
-        if self.graphs_enabled {
+        // Long-context decode uses split-KV eager path (graphs bypassed
+        // while active; the captured graph covers all positions via the
+        // device pos buffer, so replay resumes when pos drops back below
+        // the threshold after a reset).
+        let split_active = pos >= 4096 && matches!(self.cfg.head_dim(), 128 | 256)
+            && std::env::var_os("SQUEEZE_NO_SPLITKV").is_none();
+        if self.graphs_enabled && !split_active {
             if self.graph.0.is_some() {
                 crate::arch::cuda_common::update_dev_state(&self.common.stream, &mut self.dev_state, token_id, pos)?;
                 let g = self.graph.0.as_ref().unwrap();
@@ -738,7 +750,25 @@ impl CudaQwen35 {
                     let vs = self.kv_v_scales.slice(soff..soff + self.kv_cap * (kv_dim / 32));
                     let swin = self.cfg.layer_window(li).map(|w| w as i32).unwrap_or(0);
                     let softcap0 = 0.0f32;
-                    if graph_mode {
+                    let use_split = !graph_mode && pos >= 4096 && (hd == 128 || hd == 256)
+                        && std::env::var_os("SQUEEZE_NO_SPLITKV").is_none();
+                    if use_split {
+                        // Split-KV decode attention (mirrors CudaQwen2):
+                        // [heads*splits] partials over KV range + combine.
+                        let start0 = match self.cfg.layer_window(li) {
+                            Some(w) => (pos + 1).saturating_sub(w as usize),
+                            None => 0,
+                        } as i32;
+                        let visible = pos as i32 - start0 + 1;
+                        let splits = ((visible + 1023) / 1024).clamp(1, 16);
+                        let pname = if hd == 128 { "attn_split_kernel_q8_128" } else { "attn_split_kernel_q8_256" };
+                        let (pos_i2, splits_i) = (pos as i32, splits);
+                        crate::launch!(self.common, pname, (heads as u32 * splits as u32, 1, 1), 128, 0,
+                                [&self.q, &kk, &ks, &vv, &vs, &mut self.part_acc, &mut self.part_m, &mut self.part_l,
+                                 &pos_i2, &start0, &splits_i, &hd_i, &group, &kvd_i, &scale, &swin, &softcap0]);
+                        crate::launch!(self.common, "attn_split_combine_kernel", (heads as u32, 1, 1), 128, 0,
+                                [&self.part_acc, &self.part_m, &self.part_l, &mut self.attn, &hd_i, &splits_i]);
+                    } else if graph_mode {
                         let pos_view = self.dev_state.slice(1..2);
                         let aname = if hd == 128 { "attn_kernel_q8s128_graph" } else { "attn_kernel_q8_graph" };
                         crate::launch!(self.common, aname, (heads as u32, 1, 1), 128, 0,
