@@ -1,5 +1,32 @@
 # squeeze — from-scratch LLM inference for Acer A715-76G
 
+> ## ⚠️ EXPERIMENTAL — ONE MACHINE ONLY
+>
+> **squeeze is a from-scratch, experimental inference engine built exclusively
+> for the author's specific laptop.** It is **not** a general-purpose or
+> portable engine, and it is not intended for anyone else's hardware:
+>
+> - **Target hardware (only):** Acer A715-76G — Intel i5-12450H
+>   (AVX2/FMA/AVX-VNNI, no AVX-512/AMX), NVIDIA RTX 2050 Laptop
+>   (GA107, SM86, 4 GiB VRAM, 55 W), DDR4 (8 GiB single-channel at time of
+>   writing; 16 GiB dual-channel after upgrade).
+> - Kernels, tile shapes, thread counts and memory strategies are tuned and
+>   measured **only** for this CPU/GPU. On other hardware they may be slower
+>   than alternatives, or not work at all.
+> - APIs, file formats supported, model coverage and CLI behaviour may change
+>   or break at any time without notice. No stability guarantees, no support.
+> - Use at your own risk. If you want a portable, production inference
+>   engine, use [llama.cpp](https://github.com/ggml-org/llama.cpp) instead.
+>
+> What it is: a research engine squeezing every bit of this one laptop —
+> CPU (AVX2/VNNI quantized kernels, phase-aware thread pools) and CUDA SM86
+> (dp4a GEMV, BF16 tensor-core MMA prefill, fused bf16 activation staging,
+> FlashAttention-style prefill, split-KV long-context decode, CUDA graphs),
+> GGUF-first with a HuggingFace safetensors converter, multi-model OpenAI
+> server. Supported today: Qwen2/Qwen3, Llama, Gemma2/Gemma3, Qwen3.5
+> hybrid GDN, Qwen3-MoE (CPU+CUDA). See `STATUS.md` for the technique audit,
+> measured numbers, and the debt ledger; `CODEMAP.md` for the architecture.
+
 **Re-entry after compaction: read `CODEMAP.md` first** (file map, invariants,
 gotcha ledger, exact commands), then `STATUS.md`, then this milestone log.
 
