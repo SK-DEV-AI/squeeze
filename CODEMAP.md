@@ -85,7 +85,12 @@ models only for subagents.
   approaches where the design is open and MEASURES on this box. Porting is
   only for correctness-matching math (HF/llama equations), and even there:
   derive from primary sources and cross-check at least two, never transcribe
-  one blindly. Optimization design (kernels, staging, tiling, algorithms)
+  one blindly. **Research briefs state goal + constraints only — never
+  enumerate types/methods/shortlists** (user order 2026-12-27; a shortlist
+  in a brief becomes the answer). If examples are unavoidable, add: "a
+  starting point, not the limit — find what else exists and say what the
+  list missed." Applies to every lane brief, coordinator included.
+  Optimization design (kernels, staging, tiling, algorithms)
   is ours to invent/prototype — a measured null from a real experiment is a
   successful lane outcome; a copied "win" nobody measured here is not.
   Every subagent brief must state this mandate explicitly; briefs give
