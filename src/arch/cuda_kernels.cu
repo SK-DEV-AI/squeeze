@@ -3031,11 +3031,59 @@ extern "C" __global__ void moe_combine_kernel(const float* __restrict__ slots, c
 // base in-kernel from a device-resident selection index, so every
 // launch descriptor is capture-constant (llama.cpp #12859 analogue).
 
-// Correctly-rounded expf via double precision: host Rust f32::exp maps
-// to glibc expf (correctly rounded), while CUDA expf is ~2 ulp — the
-// double round-trip matches the correctly-rounded result (modulo
-// double-rounding edge cases). Single-thread router: cost is nil.
-__device__ __forceinline__ float moe_exp_cr(float x) { return (float)exp((double)x); }
+// Faithful port of host glibc 2.44 expf (__expf_finite, Szabolcs
+// Nagy's double-precision exp2f core): same constants (extracted from
+// libm.so.6 .rodata), same FMA sequence pinned with __fma_rn, same
+// 32-entry 2^(i/32) table reconstruction. Verified BIT-EXACT vs host
+// expf over 21.5M inputs (dense[-110,95], dense[-2,2] @2^-20,
+// subnormal band, 4M random finite |x|<200, edges; 0 mismatches).
+// NOTE: __fmul_rn(double,double) is broken on nvcc/GA107 (maps to a
+// float path — measured 1M/1M mismatches); plain double mul is exact
+// here (no contraction partner feeds it), __fma_rn(double) is exact.
+__device__ __forceinline__ double moe_d_bits(unsigned long long u) {
+    return __longlong_as_double((long long)u);
+}
+__device__ __forceinline__ float moe_expf_host(float x) {
+    static const unsigned long long TAB[32] = {
+        0x3ff0000000000000ULL, 0x3fefd9b0d3158574ULL, 0x3fefb5586cf9890fULL, 0x3fef9301d0125b51ULL,
+        0x3fef72b83c7d517bULL, 0x3fef54873168b9aaULL, 0x3fef387a6e756238ULL, 0x3fef1e9df51fdee1ULL,
+        0x3fef06fe0a31b715ULL, 0x3feef1a7373aa9cbULL, 0x3feedea64c123422ULL, 0x3feece086061892dULL,
+        0x3feebfdad5362a27ULL, 0x3feeb42b569d4f82ULL, 0x3feeab07dd485429ULL, 0x3feea47eb03a5585ULL,
+        0x3feea09e667f3bcdULL, 0x3fee9f75e8ec5f74ULL, 0x3feea11473eb0187ULL, 0x3feea589994cce13ULL,
+        0x3feeace5422aa0dbULL, 0x3feeb737b0cdc5e5ULL, 0x3feec49182a3f090ULL, 0x3feed503b23e255dULL,
+        0x3feee89f995ad3adULL, 0x3feeff76f2fb5e47ULL, 0x3fef199bdd85529cULL, 0x3fef3720dcef9069ULL,
+        0x3fef5818dcfba487ULL, 0x3fef7c97337b9b5fULL, 0x3fefa4afa2a490daULL, 0x3fefd0765b6e4540ULL};
+    unsigned int bits = __float_as_uint(x);
+    unsigned int ef = (bits >> 20) & 0x7ffu;
+    if (ef > 0x42a) {
+        // Host __expf_finite slow path, thresholds from libm .rodata.
+        if (bits == 0xff800000u) return 0.0f;               // x == -inf
+        if (ef > 0x7f7) return x + x;                       // +inf / NaN
+        if (x > 88.72283172607422f) return INFINITY;        // __math_oflowf
+        if (x < -103.97207641601562f) return 0.0f;          // __math_uflowf
+        if (x < -103.27892303466797f) return (float)exp((double)x); // may-uflow band
+        // else host rejoins the fast path — fall through
+    }
+    const double A = moe_d_bits(0x40471547652b82feULL);  // 32/ln2
+    const double B = moe_d_bits(0x4338000000000000ULL);  // 1.5 * 2^52
+    const double C1 = moe_d_bits(0x3ebc6af84b912394ULL); // z^3 coeff
+    const double C2 = moe_d_bits(0x3f2ebfce50fac4f3ULL); // z^2 coeff
+    const double C3 = moe_d_bits(0x3f962e42ff0c52d6ULL); // 1/A = ln2/32
+    double xd = (double)x;
+    double t = __fma_rn(A, xd, B);
+    unsigned long long tb = (unsigned long long)__double_as_longlong(t);
+    double y = t - B;
+    unsigned int idx = (unsigned int)(tb & 31ull);
+    unsigned long long sb = (tb << 47) + TAB[idx];
+    double scale = moe_d_bits(sb);
+    double z = __fma_rn(A, xd, -y);
+    double p = __fma_rn(z, C1, C2);
+    double zz = z * z;
+    double q = __fma_rn(z, C3, 1.0);
+    double r = __fma_rn(p, zz, q);
+    double res = r * scale;
+    return (float)res;
+}
 
 extern "C" __global__ void moe_router_kernel(const float* __restrict__ logits, float* __restrict__ probs,
                                              int* __restrict__ idx_out, float* __restrict__ w_out,
@@ -3045,17 +3093,17 @@ extern "C" __global__ void moe_router_kernel(const float* __restrict__ logits, f
         float mx = logits[0];
         for (int i = 1; i < n; ++i) mx = fmaxf(mx, logits[i]);
         float sum = 0.0f;
-        for (int i = 0; i < n; ++i) { float e = moe_exp_cr(logits[i] - mx); probs[i] = e; sum += e; }
+        for (int i = 0; i < n; ++i) { float e = moe_expf_host(logits[i] - mx); probs[i] = e; sum += e; }
         if (sum > 0.0f) { for (int i = 0; i < n; ++i) probs[i] /= sum; }
     } else if (gating == 1) { // Sigmoid
         for (int i = 0; i < n; ++i) {
             float x = logits[i];
-            probs[i] = (x >= 0.0f) ? 1.0f / (1.0f + moe_exp_cr(-x)) : (moe_exp_cr(x) / (1.0f + moe_exp_cr(x)));
+            probs[i] = (x >= 0.0f) ? 1.0f / (1.0f + moe_expf_host(-x)) : (moe_expf_host(x) / (1.0f + moe_expf_host(x)));
         }
     } else { // SqrtSoftplus
         for (int i = 0; i < n; ++i) {
             float x = logits[i];
-            float sp = (x > 20.0f) ? x : (x < -30.0f) ? moe_exp_cr(x) : (float)log((double)(1.0f + moe_exp_cr(x)));
+            float sp = (x > 20.0f) ? x : (x < -30.0f) ? moe_expf_host(x) : (float)log((double)(1.0f + moe_expf_host(x)));
             probs[i] = sqrtf(sp);
         }
     }
@@ -3078,7 +3126,7 @@ extern "C" __global__ void moe_router_kernel(const float* __restrict__ logits, f
 extern "C" __global__ void moe_sigmoid_kernel(float* __restrict__ v) {
     if (threadIdx.x != 0 || blockIdx.x != 0) return;
     float x = *v;
-    *v = (x >= 0.0f) ? 1.0f / (1.0f + moe_exp_cr(-x)) : (moe_exp_cr(x) / (1.0f + moe_exp_cr(x)));
+    *v = (x >= 0.0f) ? 1.0f / (1.0f + moe_expf_host(-x)) : (moe_expf_host(x) / (1.0f + moe_expf_host(x)));
 }
 
 extern "C" __global__ void f32_axpy_dev_kernel(const float* __restrict__ src, float* __restrict__ dst,
