@@ -672,12 +672,11 @@ mod tests {
     #[test]
     #[ignore = "needs GPU + model file: run with --ignored"]
     fn gpu_matches_cpu_logits() {
-        let path = "/tmp/opencode/tiny-gemma3.gguf";
-        if !std::path::Path::new(path).exists() {
-            eprintln!("skip: {path} missing (regenerate with the tiny-gemma builder)");
-            return;
-        }
+        let path = "/home/sk/inference-research/test-fixtures/tiny-gemma3.gguf";
+        assert!(std::path::Path::new(path).exists(),
+            "tiny gemma3 fixture missing at {path} — regenerate: python3 /home/sk/inference-research/test-fixtures/mk_gemma3_tiny.py");
         let m = crate::gguf::Model::open(std::path::Path::new(path)).unwrap();
+        eprintln!("fixture: {path} ({} tensors)", m.tensors().len());
         let cfg = crate::config::ArchConfig::from_model(&m).unwrap();
         let cfg2 = cfg.clone();
         let mut cpu = crate::arch::gemma::Gemma::new(&m, cfg, 64).unwrap();
