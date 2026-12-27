@@ -1789,6 +1789,156 @@ extern "C" __global__ void gemm_mma_bf16x_64x128persist(const uint8_t* __restric
     gemm_mma_bf16x_impl<64, 128, 4, 2, 0, 1>(w, xb, y, rows, cols, ty, row_bytes, t_count);
 }
 
+// ---- Q4_K offline repack (prototype, env-gated) ----
+// repack_q4k_kernel expands one Q4_K tensor into (a) codes: u8 nibble
+// values [rows][cols] (lossless: nibble extraction identical to
+// dequant_elem case 12 indexing), and (b) scales: f32 pairs {dw, mm} per
+// 32-group [rows][cols/32][2] precomputed with the same f32 muls the
+// packed staging path uses. Staging then becomes cp.async byte copies +
+// convert-from-shared, with v = dw*(float)byte - mm — the same expression
+// as packed staging, so bf16 tiles are bitwise-identical.
+extern "C" __global__ void repack_q4k_kernel(const uint8_t* __restrict__ w, uint8_t* __restrict__ codes,
+                                             float* __restrict__ scales, int rows, int cols, int row_bytes) {
+    const int nblk = cols / 256;
+    const int row = blockIdx.x / nblk;
+    const int blk = blockIdx.x % nblk;
+    if (row >= rows) return;
+    const uint8_t* rp = w + (size_t)row * row_bytes + blk * 144;
+    const int e = threadIdx.x; // 0..255 within the 256-block
+    const int group2 = e / 64, local = e % 64;
+    uint8_t q = rp[16 + group2 * 32 + (local & 31)];
+    int nib = (local < 32) ? (q & 0xF) : (q >> 4);
+    codes[(size_t)row * cols + blk * 256 + e] = (uint8_t)nib;
+    if (e < 8) {
+        float d = half_at(rp, 0), mn = half_at(rp, 2);
+        uint8_t sc, m;
+        scale_min_k4(e, rp + 4, &sc, &m);
+        float* sp = scales + ((size_t)row * (cols / 32) + blk * 8 + e) * 2;
+        sp[0] = d * (float)sc;
+        sp[1] = mn * (float)m;
+    }
+}
+
+// bf16x GEMM staging from repacked Q4_K codes: weights arrive via cp.async
+// byte tiles into shared, then a convert loop writes the bf16 Ws tile
+// (same values as gemm_stage_weights_bf16x ty12 packed path).
+template <int BM, int BN, int WM, int WN>
+__device__ __forceinline__ void gemm_mma_bf16xrpk_impl(const uint8_t* __restrict__ codes,
+                                                       const float* __restrict__ scales,
+                                                       const uint16_t* __restrict__ xb,
+                                                       float* __restrict__ y, int rows, int cols, int t_count) {
+    const int MT = (BM / WM) / 16;
+    const int NT = (BN / WN) / 8;
+    __shared__ uint32_t Ws[BM * 20];
+    __shared__ uint32_t Xs[BN * 20];
+    __align__(16) __shared__ uint8_t Bc[BM * 32];
+    int r0 = blockIdx.x * BM;
+    int t0 = blockIdx.y * BN;
+    int tid = threadIdx.x;
+    int warp = tid / 32, lane = tid % 32;
+    int gid = lane / 4, tig = lane % 4;
+    int warp_m = warp / WN, warp_n = warp % WN;
+    float acc[MT][NT][4];
+    #pragma unroll
+    for (int i = 0; i < MT; ++i)
+        #pragma unroll
+        for (int j = 0; j < NT; ++j)
+            #pragma unroll
+            for (int k = 0; k < 4; ++k) acc[i][j][k] = 0.0f;
+
+    for (int kbase = 0; kbase < cols; kbase += 32) {
+        for (int idx = tid; idx < BN * 4; idx += 256) {
+            int tt = idx / 4, ch = idx % 4;
+            int gt = t0 + tt;
+            const uint16_t* srcp = xb + (size_t)(gt < t_count ? gt : 0) * cols + kbase + ch * 8;
+            uint32_t saddr = (uint32_t)__cvta_generic_to_shared(&Xs[tt * 20 + ch * 4]);
+            int bytes = (gt < t_count) ? 16 : 0;
+            asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n"
+                         :: "r"(saddr), "l"((const void*)srcp), "r"(bytes));
+        }
+        asm volatile("cp.async.commit_group;\n");
+        for (int idx = tid; idx < BM * 2; idx += 256) {
+            int rr = idx / 2, half = idx % 2;
+            int grow = r0 + rr;
+            const uint8_t* srcp = codes + (size_t)(grow < rows ? grow : 0) * cols + kbase + half * 16;
+            uint32_t saddr = (uint32_t)__cvta_generic_to_shared(&Bc[rr * 32 + half * 16]);
+            int bytes = (grow < rows) ? 16 : 0;
+            asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n"
+                         :: "r"(saddr), "l"((const void*)srcp), "r"(bytes));
+        }
+        asm volatile("cp.async.commit_group;\n");
+        asm volatile("cp.async.wait_group 0;\n");
+        __syncthreads();
+        // convert Bc bytes -> Ws bf16 pairs (same expressions as packed staging)
+        for (int idx = tid; idx < BM * 16; idx += 256) {
+            int rr = idx / 16, pr = idx % 16;
+            int grow = r0 + rr;
+            float dw = 0.0f, mm = 0.0f;
+            if (grow < rows) {
+                const float* sp = scales + ((size_t)grow * (cols / 32) + kbase / 32) * 2;
+                dw = sp[0];
+                mm = sp[1];
+            }
+            float v0 = dw * (float)Bc[rr * 32 + 2 * pr] - mm;
+            float v1 = dw * (float)Bc[rr * 32 + 2 * pr + 1] - mm;
+            Ws[rr * 20 + pr] = pack_bf16_pair(v0, v1);
+        }
+        __syncthreads();
+        #pragma unroll
+        for (int kk = 0; kk < 32; kk += 16) {
+            int kp = kk / 2;
+            #pragma unroll
+            for (int mt = 0; mt < MT; ++mt) {
+                int arow = warp_m * (MT * 16) + mt * 16;
+                uint32_t af[4];
+                {
+                    const uint32_t* aptr = &Ws[arow * 20 + kp];
+                    uint32_t saddr = (uint32_t)__cvta_generic_to_shared(aptr);
+                    int lrow = lane & 7;
+                    int rb = (lane >> 3) & 1, cb = (lane >> 4) & 1;
+                    uint32_t addr = saddr + (uint32_t)(lrow * 80 + rb * 640 + cb * 16);
+                    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                                 : "=r"(af[0]), "=r"(af[1]), "=r"(af[2]), "=r"(af[3]) : "r"(addr));
+                }
+                #pragma unroll
+                for (int nt = 0; nt < NT; ++nt) {
+                    int trow = warp_n * (NT * 8) + nt * 8;
+                    uint32_t bf[2];
+                    bf[0] = Xs[(trow + gid) * 20 + kp + tig];
+                    bf[1] = Xs[(trow + gid) * 20 + kp + 4 + tig];
+                    mma_bf16(acc[mt][nt], af, bf);
+                }
+            }
+        }
+        __syncthreads();
+    }
+    #pragma unroll
+    for (int mt = 0; mt < MT; ++mt) {
+        int rbase = r0 + warp_m * (MT * 16) + mt * 16;
+        int r1 = rbase + gid, r2 = r1 + 8;
+        #pragma unroll
+        for (int nt = 0; nt < NT; ++nt) {
+            int tbase = t0 + warp_n * (NT * 8) + nt * 8;
+            int gt1 = tbase + tig * 2, gt2 = gt1 + 1;
+            if (gt1 < t_count) {
+                if (r1 < rows) y[(size_t)gt1 * rows + r1] = acc[mt][nt][0];
+                if (r2 < rows) y[(size_t)gt1 * rows + r2] = acc[mt][nt][2];
+            }
+            if (gt2 < t_count) {
+                if (r1 < rows) y[(size_t)gt2 * rows + r1] = acc[mt][nt][1];
+                if (r2 < rows) y[(size_t)gt2 * rows + r2] = acc[mt][nt][3];
+            }
+        }
+    }
+}
+
+extern "C" __global__ void gemm_mma_bf16x_64x128rpk(const uint8_t* __restrict__ codes,
+                                                   const float* __restrict__ scales,
+                                                   const uint16_t* __restrict__ xb,
+                                                   float* __restrict__ y, int rows, int cols, int t_count) {
+    gemm_mma_bf16xrpk_impl<64, 128, 4, 2>(codes, scales, xb, y, rows, cols, t_count);
+}
+
 // BN=256 variants (weight tiles restaged ceil(T/256) times instead of
 // ceil(T/128) at the same BM=64). Same impl template; only the warp tiling
 // differs (acc registers/thread identical: 64 floats). Xs shared grows to
