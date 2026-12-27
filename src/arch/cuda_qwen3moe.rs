@@ -12,12 +12,13 @@
 //! llama.cpp #12859 mul_mat_id host-sync pattern removed). The device
 //! path enables CUDA-graph capture of the decode step (sibling
 //! CudaQwen2 pattern: dev_state token/pos, lazy capture after two warm
-//! tokens, SQUEEZE_NO_GRAPHS escape). Rollout is env-gated during
-//! bring-up (`SQUEEZE_MOE_GRAPHS=1` / `SQUEEZE_MOE_DEVROUTER=1`);
-//! default-on requires bitwise router parity vs host `moe_route`
-//! (see `SQUEEZE_MOE_PARITY=1` checker in `moe_block_dev`) plus
-//! greedy-identical output — last-bit renorm differences would flip
-//! near-tie selections and keep graphs opt-in.
+//! tokens, SQUEEZE_NO_GRAPHS escape). Graphs are DEFAULT ON for
+//! Softmax/Sigmoid gatings since the expf lane: `moe_expf_host`
+//! (cuda_kernels.cu) is a faithful port of host glibc expf, verified
+//! bit-exact over 21.5M inputs, making the device router bitwise vs
+//! host `moe_route` (SQUEEZE_MOE_PARITY=1 checker in `moe_block_dev`).
+//! SqrtSoftplus needs host logf (not ported) and stays opt-in via
+//! SQUEEZE_MOE_GRAPHS=1; SQUEEZE_MOE_GRAPHS=0 disables graphs.
 //! Prompt path: batched attention (MMA GEMM) + grouped-by-expert FFN
 //! with host routing (one dtoh per layer amortised over T tokens;
 //! graphs target the decode loop only).
@@ -99,22 +100,24 @@ pub struct CudaQwen3Moe {
     kv_v_codes: CudaSlice<i8>, kv_v_scales: CudaSlice<f32>,
 }
 
-/// Graph rollout gate: SQUEEZE_MOE_GRAPHS=0 forces off, =1 forces on,
-/// unset follows MOE_GRAPHS_DEFAULT_ON. DECISION (measured
-/// 2026-12-27): default stays OFF. The device router (correctly-
-/// rounded exp via double) matched host `moe_route` on 3072/3072
-/// selections and 3071/3072 weights bitwise over 128 Franken tokens
-/// (one last-ulp weight — double-rounding edge), greedy output
-/// identical, decode +9.1% opt-in (119.8 vs 109.8 tok/s interleaved).
-/// Not bitwise-exact, so per the lane adoption rule graphs remain
-/// opt-in: a near-tie selection could flip on some future token.
-/// Revisit only with a bit-exact device expf.
-const MOE_GRAPHS_DEFAULT_ON: bool = false;
-fn moe_graphs_wanted() -> bool {
+/// Graph rollout gate: SQUEEZE_MOE_GRAPHS=0 forces off, =1 forces on
+/// (any gating), unset follows MOE_GRAPHS_DEFAULT_ON filtered by
+/// gating. DECISION history: graphs first landed opt-in (2026-12-27)
+/// because the device router used a correctly-rounded double exp
+/// that missed host libm expf by 1 ulp on 1/3072 weights. The expf
+/// lane then ported glibc 2.44's __expf_finite faithfully
+/// (`moe_expf_host` in cuda_kernels.cu; same constants/table/FMA
+/// sequence, verified bit-exact vs host expf over 21.5M inputs) —
+/// with exp bitwise, the Softmax and Sigmoid router paths (only exp
+/// + exact-order renorm) are bitwise vs host `moe_route`, so graphs
+/// are DEFAULT ON for those gatings. SqrtSoftplus additionally needs
+/// host logf, which is not ported — it stays opt-in via env=1.
+const MOE_GRAPHS_DEFAULT_ON: bool = true;
+fn moe_graphs_wanted(softplus_gating: bool) -> bool {
     match std::env::var("SQUEEZE_MOE_GRAPHS") {
         Ok(v) if v == "0" => false,
         Ok(_) => true,
-        Err(_) => MOE_GRAPHS_DEFAULT_ON,
+        Err(_) => MOE_GRAPHS_DEFAULT_ON && !softplus_gating,
     }
 }
 
@@ -282,6 +285,8 @@ impl CudaQwen3Moe {
         };
         let alloc_stream = stream.clone();
         let alloc = |n: usize| alloc_stream.alloc_zeros::<f32>(n).map_err(|e| e.to_string());
+        let graphs_enabled = crate::arch::cuda_common::graphs_enabled_from_env()
+            && moe_graphs_wanted(matches!(cfg.expert_gating, crate::config::ExpertGating::SqrtSoftplus));
         Ok(CudaQwen3Moe {
             cfg, layers, tok_embd, vocab,
             output_norm: idx("output_norm.weight")?,
@@ -303,7 +308,7 @@ impl CudaQwen3Moe {
             dev_state: alloc_stream.alloc_zeros::<i32>(2).map_err(|e| e.to_string())?,
             graph: GraphHandle(None),
             graph_stage: 0,
-            graphs_enabled: crate::arch::cuda_common::graphs_enabled_from_env() && moe_graphs_wanted(),
+            graphs_enabled,
             capturing: false,
             dev_router_eager: std::env::var("SQUEEZE_MOE_DEVROUTER").map(|v| v != "0" && !v.is_empty()).unwrap_or(false),
             moe_parity: std::env::var("SQUEEZE_MOE_PARITY").map(|v| v != "0" && !v.is_empty()).unwrap_or(false),
