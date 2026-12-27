@@ -70,7 +70,7 @@ impl CudaQwen2 {
             "gemv_kernel", "copy_dequant_kernel", "rmsnorm_kernel", "add_bias_kernel",
             "add_inplace_kernel", "silu_mul_kernel", "copy_f32_kernel", "rope_kernel",
             "attn_kernel_q8", "attn_batched_kernel_q8", "attn_fa2_kernel_q8_128", "attn_fa2_kernel_q8_256", "attn_split_kernel_q8_128", "attn_split_kernel_q8_256", "attn_split_combine_kernel", "attn_kernel_q8s128", "quantize_q8_batched_kernel", "quantize_q8_kernel", "gemv_int8_kernel", "gemv_q6k_int8_kernel",
-            "rmsnorm_batched_kernel", "rmsnorm_batched_bf16_kernel", "silu_mul_bf16_kernel", "attn_fa2_bf16_kernel_q8_128", "attn_fa2_bf16_kernel_q8_256", "gemm_tiled_kernel", "gemm_mma_kernel", "gemm_mma_128x64", "gemm_mma_64x128", "gemm_mma_128x128", "f32_to_bf16_kernel", "gemm_mma_bf16x_64x128", "gemm_mma_bf16x_64x128swz8", "gemm_mma_bf16x_64x128swz16", "gemm_mma_bf16x_64x128persist", "repack_q4k_kernel", "gemm_mma_bf16x_64x128rpk", "gemm_mma_bf16x_64x256", "gemm_mma_bf16x_64x256w2", "gemm_mma_bf16x_64x128k64", "add_bias_batched_kernel", "qknorm_kernel", "gemv_q4k_int8_kernel",
+            "rmsnorm_batched_kernel", "rmsnorm_batched_bf16_kernel", "silu_mul_bf16_kernel", "attn_fa2_bf16_kernel_q8_128", "attn_fa2_bf16_kernel_q8_256", "attn_fa2_qb32_kernel_q8_128", "attn_fa2_qb48_kernel_q8_128", "attn_fa2_qb32_bf16_kernel_q8_128", "attn_fa2_qb48_bf16_kernel_q8_128", "gemm_tiled_kernel", "gemm_mma_kernel", "gemm_mma_128x64", "gemm_mma_64x128", "gemm_mma_128x128", "f32_to_bf16_kernel", "gemm_mma_bf16x_64x128", "gemm_mma_bf16x_64x128swz8", "gemm_mma_bf16x_64x128swz16", "gemm_mma_bf16x_64x128persist", "repack_q4k_kernel", "gemm_mma_bf16x_64x128rpk", "gemm_mma_bf16x_64x256", "gemm_mma_bf16x_64x256w2", "gemm_mma_bf16x_64x128k64", "add_bias_batched_kernel", "qknorm_kernel", "gemv_q4k_int8_kernel",
             "rope_batched_kernel", "copy_rows_dequant_kernel",
             "copy_dequant_token_graph_kernel", "rope_kernel_graph",
             "quantize_q8_kv_graph_kernel", "attn_kernel_q8_graph", "attn_kernel_q8s128_graph"])?;
@@ -640,13 +640,35 @@ impl CudaQwen2 {
                 let softcap0 = 0.0f32;
                 if fa2_ok {
                     let t_i = t_count as i32;
-                    let grid_y = ((t_count as u32) + 15) / 16;
+                    // Query-block variant (SQUEEZE_FA2_QB=32|48, hd128 only):
+                    // same per-query accumulation order, KV tiles staged
+                    // once per larger query block. Default 16.
+                    let qb: u32 = if hd == 128 {
+                        match std::env::var("SQUEEZE_FA2_QB").ok().as_deref() {
+                            Some("32") => 32,
+                            Some("48") => 48,
+                            _ => 16,
+                        }
+                    } else { 16 };
+                    let grid_y = ((t_count as u32) + qb - 1) / qb;
                     if fa2_bf16 {
-                        let fa2name = if hd == 128 { "attn_fa2_bf16_kernel_q8_128" } else { "attn_fa2_bf16_kernel_q8_256" };
+                        let fa2name = if hd == 128 {
+                            match qb {
+                                32 => "attn_fa2_qb32_bf16_kernel_q8_128",
+                                48 => "attn_fa2_qb48_bf16_kernel_q8_128",
+                                _ => "attn_fa2_bf16_kernel_q8_128",
+                            }
+                        } else { "attn_fa2_bf16_kernel_q8_256" };
                         crate::launch!(self.common, fa2name, (heads as u32, grid_y, 1), 128, 0,
                                 [&qbuf, &kk, &ks, &vv, &vs, &mut abf16, &pos_i, &t_i, &group, &kvd_i, &scale, &softcap0, &swin, &embd_i]);
                     } else {
-                        let fa2name = if hd == 128 { "attn_fa2_kernel_q8_128" } else { "attn_fa2_kernel_q8_256" };
+                        let fa2name = if hd == 128 {
+                            match qb {
+                                32 => "attn_fa2_qb32_kernel_q8_128",
+                                48 => "attn_fa2_qb48_kernel_q8_128",
+                                _ => "attn_fa2_kernel_q8_128",
+                            }
+                        } else { "attn_fa2_kernel_q8_256" };
                         crate::launch!(self.common, fa2name, (heads as u32, grid_y, 1), 128, 0,
                                 [&qbuf, &kk, &ks, &vv, &vs, &mut abuf, &pos_i, &t_i, &group, &kvd_i, &scale, &softcap0, &swin, &embd_i]);
                     }
