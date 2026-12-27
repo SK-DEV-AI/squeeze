@@ -1645,7 +1645,7 @@ __device__ __forceinline__ void gemm_stage_weights_bf16x(int kb, uint32_t* Ws,
         }
 }
 
-template <int BM, int BN, int WM, int WN>
+template <int BM, int BN, int WM, int WN, int GROUP_M = 0>
 __device__ __forceinline__ void gemm_mma_bf16x_impl(const uint8_t* __restrict__ w, const uint16_t* __restrict__ xb,
                                                     float* __restrict__ y, int rows, int cols, int ty,
                                                     int row_bytes, int t_count) {
@@ -1653,8 +1653,28 @@ __device__ __forceinline__ void gemm_mma_bf16x_impl(const uint8_t* __restrict__ 
     const int NT = (BN / WN) / 8;
     __shared__ uint32_t Ws[BM * 20];
     __shared__ uint32_t Xs[BN * 20];
-    int r0 = blockIdx.x * BM;
-    int t0 = blockIdx.y * BN;
+    int r0, t0;
+    if (GROUP_M > 0) {
+        // Grouped (swizzled) tile scheduling: 1D grid, tiles ordered by
+        // supergroups of GROUP_M row-tiles sweeping all token-tiles, so a
+        // group's weight tiles stay L2-resident across token blocks
+        // (CUTLASS grouped scheduling). Per-tile math unchanged.
+        const int tiles_m = (rows + BM - 1) / BM;
+        const int tiles_n = (t_count + BN - 1) / BN;
+        const int linear = blockIdx.x;
+        const int group_tiles = GROUP_M * tiles_n;
+        const int group_id = linear / group_tiles;
+        const int first_m = group_id * GROUP_M;
+        const int group_size_m = min(tiles_m - first_m, GROUP_M);
+        const int in_group = linear % group_tiles;
+        const int tile_m = first_m + (in_group % group_size_m);
+        const int tile_n = in_group / group_size_m;
+        r0 = tile_m * BM;
+        t0 = tile_n * BN;
+    } else {
+        r0 = blockIdx.x * BM;
+        t0 = blockIdx.y * BN;
+    }
     int tid = threadIdx.x;
     int warp = tid / 32, lane = tid % 32;
     int gid = lane / 4, tig = lane % 4;
@@ -1736,6 +1756,16 @@ extern "C" __global__ void gemm_mma_bf16x_64x128(const uint8_t* __restrict__ w, 
                                                  float* __restrict__ y, int rows, int cols, int ty,
                                                  int row_bytes, int t_count) {
     gemm_mma_bf16x_impl<64, 128, 4, 2>(w, xb, y, rows, cols, ty, row_bytes, t_count);
+}
+extern "C" __global__ void gemm_mma_bf16x_64x128swz8(const uint8_t* __restrict__ w, const uint16_t* __restrict__ xb,
+                                                    float* __restrict__ y, int rows, int cols, int ty,
+                                                    int row_bytes, int t_count) {
+    gemm_mma_bf16x_impl<64, 128, 4, 2, 8>(w, xb, y, rows, cols, ty, row_bytes, t_count);
+}
+extern "C" __global__ void gemm_mma_bf16x_64x128swz16(const uint8_t* __restrict__ w, const uint16_t* __restrict__ xb,
+                                                     float* __restrict__ y, int rows, int cols, int ty,
+                                                     int row_bytes, int t_count) {
+    gemm_mma_bf16x_impl<64, 128, 4, 2, 16>(w, xb, y, rows, cols, ty, row_bytes, t_count);
 }
 
 // BN=256 variants (weight tiles restaged ceil(T/256) times instead of
