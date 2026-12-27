@@ -865,9 +865,11 @@ extern "C" __global__ void attn_split_combine_kernel(const float* __restrict__ p
         float denom = 0.0f;
         for (int s = 0; s < splits; ++s) {
             float ms = part_m[head * splits + s];
-            float w = (ms <= -1e29f || M <= -1e29f) ? 0.0f : expf(ms - M) * part_l[head * splits + s];
+            // Numerator weight is exp(m_s - M) only; part_l enters the
+            // denominator exclusively (acc_s already sums exp(s-m_s)*v).
+            float w = (ms <= -1e29f || M <= -1e29f) ? 0.0f : expf(ms - M);
             coefs[s] = w;
-            denom += w;
+            denom += w * part_l[head * splits + s];
         }
         denom_s = denom;
     }
