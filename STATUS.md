@@ -279,7 +279,7 @@ row updates above; this list is the single place to check "did we forget".
 Definition of done for the base engine. Gemma4 (next family candidate) starts only when every item here is ✅ or explicitly deferred-by-decision with user sign-off.
 
 - [ ] Prefill: weight-repack prototype measured (running); Stream-K/split-K decision (numerics-changing — needs user sanction)
-- [ ] Prefill: FA2 attention share at long T addressed or measured-maxed (NO_FA2 deltas recorded; long-context prefill profile per arch)
+- [x] Prefill FA2 maxed (measured 2026-12-27): QB32/QB48 variants 0.83–0.90× (occupancy halves, L2 absorbs restaging) — QB16 stands; FA2-vs-direct gap recorded (@2161: 720 vs 318 tok/s; @8192: 248 vs 91)
 - [x] Qwen35 CUDA long-context decode: cliff measured (58→20.3 tok/s @8641), split-KV ported (31.9 tok/s @8629 = 1.66× recovered vs nosplit, byte-identical). **Also fixed latent combine-kernel numerator bug (CODEMAP gotcha 15) that had corrupted CudaQwen2 ≥4096 decode since M31** — coordinator-confirmed live degeneration pre-fix, identical post-fix
 - [x] MoE CUDA split-KV: cliff measured (108→10.2 @8641), ported 2026-12-27 (29.4 vs 9.7 tok/s @8701 interleaved, byte-identical incl. threshold crossing at 4096 mid-generation)
 - [ ] MTP: graph-captured draft steps measured (enable decision); CPU verify numerics-transparency decision (accept near-tie flips or keep token-loop exactness)
