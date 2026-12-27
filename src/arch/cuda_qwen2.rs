@@ -67,7 +67,7 @@ impl CudaQwen2 {
             "gemv_kernel", "copy_dequant_kernel", "rmsnorm_kernel", "add_bias_kernel",
             "add_inplace_kernel", "silu_mul_kernel", "copy_f32_kernel", "rope_kernel",
             "attn_kernel_q8", "attn_batched_kernel_q8", "attn_fa2_kernel_q8_128", "attn_fa2_kernel_q8_256", "attn_split_kernel_q8_128", "attn_split_kernel_q8_256", "attn_split_combine_kernel", "attn_kernel_q8s128", "quantize_q8_batched_kernel", "quantize_q8_kernel", "gemv_int8_kernel", "gemv_q6k_int8_kernel",
-            "rmsnorm_batched_kernel", "rmsnorm_batched_bf16_kernel", "silu_mul_bf16_kernel", "attn_fa2_bf16_kernel_q8_128", "attn_fa2_bf16_kernel_q8_256", "gemm_tiled_kernel", "gemm_mma_kernel", "gemm_mma_128x64", "gemm_mma_64x128", "gemm_mma_128x128", "f32_to_bf16_kernel", "gemm_mma_bf16x_64x128", "gemm_mma_bf16x_64x128swz8", "gemm_mma_bf16x_64x128swz16", "gemm_mma_bf16x_64x256", "gemm_mma_bf16x_64x256w2", "gemm_mma_bf16x_64x128k64", "add_bias_batched_kernel", "qknorm_kernel", "gemv_q4k_int8_kernel",
+            "rmsnorm_batched_kernel", "rmsnorm_batched_bf16_kernel", "silu_mul_bf16_kernel", "attn_fa2_bf16_kernel_q8_128", "attn_fa2_bf16_kernel_q8_256", "gemm_tiled_kernel", "gemm_mma_kernel", "gemm_mma_128x64", "gemm_mma_64x128", "gemm_mma_128x128", "f32_to_bf16_kernel", "gemm_mma_bf16x_64x128", "gemm_mma_bf16x_64x128swz8", "gemm_mma_bf16x_64x128swz16", "gemm_mma_bf16x_64x128persist", "gemm_mma_bf16x_64x256", "gemm_mma_bf16x_64x256w2", "gemm_mma_bf16x_64x128k64", "add_bias_batched_kernel", "qknorm_kernel", "gemv_q4k_int8_kernel",
             "rope_batched_kernel", "copy_rows_dequant_kernel",
             "copy_dequant_token_graph_kernel", "rope_kernel_graph",
             "quantize_q8_kv_graph_kernel", "attn_kernel_q8_graph", "attn_kernel_q8s128_graph"])?;
@@ -203,6 +203,20 @@ impl CudaQwen2 {
     /// measured before any default change.
     fn gemm_bf16_maybe_swz(&self, ti: usize, xb: &CudaSlice<u16>, y: &CudaSlice<f32>,
                            rows: usize, cols: usize, t_count: usize) -> Res<()> {
+        if std::env::var_os("SQUEEZE_MMA_PERSIST").is_some() {
+            // Persistent static tile scheduler: launch only the resident
+            // block count (default 64 = 16 SMs x 4 blocks; override with
+            // SQUEEZE_PERSIST_BLOCKS), each block strides over tiles.
+            let ty = self.common.ty_of(ti) as i32;
+            let row_bytes = self.common.row_bytes(ti, cols) as i32;
+            let (rows_i, cols_i, t_i) = (rows as i32, cols as i32, t_count as i32);
+            let tiles = (((rows as u32) + 63) / 64) * (((t_count as u32) + 127) / 128);
+            let blocks: u32 = std::env::var("SQUEEZE_PERSIST_BLOCKS")
+                .ok().and_then(|v| v.parse().ok()).unwrap_or(64).max(1);
+            crate::launch!(self.common, "gemm_mma_bf16x_64x128persist", (tiles.min(blocks), 1, 1), BLOCK, 0,
+                    [&self.common.tensors_dev[ti], xb, y, &rows_i, &cols_i, &ty, &row_bytes, &t_i]);
+            return Ok(());
+        }
         let name = match std::env::var("SQUEEZE_MMA_SWIZZLE").ok().as_deref() {
             Some("8") => "gemm_mma_bf16x_64x128swz8",
             Some("16") => "gemm_mma_bf16x_64x128swz16",

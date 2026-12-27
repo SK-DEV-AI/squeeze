@@ -1645,7 +1645,7 @@ __device__ __forceinline__ void gemm_stage_weights_bf16x(int kb, uint32_t* Ws,
         }
 }
 
-template <int BM, int BN, int WM, int WN, int GROUP_M = 0>
+template <int BM, int BN, int WM, int WN, int GROUP_M = 0, int PERSIST = 0>
 __device__ __forceinline__ void gemm_mma_bf16x_impl(const uint8_t* __restrict__ w, const uint16_t* __restrict__ xb,
                                                     float* __restrict__ y, int rows, int cols, int ty,
                                                     int row_bytes, int t_count) {
@@ -1653,8 +1653,24 @@ __device__ __forceinline__ void gemm_mma_bf16x_impl(const uint8_t* __restrict__ 
     const int NT = (BN / WN) / 8;
     __shared__ uint32_t Ws[BM * 20];
     __shared__ uint32_t Xs[BN * 20];
+    int tid = threadIdx.x;
+    int warp = tid / 32, lane = tid % 32;
+    int gid = lane / 4, tig = lane % 4;
+    int warp_m = warp / WN, warp_n = warp % WN;
+    const int tiles_m_all = (rows + BM - 1) / BM;
+    const int tiles_n_all = (t_count + BN - 1) / BN;
+    // PERSIST: static strided tile loop over a 1D grid (host launches only
+    // the resident block count; each block strides tiles in classic
+    // row-major order). GROUP_M: single swizzled tile per block (below).
+    // Neither: classic 2D grid, one tile per block.
+    for (int tile_iter = 0; ; ++tile_iter) {
     int r0, t0;
-    if (GROUP_M > 0) {
+    if (PERSIST) {
+        const int lin = (int)blockIdx.x + tile_iter * (int)gridDim.x;
+        if (lin >= tiles_m_all * tiles_n_all) break;
+        r0 = (lin % tiles_m_all) * BM;
+        t0 = (lin / tiles_m_all) * BN;
+    } else if (GROUP_M > 0) {
         // Grouped (swizzled) tile scheduling: 1D grid, tiles ordered by
         // supergroups of GROUP_M row-tiles sweeping all token-tiles, so a
         // group's weight tiles stay L2-resident across token blocks
@@ -1675,10 +1691,6 @@ __device__ __forceinline__ void gemm_mma_bf16x_impl(const uint8_t* __restrict__ 
         r0 = blockIdx.x * BM;
         t0 = blockIdx.y * BN;
     }
-    int tid = threadIdx.x;
-    int warp = tid / 32, lane = tid % 32;
-    int gid = lane / 4, tig = lane % 4;
-    int warp_m = warp / WN, warp_n = warp % WN;
     float acc[MT][NT][4];
     #pragma unroll
     for (int i = 0; i < MT; ++i)
@@ -1750,6 +1762,8 @@ __device__ __forceinline__ void gemm_mma_bf16x_impl(const uint8_t* __restrict__ 
             }
         }
     }
+    if (!PERSIST) break;
+    } // tile loop
 }
 
 extern "C" __global__ void gemm_mma_bf16x_64x128(const uint8_t* __restrict__ w, const uint16_t* __restrict__ xb,
@@ -1766,6 +1780,13 @@ extern "C" __global__ void gemm_mma_bf16x_64x128swz16(const uint8_t* __restrict_
                                                      float* __restrict__ y, int rows, int cols, int ty,
                                                      int row_bytes, int t_count) {
     gemm_mma_bf16x_impl<64, 128, 4, 2, 16>(w, xb, y, rows, cols, ty, row_bytes, t_count);
+}
+// Persistent static tile-scheduler variant: host launches a fixed resident
+// block count (1D grid); each block strides over output tiles.
+extern "C" __global__ void gemm_mma_bf16x_64x128persist(const uint8_t* __restrict__ w, const uint16_t* __restrict__ xb,
+                                                       float* __restrict__ y, int rows, int cols, int ty,
+                                                       int row_bytes, int t_count) {
+    gemm_mma_bf16x_impl<64, 128, 4, 2, 0, 1>(w, xb, y, rows, cols, ty, row_bytes, t_count);
 }
 
 // BN=256 variants (weight tiles restaged ceil(T/256) times instead of
