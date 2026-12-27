@@ -277,15 +277,31 @@ fn inspect(path: &std::path::Path, max_t: usize) -> gguf::Result<()> {
     if let Some(n) = m.get_u64(&format!("{arch}.attention.head_count")) { println!("heads:       {n}"); }
     if let Some(n) = m.get_u64(&format!("{arch}.attention.head_count_kv")) { println!("kv heads:    {n}"); }
     println!("tensors:     {}  ({} tensor bytes)", m.tensors().len(), m.total_tensor_bytes());
-    let mut hist: HashMap<&str, (usize, u64)> = HashMap::new();
+    let mut hist: HashMap<u32, (usize, u64)> = HashMap::new();
     for t in m.tensors() {
-        let e = hist.entry(t.type_name()).or_default();
+        let e = hist.entry(t.ty).or_default();
         e.0 += 1; e.1 += t.size_bytes;
     }
     let mut v: Vec<_> = hist.into_iter().collect();
     v.sort_by_key(|(_, c)| std::cmp::Reverse(c.1));
-    for (tn, (cnt, bytes)) in &v {
+    for (ty, (cnt, bytes)) in &v {
+        let tn = gguf::type_name(*ty).unwrap_or("?");
         println!("  {tn:<10} x{cnt:<4} {bytes} bytes");
+    }
+    // Kernel support per type present (gguf::type_support — derived from
+    // the quant::dequant_row / CUDA dequant_elem dispatch arms). Types in
+    // neither set would fail loudly on CPU but silently dequantise to
+    // zero on CUDA, so they get a warning line as well.
+    println!("type support:");
+    let mut unsupported: Vec<String> = Vec::new();
+    for (ty, (cnt, _)) in &v {
+        let s = gguf::type_support(*ty);
+        let tn = gguf::type_name(*ty).unwrap_or("?");
+        println!("  {tn:<10} {}", s.label());
+        if !s.cpu && !s.cuda { unsupported.push(format!("{tn} x{cnt}")); }
+    }
+    if !unsupported.is_empty() {
+        println!("warning: unsupported tensor types present (no kernel can run them): {}", unsupported.join(", "));
     }
     for t in m.tensors().iter().take(max_t) {
         let dims: Vec<String> = t.dims[..t.n_dims as usize].iter().map(|d| d.to_string()).collect();

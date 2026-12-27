@@ -127,6 +127,44 @@ pub fn type_name(ty: u32) -> Option<&'static str> {
     type_block(ty).map(|t| t.2)
 }
 
+/// Kernel support for one ggml_type, derived from the actual dispatch
+/// sites (the single table `inspect` prints — keep it in sync with them):
+/// - CPU: `quant::dequant_row` match arms in quant.rs (matvec/matmat fall
+///   back to it for every type not on a fast path).
+/// - CUDA: `dequant_elem` cases in arch/cuda_kernels.cu (scalar GEMV
+///   fallback + generic GEMM weight staging); the dp4a GEMV fast paths
+///   (cuda_common `gemv_slice`: types 14, 8|6|2, 12) and the packed-word
+///   GEMM staging fast paths are strict subsets of that case set.
+/// A type in neither set is the dangerous silent case: CPU errors loudly
+/// (`dequant_row` → ERR) but CUDA `dequant_elem`'s default arm returns
+/// 0.0 — weights would silently dequantise to zero.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TypeSupport {
+    pub cpu: bool,
+    pub cuda: bool,
+}
+
+impl TypeSupport {
+    pub fn label(&self) -> &'static str {
+        match (self.cpu, self.cuda) {
+            (true, true) => "cpu+cuda",
+            (true, false) => "cpu-only",
+            (false, true) => "cuda-only",
+            (false, false) => "UNSUPPORTED",
+        }
+    }
+}
+
+pub const fn type_support(ty: u32) -> TypeSupport {
+    // The 15 types with both a CPU dequant_row arm and a CUDA
+    // dequant_elem case (sets currently identical — see doc above).
+    let (cpu, cuda) = match ty {
+        0 | 1 | 2 | 3 | 6 | 7 | 8 | 10 | 11 | 12 | 13 | 14 | 20 | 23 | 30 => (true, true),
+        _ => (false, false),
+    };
+    TypeSupport { cpu, cuda }
+}
+
 struct Cursor<'a> {
     b: &'a [u8],
     pos: usize,
@@ -365,5 +403,19 @@ mod tests {
         assert_eq!(type_block(8), Some((32, 34, "q8_0")));
         assert_eq!(type_block(12), Some((256, 144, "q4_k")));
         assert_eq!(type_block(999), None);
+    }
+    #[test]
+    fn type_support_spot_checks() {
+        // Supported on both backends (dequant_row arm + dequant_elem case).
+        for ty in [0u32, 1, 2, 3, 6, 7, 8, 10, 11, 12, 13, 14, 20, 23, 30] {
+            let s = type_support(ty);
+            assert!(s.cpu && s.cuda, "ty {ty} should be cpu+cuda, got {s:?}");
+        }
+        // Known ggml types with no dispatch arm anywhere.
+        for ty in [9u32, 15, 16, 17, 18, 19, 21, 22, 24, 25, 26, 27, 28, 29, 39, 40, 41, 42, 43] {
+            let s = type_support(ty);
+            assert!(!s.cpu && !s.cuda, "ty {ty} should be UNSUPPORTED, got {s:?}");
+        }
+        assert_eq!(type_support(999).label(), "UNSUPPORTED");
     }
 }

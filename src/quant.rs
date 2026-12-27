@@ -1208,6 +1208,24 @@ mod tests {
         match v { 0.0 => 0x0000, 1.0 => 0x3c00, 2.0 => 0x4000, 0.5 => 0x3800, -1.0 => 0xbc00, _ => panic!("helper") }
     }
     #[test]
+    fn type_support_table_matches_dequant_dispatch() {
+        // The gguf::type_support table (printed by `inspect`) must agree
+        // with the actual CPU dispatch: every type marked cpu-supported
+        // dequantises a zero block, every other known type errors.
+        // (CUDA side shares the same set via dequant_elem cases — see the
+        // table's doc in gguf.rs; pinned here as cpu == cuda until a
+        // backend diverges, at which point table + docs move together.)
+        for ty in 0..44u32 {
+            let Some((per, bb, _)) = crate::gguf::type_block(ty) else { continue };
+            let bytes = vec![0u8; bb as usize];
+            let mut out = vec![0f32; per as usize];
+            let ok = dequant_row(ty, &bytes, &mut out).is_ok();
+            let s = crate::gguf::type_support(ty);
+            assert_eq!(ok, s.cpu, "ty {ty} ({}): dequant_row ok={ok} but table cpu={}", crate::gguf::type_name(ty).unwrap_or("?"), s.cpu);
+            assert_eq!(s.cuda, s.cpu, "ty {ty}: cuda/cpu support diverged — update gguf::type_support + docs");
+        }
+    }
+    #[test]
     fn f16_spot() {
         assert_eq!(f16_to_f32(0x3c00), 1.0);
         assert_eq!(f16_to_f32(0xbc00), -1.0);
