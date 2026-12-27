@@ -33,8 +33,12 @@ cudarc = { version = "0.19", features = ["cuda-13040"] }
 #                       (panic=abort already drops unwind tables
 #                       for our crates; rustc already links LLD).
 # BOLT untested (llvm-bolt not installed; same freeze trigger as PGO).
-# Baseline guards: size 4,032,456 B, build ~40 s, inspect ~4 ms,
-# 1.7B CPU decode ~12.2-12.8 tok/s, CUDA prefill@541 ~1450 tok/s.
+# Baseline guards (at measurement time): size 4,032,456 B, build ~40 s,
+# inspect ~4 ms, 1.7B CPU decode ~12.2-12.8 tok/s, CUDA prefill@541
+# ~1450 tok/s. (Binary since shrank via cubin fatbin compression to
+# 2.94 MB, then regrew to 3,250,104 B by 2026-12-27 with MoE
+# router/graph/split kernels; knob deltas above are vs the 4.03 MB
+# pre-compression binary.)
 [profile.release]
 opt-level = 3
 lto = "fat"
