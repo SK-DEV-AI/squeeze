@@ -163,6 +163,19 @@ fn env_threads(key: &str) -> Option<usize> {
 /// decode tok/s 4→8.1, 8→8.9, 12→9.8 — the archive's "decode peaks
 /// at 4" was llama.cpp on dual-channel; squeeze's latency-bound
 /// matvec keeps scaling to all 12 logical threads here.
+///
+/// Size-adaptive decode MEASURED NULL 2026-12-27 (thread-defaults
+/// lane): sweep {4,6,8,10,12,16} x {0.5B,1.7B,2B} decode+prefill,
+/// interleaved >=3 rounds + 16 adjacent pairs. 1.7B/2B peak at 12
+/// (t4 paired ratios 0.86/0.85); 0.5B is flat t8-t12 within noise
+/// (t10 vs t12 read +1.7% sweep / +3-5% pairs / -7% under heavy
+/// desktop load — effect <= noise floor, and the old "~5% slower
+/// at 12t than 4t" debt did not reproduce warm: t4 paired 0.98).
+/// No >=3% 0.5B decode win exists to key a policy on, so the flat
+/// default 12 stays. Field context: llama.cpp defaults are
+/// hardware-derived (physical cores; separate -t/-tb), no engine
+/// keys thread count on model size. Revisit only with a load-quiet
+/// re-measurement showing a robust >=3%.
 pub fn decode_threads() -> usize {
     static N: OnceLock<usize> = OnceLock::new();
     *N.get_or_init(|| {
