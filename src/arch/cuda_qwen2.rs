@@ -42,6 +42,9 @@ pub struct CudaQwen2 {
     // there is nothing to bucket by. Captured lazily after two warm tokens
     // (eager, then graph-kernel eager) and replayed until failure disables it.
     dev_state: CudaSlice<i32>,
+    // Repacked Q4_K GEMM tensors (SQUEEZE_REPACK=1): per-tensor-index
+    // (codes u8 [rows][cols], scales f32 pairs [rows][cols/32][2]).
+    repacked: Vec<Option<(CudaSlice<u8>, CudaSlice<f32>)>>,
     graph: GraphHandle,
     graph_stage: u8, // 0=warm token 1 (eager) next, 1=warm token 2 (graph kernels eager) next, 2=capture attempted
     graphs_enabled: bool,
@@ -67,7 +70,7 @@ impl CudaQwen2 {
             "gemv_kernel", "copy_dequant_kernel", "rmsnorm_kernel", "add_bias_kernel",
             "add_inplace_kernel", "silu_mul_kernel", "copy_f32_kernel", "rope_kernel",
             "attn_kernel_q8", "attn_batched_kernel_q8", "attn_fa2_kernel_q8_128", "attn_fa2_kernel_q8_256", "attn_split_kernel_q8_128", "attn_split_kernel_q8_256", "attn_split_combine_kernel", "attn_kernel_q8s128", "quantize_q8_batched_kernel", "quantize_q8_kernel", "gemv_int8_kernel", "gemv_q6k_int8_kernel",
-            "rmsnorm_batched_kernel", "rmsnorm_batched_bf16_kernel", "silu_mul_bf16_kernel", "attn_fa2_bf16_kernel_q8_128", "attn_fa2_bf16_kernel_q8_256", "gemm_tiled_kernel", "gemm_mma_kernel", "gemm_mma_128x64", "gemm_mma_64x128", "gemm_mma_128x128", "f32_to_bf16_kernel", "gemm_mma_bf16x_64x128", "gemm_mma_bf16x_64x128swz8", "gemm_mma_bf16x_64x128swz16", "gemm_mma_bf16x_64x128persist", "gemm_mma_bf16x_64x256", "gemm_mma_bf16x_64x256w2", "gemm_mma_bf16x_64x128k64", "add_bias_batched_kernel", "qknorm_kernel", "gemv_q4k_int8_kernel",
+            "rmsnorm_batched_kernel", "rmsnorm_batched_bf16_kernel", "silu_mul_bf16_kernel", "attn_fa2_bf16_kernel_q8_128", "attn_fa2_bf16_kernel_q8_256", "gemm_tiled_kernel", "gemm_mma_kernel", "gemm_mma_128x64", "gemm_mma_64x128", "gemm_mma_128x128", "f32_to_bf16_kernel", "gemm_mma_bf16x_64x128", "gemm_mma_bf16x_64x128swz8", "gemm_mma_bf16x_64x128swz16", "gemm_mma_bf16x_64x128persist", "repack_q4k_kernel", "gemm_mma_bf16x_64x128rpk", "gemm_mma_bf16x_64x256", "gemm_mma_bf16x_64x256w2", "gemm_mma_bf16x_64x128k64", "add_bias_batched_kernel", "qknorm_kernel", "gemv_q4k_int8_kernel",
             "rope_batched_kernel", "copy_rows_dequant_kernel",
             "copy_dequant_token_graph_kernel", "rope_kernel_graph",
             "quantize_q8_kv_graph_kernel", "attn_kernel_q8_graph", "attn_kernel_q8s128_graph"])?;
@@ -86,6 +89,40 @@ impl CudaQwen2 {
         let vocab = m.tensors()[tok_embd].dims[1] as usize;
         let output = idx_opt("output.weight").unwrap_or(tok_embd);
         let layers = crate::config::resolve_layers(m, cfg.block_count)?;
+        // Q4_K offline repack (SQUEEZE_REPACK=1 prototype): expand GEMM
+        // tensors to nibble-byte codes + f32 scale pairs on device.
+        // Originals stay resident for the GEMV decode path.
+        let mut repacked: Vec<Option<(CudaSlice<u8>, CudaSlice<f32>)>> =
+            (0..m.tensors().len()).map(|_| None).collect();
+        if std::env::var_os("SQUEEZE_REPACK").is_some() {
+            let t0 = std::time::Instant::now();
+            let mut cand: Vec<bool> = vec![false; m.tensors().len()];
+            for l in &layers {
+                for ti in [l.attn_q, l.attn_k, l.attn_v, l.attn_out, l.ffn_gate, l.ffn_up, l.ffn_down] {
+                    cand[ti] = true;
+                }
+            }
+            let mut extra_bytes = 0usize;
+            for ti in 0..m.tensors().len() {
+                if !cand[ti] { continue; }
+                let t = &m.tensors()[ti];
+                let (cols, rows) = (t.dims[0] as usize, t.dims[1] as usize);
+                if t.ty != 12 || cols % 256 != 0 || common.tensors_dev[ti].len() == 0 { continue; }
+                let row_bytes = common.row_bytes(ti, cols);
+                let mut codes = unsafe { stream.alloc::<u8>(rows * cols) }.map_err(|e| e.to_string())?;
+                let mut scales = unsafe { stream.alloc::<f32>(rows * (cols / 32) * 2) }.map_err(|e| e.to_string())?;
+                let (rows_i, cols_i, rb_i) = (rows as i32, cols as i32, row_bytes as i32);
+                let grid = ((rows * (cols / 256)) as u32, 1, 1);
+                crate::launch!(common, "repack_q4k_kernel", grid, BLOCK, 0,
+                        [&common.tensors_dev[ti], &mut codes, &mut scales, &rows_i, &cols_i, &rb_i]);
+                extra_bytes += rows * cols + rows * (cols / 32) * 2 * 4;
+                repacked[ti] = Some((codes, scales));
+            }
+            stream.synchronize().map_err(|e| e.to_string())?;
+            if std::env::var_os("SQUEEZE_REPACK_DEBUG").is_some() {
+                eprintln!("squeeze: repack_q4k {:.1}ms, +{} MiB VRAM", t0.elapsed().as_secs_f64() * 1e3, extra_bytes / 1048576);
+            }
+        }
         let embd = cfg.embedding_length as usize;
         let ff = cfg.feed_forward_length as usize;
         let kv_dim = (cfg.head_count_kv * cfg.head_dim()) as usize;
@@ -120,6 +157,7 @@ impl CudaQwen2 {
             part_m: alloc(n_heads * 16)?,
             part_l: alloc(n_heads * 16)?,
             dev_state: alloc_stream.alloc_zeros::<i32>(2).map_err(|e| e.to_string())?,
+            repacked,
             graph: GraphHandle(None),
             graph_stage: 0,
             // Escape hatch SQUEEZE_NO_GRAPHS=1; debug dtoh paths (SQUEEZE_DEBUG_LOGITS)
@@ -203,6 +241,15 @@ impl CudaQwen2 {
     /// measured before any default change.
     fn gemm_bf16_maybe_swz(&self, ti: usize, xb: &CudaSlice<u16>, y: &CudaSlice<f32>,
                            rows: usize, cols: usize, t_count: usize) -> Res<()> {
+        if std::env::var_os("SQUEEZE_REPACK").is_some() {
+            if let Some((codes, scales)) = &self.repacked[ti] {
+                let (rows_i, cols_i, t_i) = (rows as i32, cols as i32, t_count as i32);
+                let grid = (((rows as u32) + 63) / 64, ((t_count as u32) + 127) / 128, 1);
+                crate::launch!(self.common, "gemm_mma_bf16x_64x128rpk", grid, BLOCK, 0,
+                        [codes, scales, xb, y, &rows_i, &cols_i, &t_i]);
+                return Ok(());
+            }
+        }
         if std::env::var_os("SQUEEZE_MMA_PERSIST").is_some() {
             // Persistent static tile scheduler: launch only the resident
             // block count (default 64 = 16 SMs x 4 blocks; override with
