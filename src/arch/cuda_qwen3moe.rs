@@ -143,7 +143,9 @@ impl CudaQwen3Moe {
                      "gemv_int8_kernel", "gemv_q6k_int8_kernel", "gemv_q4k_int8_kernel",
                      "rmsnorm_batched_kernel", "gemm_tiled_kernel", "gemm_mma_kernel", "gemm_mma_128x64",
                      "gemm_mma_64x128", "gemm_mma_128x128", "add_bias_batched_kernel", "qknorm_kernel",
-                     "rope_batched_kernel", "copy_rows_dequant_kernel", "f32_axpy_kernel"] {
+                     "rope_batched_kernel", "copy_rows_dequant_kernel", "f32_axpy_kernel",
+                     "gemm_grouped_int8_t8", "gemm_grouped_q6k_t8", "gemm_grouped_q4k_t8", "gemm_grouped_scalar_t8",
+                     "moe_scatter_copy_kernel", "moe_combine_kernel"] {
             let f = module.load_function(name).map_err(|e| e.to_string())?;
             fns.insert(name, f);
         }
@@ -451,6 +453,51 @@ impl CudaQwen3Moe {
         launch!(self, "f32_axpy_kernel", (grid, 1, 1), BLOCK, 0, [src, dst, &wf, &ni]);
         Ok(())
     }
+    /// Grouped-by-expert GEMM dispatch mirroring gemv()/gemv_expert()
+    /// type conditions. codes/ascales must be pre-quantized by the caller
+    /// (token-major [T][cols]); groups are processed in chunks of 8
+    /// tokens (kernel template width) with idx indirect addressing.
+    /// Output is group-major [len(idx)][rows], bitwise-identical per
+    /// token to gemv/gemv_expert.
+    fn gemm_grouped(&self, ti: usize, expert: Option<usize>,
+                    codes: &CudaSlice<i8>, ascales: &CudaSlice<f32>, x: &CudaSlice<f32>,
+                    y: &CudaSlice<f32>, idx_all: &CudaSlice<i32>,
+                    rows: usize, cols: usize, tn_total: usize) -> Res<()> {
+        let ty = self.ty_of(ti);
+        let ty_i = ty as i32;
+        let (per_b, bb, _) = crate::gguf::type_block(ty).unwrap();
+        let row_bytes = (cols / per_b as usize * bb as usize) as i32;
+        let wfull = &self.tensors_dev[ti];
+        let per = if expert.is_some() { self.expert_bytes(ti, rows, cols)? } else { 0 };
+        let (rows_i, cols_i) = (rows as i32, cols as i32);
+        let mut start = 0usize;
+        while start < tn_total {
+            let tn = (tn_total - start).min(8);
+            let tn_i = tn as i32;
+            let idx = idx_all.slice(start..start + tn);
+            let yv = y.slice(start * rows..(start + tn) * rows);
+            let w = match expert {
+                Some(e) => wfull.slice(e * per..(e + 1) * per),
+                None => wfull.slice(0..wfull.len()),
+            };
+            if ty == 14 && cols % 256 == 0 && cols <= 8192 {
+                launch!(self, "gemm_grouped_q6k_t8", (rows as u32, 1, 1), 32, 0,
+                        [&w, codes, ascales, &yv, &idx, &rows_i, &cols_i, &row_bytes, &tn_i]);
+            } else if matches!(ty, 8 | 6 | 2) && cols % 32 == 0 && cols <= 8192 {
+                launch!(self, "gemm_grouped_int8_t8", (rows as u32, 1, 1), 32, 0,
+                        [&w, codes, ascales, &yv, &idx, &rows_i, &cols_i, &ty_i, &row_bytes, &tn_i]);
+            } else if ty == 12 && cols % 256 == 0 && cols <= 8192 {
+                launch!(self, "gemm_grouped_q4k_t8", (rows as u32, 1, 1), 32, 0,
+                        [&w, codes, ascales, &yv, &idx, &rows_i, &cols_i, &row_bytes, &tn_i]);
+            } else {
+                launch!(self, "gemm_grouped_scalar_t8", (rows as u32, 1, 1), BLOCK, 0,
+                        [&w, x, &yv, &idx, &rows_i, &cols_i, &ty_i, &row_bytes, &tn_i]);
+            }
+            start += tn;
+        }
+        Ok(())
+    }
+
     fn silu_mul(&self, g: &CudaSlice<f32>, u: &CudaSlice<f32>, dst: &CudaSlice<f32>, n: usize) -> Res<()> {
         let ni = n as i32;
         let grid = ((n as u32) + BLOCK - 1) / BLOCK;
@@ -509,6 +556,127 @@ impl CudaQwen3Moe {
     }
     fn m_dims(&self, ti: usize) -> [u64; 4] {
         self.dense_dims[ti]
+    }
+
+    fn quantize_batched(&self, x: &CudaSlice<f32>, codes: &mut CudaSlice<i8>,
+                        scales: &mut CudaSlice<f32>, t_count: usize, cols: usize) -> Res<()> {
+        // cols<32 (e.g. tiny shared FFN) can only take the scalar grouped
+        // path, which never reads codes; skip instead of a grid-0 launch.
+        if cols % 32 != 0 { return Ok(()); }
+        let (t_i, cols_i) = (t_count as i32, cols as i32);
+        launch!(self, "quantize_q8_batched_kernel", ((t_count * (cols / 32)) as u32, 1, 1), 32, 0,
+                [x, codes, scales, &t_i, &cols_i]);
+        Ok(())
+    }
+
+    /// Grouped-by-expert FFN for the prompt path (T>=32): router batched
+    /// once (one dtoh per layer), tokens grouped per expert on host,
+    /// per-expert gate/up/down via gemm_grouped (bitwise vs per-token
+    /// GEMV), scatter into slot buffers, then a route-order combine that
+    /// replicates the per-token axpy accumulation sequence exactly.
+    fn moe_grouped_ffn(&mut self, li: usize, hbuf: &CudaSlice<f32>, xbuf: &mut CudaSlice<f32>,
+                       t_count: usize) -> Res<()> {
+        let embd = self.cfg.embedding_length as usize;
+        let l = self.layers[li];
+        let alloc_stream = self.stream.clone();
+        let alloc = |n: usize| alloc_stream.alloc_zeros::<f32>(n).map_err(|e| e.to_string());
+        let ff_max = if l.moe.is_some() {
+            self.ff_exp.max(l.shared.map(|_| self.shared_ff).unwrap_or(0))
+        } else if let Some((g, _, _)) = l.dense {
+            self.m_dims(g)[1] as usize
+        } else { embd };
+        let mut codes_h = alloc_stream.alloc_zeros::<i8>(t_count * embd).map_err(|e| e.to_string())?;
+        let mut scales_h = alloc(t_count * (embd / 32))?;
+        self.quantize_batched(hbuf, &mut codes_h, &mut scales_h, t_count, embd)?;
+        let mut codes_mid = alloc_stream.alloc_zeros::<i8>(t_count * ff_max).map_err(|e| e.to_string())?;
+        let mut scales_mid = alloc(t_count * (ff_max / 32))?;
+        let mut gout = alloc(t_count * ff_max)?;
+        let mut uout = alloc(t_count * ff_max)?;
+        let mut mout = alloc(t_count * ff_max)?;
+        let mut dout = alloc(t_count * embd)?;
+        let idx_all_vec: Vec<i32> = (0..t_count as i32).collect();
+        let idx_all = self.stream.clone_htod(&idx_all_vec[..]).map_err(|e| e.to_string())?;
+        if let Some(moe) = l.moe {
+            let mut rlogits = alloc(t_count * self.n_expert)?;
+            self.gemm_grouped(moe.gate_inp, None, &codes_h, &scales_h, hbuf, &rlogits,
+                              &idx_all, self.n_expert, embd, t_count)?;
+            self.bias_batched(moe.gate_inp_b, &rlogits, self.n_expert, t_count)?;
+            let logits = self.stream.clone_dtoh(&rlogits).map_err(|e| e.to_string())?;
+            let mut per_expert: Vec<Vec<(u32, u32)>> = vec![Vec::new(); self.n_expert];
+            let mut weights = vec![0f32; t_count * self.topk];
+            {
+                let mut idx1: Vec<u32> = Vec::new();
+                let mut w1: Vec<f32> = Vec::new();
+                for t in 0..t_count {
+                    moe_route(&logits[t * self.n_expert..(t + 1) * self.n_expert], self.topk,
+                              self.cfg.expert_gating, self.cfg.expert_weights_norm_eps as f32,
+                              self.cfg.expert_weights_scale, &mut idx1, &mut w1);
+                    for (j, &e) in idx1.iter().enumerate() {
+                        per_expert[e as usize].push((t as u32, j as u32));
+                        weights[t * self.topk + j] = w1[j];
+                    }
+                }
+            }
+            let mut slotbuf = alloc(t_count * self.topk * embd)?;
+            for e in 0..self.n_expert {
+                let list = &per_expert[e];
+                if list.is_empty() { continue; }
+                let g = list.len();
+                let idx_vec: Vec<i32> = list.iter().map(|&(t, _)| t as i32).collect();
+                let sidx_vec: Vec<i32> = list.iter().map(|&(t, j)| (t * self.topk as u32 + j) as i32).collect();
+                let idx_dev = self.stream.clone_htod(&idx_vec[..]).map_err(|e| e.to_string())?;
+                let sidx_dev = self.stream.clone_htod(&sidx_vec[..]).map_err(|e| e.to_string())?;
+                self.gemm_grouped(moe.gate_exps, Some(e), &codes_h, &scales_h, hbuf, &gout,
+                                  &idx_dev, self.ff_exp, embd, g)?;
+                self.gemm_grouped(moe.up_exps, Some(e), &codes_h, &scales_h, hbuf, &uout,
+                                  &idx_dev, self.ff_exp, embd, g)?;
+                self.silu_mul(&gout, &uout, &mout, g * self.ff_exp)?;
+                self.quantize_batched(&mout, &mut codes_mid, &mut scales_mid, g, self.ff_exp)?;
+                // codes_mid is group-major: identity indices over group rows.
+                self.gemm_grouped(moe.down_exps, Some(e), &codes_mid, &scales_mid, &mout, &dout,
+                                  &idx_all, embd, self.ff_exp, g)?;
+                let (embd_i, g_i) = (embd as i32, g as i32);
+                launch!(self, "moe_scatter_copy_kernel", (((embd as u32) + 255) / 256, g as u32, 1), BLOCK, 0,
+                        [&mut slotbuf, &dout, &sidx_dev, &embd_i, &g_i]);
+            }
+            let mut shared_out = alloc(t_count * embd)?;
+            let mut use_shared = 0i32;
+            let mut sgate = vec![1.0f32; t_count];
+            if let Some(sh) = l.shared {
+                use_shared = 1;
+                if let Some(gi) = sh.gate_inp_shexp {
+                    let mut sg = alloc(t_count)?;
+                    self.gemm_grouped(gi, None, &codes_h, &scales_h, hbuf, &sg, &idx_all, 1, embd, t_count)?;
+                    let sgv = self.stream.clone_dtoh(&sg).map_err(|e| e.to_string())?;
+                    for t in 0..t_count { sgate[t] = sigmoid(sgv[t]); }
+                }
+                let sff = self.shared_ff;
+                self.gemm_grouped(sh.gate_shexp, None, &codes_h, &scales_h, hbuf, &gout,
+                                  &idx_all, sff, embd, t_count)?;
+                self.gemm_grouped(sh.up_shexp, None, &codes_h, &scales_h, hbuf, &uout,
+                                  &idx_all, sff, embd, t_count)?;
+                self.silu_mul(&gout, &uout, &mout, t_count * sff)?;
+                self.quantize_batched(&mout, &mut codes_mid, &mut scales_mid, t_count, sff)?;
+                self.gemm_grouped(sh.down_shexp, None, &codes_mid, &scales_mid, &mout, &shared_out,
+                                  &idx_all, embd, sff, t_count)?;
+            }
+            let weights_dev = self.stream.clone_htod(&weights[..]).map_err(|e| e.to_string())?;
+            let sgate_dev = self.stream.clone_htod(&sgate[..]).map_err(|e| e.to_string())?;
+            let mut accbuf = alloc(t_count * embd)?;
+            let (embd_i, topk_i) = (embd as i32, self.topk as i32);
+            launch!(self, "moe_combine_kernel", (((embd as u32) + 255) / 256, t_count as u32, 1), BLOCK, 0,
+                    [&slotbuf, &weights_dev, &shared_out, &sgate_dev, &mut accbuf, &embd_i, &topk_i, &use_shared]);
+            self.add_inplace(xbuf, &accbuf, t_count * embd)?;
+        } else if let Some((g_ti, u_ti, d_ti)) = l.dense {
+            let ff = self.m_dims(g_ti)[1] as usize;
+            self.gemm_grouped(g_ti, None, &codes_h, &scales_h, hbuf, &gout, &idx_all, ff, embd, t_count)?;
+            self.gemm_grouped(u_ti, None, &codes_h, &scales_h, hbuf, &uout, &idx_all, ff, embd, t_count)?;
+            self.silu_mul(&gout, &uout, &mout, t_count * ff)?;
+            self.quantize_batched(&mout, &mut codes_mid, &mut scales_mid, t_count, ff)?;
+            self.gemm_grouped(d_ti, None, &codes_mid, &scales_mid, &mout, &dout, &idx_all, embd, ff, t_count)?;
+            self.add_inplace(xbuf, &dout, t_count * embd)?;
+        }
+        Ok(())
     }
 
     pub fn forward_token(&mut self, token_id: u32, pos: usize) -> Res<Vec<f32>> {
@@ -715,7 +883,12 @@ impl CudaQwen3Moe {
                 launch!(self, "rmsnorm_batched_kernel", (t_count as u32, 1, 1), BLOCK, 0,
                         [&xbuf, &self.tensors_dev[l.ffn_norm], &ty, &mut hbuf, &ni, &eps, &stride]);
             }
-            // FFN: per-token expert dispatch (v1, mirrors CPU prompt path).
+            // FFN: grouped-by-expert batched dispatch for large T
+            // (bitwise vs per-token GEMV path), else per-token dispatch.
+            if t_count >= 32 && std::env::var_os("SQUEEZE_NO_GROUPED_MOE").is_none() {
+                self.moe_grouped_ffn(li, &hbuf, &mut xbuf, t_count)?;
+                continue;
+            }
             for t in 0..t_count {
                 let ni = embd as i32;
                 let grid = ((embd as u32) + BLOCK - 1) / BLOCK;
