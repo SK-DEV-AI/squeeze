@@ -1,0 +1,362 @@
+//! Shared CUDA host-side machinery for the SM86 arch modules
+//! (cuda_qwen2 / cuda_gemma / cuda_qwen35): kernel-module loading, weight
+//! upload, stream/graph state, and the per-op launch helpers (gemv,
+//! gemm_batched{,_bf16}, bias, rmsnorm, qknorm, add_inplace) that were
+//! previously hand-copied per arch and already diverging.
+//!
+//! Pattern adapted from mature engines: llama.cpp centralises per-arch
+//! construction in one factory (`llama_model_create` →
+//! `llama_model_mapping` in src/llama-model.cpp, arch enum/name registry in
+//! src/llama-arch.*, per-arch load/build virtuals in src/models/models.h)
+//! and mistral.rs detects archs through a loader registry — the shared
+//! substrate lives in one place, arch modules keep only their equations.
+//! Here: `CudaCommon` is that substrate for host launches; each arch module
+//! embeds one, keeps its own kernel-name set, buffers, and forward.
+
+use crate::gguf::Model;
+use cudarc::driver::{CudaContext, CudaFunction, CudaGraph, CudaModule, CudaSlice, CudaStream, PushKernelArg};
+use std::collections::HashMap;
+use std::ops::Range;
+use std::sync::Arc;
+
+pub type Res<T> = Result<T, String>;
+const SRC: &str = include_str!("cuda_kernels.cu");
+/// sm_86 cubin produced by build.rs (nvcc at build time); empty when nvcc was
+/// unavailable at build time — then the runtime NVRTC path below is used.
+const CUBIN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/cuda_kernels.cubin"));
+pub const BLOCK: u32 = 256;
+
+/// Single launch macro for every arch module: `crate::launch!(self.common,
+/// "kernel", grid, block, shared, [args])`. Reads `fns`/`stream` off the
+/// `CudaCommon` value passed in (a place expression, e.g. `self.common`).
+#[macro_export]
+macro_rules! launch {
+    ($common:expr, $name:expr, $grid:expr, $block:expr, $shared:expr, [$($arg:expr),* $(,)?]) => {{
+        let f = $common.fns.get($name).expect("kernel");
+        let mut b = $common.stream.launch_builder(f);
+        $(b.arg($arg);)*
+        unsafe { b.launch(cudarc::driver::LaunchConfig {
+            grid_dim: $grid, block_dim: ($block, 1, 1), shared_mem_bytes: $shared,
+        }) }.map_err(|e| e.to_string())?;
+    }};
+}
+
+/// Load the kernel module: AOT cubin by default (build.rs), runtime NVRTC when
+/// SQUEEZE_NVRTC is set (dev path), the cubin is empty, or cubin load fails
+/// (e.g. driver/toolkit mismatch — PTX JIT via NVRTC is more portable).
+pub fn load_kernel_module(ctx: &Arc<CudaContext>) -> Res<Arc<CudaModule>> {
+    let force_nvrtc = std::env::var("SQUEEZE_NVRTC").map(|v| v != "0" && !v.is_empty()).unwrap_or(false);
+    if !force_nvrtc && !CUBIN.is_empty() {
+        match ctx.load_module(cudarc::nvrtc::Ptx::from_binary(CUBIN.to_vec())) {
+            Ok(m) => return Ok(m),
+            Err(e) => eprintln!("squeeze: cubin load failed ({e}), falling back to runtime NVRTC"),
+        }
+    }
+    let cuda_home = std::env::var("CUDA_HOME").unwrap_or_else(|_| "/opt/cuda".into());
+    let opts = cudarc::nvrtc::CompileOptions {
+        arch: Some("sm_86"),
+        include_paths: vec![format!("{cuda_home}/include")],
+        ..Default::default()
+    };
+    let ptx = cudarc::nvrtc::compile_ptx_with_opts(SRC, opts).map_err(|e| e.to_string())?;
+    ctx.load_module(ptx).map_err(|e| e.to_string())
+}
+
+/// Owned real stream + event tracking disabled before any allocation.
+/// Not `ctx.default_stream()`: the legacy null stream cannot be captured
+/// (cuStreamBeginCapture -> CUDA_ERROR_STREAM_CAPTURE_UNSUPPORTED). These
+/// modules are single-stream by design; with tracking on, every launch would
+/// emit stream-wait/event-record calls that are not capture-safe.
+pub fn new_stream(ctx: &Arc<CudaContext>) -> Res<Arc<CudaStream>> {
+    let stream = ctx.new_stream().map_err(|e| e.to_string())?;
+    unsafe { ctx.disable_event_tracking() };
+    Ok(stream)
+}
+
+pub fn load_fns(module: &Arc<CudaModule>, names: &[&'static str]) -> Res<HashMap<&'static str, CudaFunction>> {
+    let mut fns = HashMap::new();
+    for name in names {
+        let f = module.load_function(name).map_err(|e| e.to_string())?;
+        fns.insert(*name, f);
+    }
+    Ok(fns)
+}
+
+/// Upload weights for layers in `layer_range` (+ globals as needed by the
+/// range: embedding when it starts at 0, head tensors when it ends at `nl`).
+/// `0..nl` uploads everything. Non-uploaded slots are zero-length slices so
+/// tensor indices stay aligned with `Model::tensors()`.
+pub fn upload_tensors(stream: &Arc<CudaStream>, m: &Model, layer_range: &Range<usize>, nl: usize)
+    -> Res<Vec<CudaSlice<u8>>>
+{
+    let upload_head = layer_range.end == nl;
+    let need_embed = layer_range.start == 0;
+    let mut tensors_dev = Vec::with_capacity(m.tensors().len());
+    for t in m.tensors() {
+        let needed = match t.name.strip_prefix("blk.") {
+            Some(rest) => {
+                let li: usize = rest.split('.').next().and_then(|s| s.parse().ok()).unwrap_or(usize::MAX);
+                layer_range.contains(&li)
+            }
+            None => {
+                if t.name == "token_embd.weight" { need_embed } else { upload_head }
+            }
+        };
+        if needed {
+            tensors_dev.push(stream.clone_htod(m.tensor_bytes(t)).map_err(|e| e.to_string())?);
+        } else {
+            tensors_dev.push(stream.alloc_zeros::<u8>(0).map_err(|e| e.to_string())?);
+        }
+    }
+    Ok(tensors_dev)
+}
+
+/// `CudaGraph` holds raw CUgraph pointers and is not `Send`, but the arch
+/// structs must be (server `Decoder: Send`). Sending is safe here: the graph
+/// is only ever touched under `&mut` of the owning arch struct
+/// (capture/launch/drop are exclusive), which is the external serialization
+/// cudarc's graph docs require.
+pub struct GraphHandle(pub Option<CudaGraph>);
+unsafe impl Send for GraphHandle {}
+
+/// CUDA-graph decode escape hatch: SQUEEZE_NO_GRAPHS=0/empty or unset enables;
+/// debug dtoh paths (SQUEEZE_DEBUG_LOGITS) are host syncs and must never run
+/// inside capture, so they disable graphs too. Arch modules AND in their own
+/// conditions (e.g. MTP mode) on top of this.
+pub fn graphs_enabled_from_env() -> bool {
+    std::env::var("SQUEEZE_NO_GRAPHS").map(|v| v == "0" || v.is_empty()).unwrap_or(true)
+        && std::env::var_os("SQUEEZE_DEBUG_LOGITS").is_none()
+}
+
+/// Enqueue the device-side [token_id, pos] pair graph kernels read.
+/// cudarc's memcpy_htod consumes the host source within the call; callers
+/// must invoke this BEFORE stream capture begins (inside a capture it would
+/// be recorded as a memcpy from a stack array).
+pub fn update_dev_state(stream: &Arc<CudaStream>, dev_state: &mut CudaSlice<i32>, token_id: u32, pos: usize)
+    -> Res<()>
+{
+    let vals = [token_id as i32, pos as i32];
+    stream.memcpy_htod(&vals[..], dev_state).map_err(|e| e.to_string())
+}
+
+/// bf16-activation cp.async GEMM path gate (single source of truth for
+/// producer fusion + GEMM dispatch): DEFAULT ON (measured 1.34x @541 /
+/// 1.15x @2161 prefill on qwen2, bitwise-identical MMA inputs);
+/// SQUEEZE_MMA_BF16ACT=0 disables; SQUEEZE_NO_MMA always wins (scalar path
+/// is f32).
+pub fn bf16act_enabled() -> bool {
+    std::env::var_os("SQUEEZE_NO_MMA").is_none()
+        && std::env::var("SQUEEZE_MMA_BF16ACT")
+            .map(|v| v != "0").unwrap_or(true)
+}
+
+/// bf16x tile selection (BN256/BK64 exploration): SQUEEZE_MMA_CFG=
+/// 64x256 | 64x256w2 | 64x128k64 pick prototype tiles; anything else
+/// (incl. unset) is the shipped 64x128 default. Only archs whose kernel set
+/// loads the prototype tiles (currently cuda_qwen2) consult this; the
+/// classic MMA dispatch in `gemm_batched` ignores the new values.
+pub fn bf16x_tile_from_env() -> (&'static str, u32, u32) {
+    match std::env::var("SQUEEZE_MMA_CFG").ok().as_deref() {
+        Some("64x256") => ("gemm_mma_bf16x_64x256", 64, 256),
+        Some("64x256w2") => ("gemm_mma_bf16x_64x256w2", 64, 256),
+        Some("64x128k64") => ("gemm_mma_bf16x_64x128k64", 64, 128),
+        _ => ("gemm_mma_bf16x_64x128", 64, 128),
+    }
+}
+
+/// Shared CUDA host state owned by every arch module: stream, loaded kernel
+/// module, function table, uploaded weights (+ type cache), activation
+/// quantisation scratch, bf16 conversion scratch, RMS eps, and the arch's
+/// bf16x GEMM tile. Arch modules embed this and keep their own buffers,
+/// KV/state, and forward equations.
+pub struct CudaCommon {
+    pub stream: Arc<CudaStream>,
+    pub _module: Arc<CudaModule>,
+    pub fns: HashMap<&'static str, CudaFunction>,
+    pub tensors_dev: Vec<CudaSlice<u8>>,
+    pub ty_cache: Vec<u32>,
+    pub act_codes: CudaSlice<i8>,
+    pub act_scales: CudaSlice<f32>,
+    // Pre-converted bf16 activations for the cp.async GEMM path
+    // (producer-fused path; see bf16act_enabled): persistent scratch, grown
+    // on demand, so a queued GEMM never reads freed memory.
+    pub act_bf16: CudaSlice<u16>,
+    pub act_bf16_cap: usize,
+    pub eps: f32,
+    /// bf16x tile used by `gemm_batched{,_bf16}`'s bf16act branches:
+    /// env-selected for cuda_qwen2 (`bf16x_tile_from_env`), the fixed
+    /// shipped 64x128 tile for archs that only load that kernel.
+    pub bf16x_tile: (&'static str, u32, u32),
+}
+
+impl CudaCommon {
+    pub fn new(
+        stream: Arc<CudaStream>,
+        module: Arc<CudaModule>,
+        fns: HashMap<&'static str, CudaFunction>,
+        tensors_dev: Vec<CudaSlice<u8>>,
+        ty_cache: Vec<u32>,
+        eps: f32,
+        bf16x_tile: (&'static str, u32, u32),
+    ) -> Res<Self> {
+        let act_codes = stream.alloc_zeros::<i8>(8192).map_err(|e| e.to_string())?;
+        let act_scales = stream.alloc_zeros::<f32>(256).map_err(|e| e.to_string())?;
+        let act_bf16 = stream.alloc_zeros::<u16>(0).map_err(|e| e.to_string())?;
+        Ok(CudaCommon {
+            stream, _module: module, fns, tensors_dev, ty_cache,
+            act_codes, act_scales, act_bf16, act_bf16_cap: 0, eps, bf16x_tile,
+        })
+    }
+
+    pub fn ty_of(&self, ti: usize) -> u32 {
+        self.ty_cache[ti]
+    }
+    pub fn row_bytes(&self, ti: usize, cols: usize) -> usize {
+        let (per, bb, _) = crate::gguf::type_block(self.ty_of(ti)).unwrap();
+        cols / per as usize * bb as usize
+    }
+
+    pub fn gemv(&self, ti: usize, x: &CudaSlice<f32>, y: &CudaSlice<f32>, rows: usize, cols: usize)
+        -> Res<()>
+    {
+        let ty = self.ty_of(ti) as i32;
+        let row_bytes = self.row_bytes(ti, cols) as i32;
+        let (rows_i, cols_i) = (rows as i32, cols as i32);
+        if ty == 14 && cols % 256 == 0 && cols <= 8192 {
+            crate::launch!(self, "quantize_q8_kernel", ((cols / 32) as u32, 1, 1), 32, 0,
+                    [x, &self.act_codes, &self.act_scales, &cols_i]);
+            crate::launch!(self, "gemv_q6k_int8_kernel", (rows as u32, 1, 1), 32, 0,
+                    [&self.tensors_dev[ti], &self.act_codes, &self.act_scales, y,
+                     &rows_i, &cols_i, &row_bytes]);
+            return Ok(());
+        }
+        if matches!(ty, 8 | 6 | 2) && cols % 32 == 0 && cols <= 8192 {
+            crate::launch!(self, "quantize_q8_kernel", ((cols / 32) as u32, 1, 1), 32, 0,
+                    [x, &self.act_codes, &self.act_scales, &cols_i]);
+            crate::launch!(self, "gemv_int8_kernel", (rows as u32, 1, 1), 32, 0,
+                    [&self.tensors_dev[ti], &self.act_codes, &self.act_scales, y,
+                     &rows_i, &cols_i, &ty, &row_bytes]);
+            return Ok(());
+        }
+        if ty == 12 && cols % 256 == 0 && cols <= 8192 {
+            crate::launch!(self, "quantize_q8_kernel", ((cols / 32) as u32, 1, 1), 32, 0,
+                    [x, &self.act_codes, &self.act_scales, &cols_i]);
+            crate::launch!(self, "gemv_q4k_int8_kernel", (rows as u32, 1, 1), 32, 0,
+                    [&self.tensors_dev[ti], &self.act_codes, &self.act_scales, y,
+                     &rows_i, &cols_i, &row_bytes]);
+            return Ok(());
+        }
+        crate::launch!(self, "gemv_kernel", (rows as u32, 1, 1), BLOCK, 0,
+                [&self.tensors_dev[ti], x, y, &rows_i, &cols_i, &ty, &row_bytes]);
+        Ok(())
+    }
+
+    pub fn bias(&self, ti: Option<usize>, dst: &CudaSlice<f32>, n: usize) -> Res<()> {
+        let Some(ti) = ti else { return Ok(()) };
+        let ty = self.ty_of(ti) as i32;
+        let ni = n as i32;
+        let grid = ((n as u32) + BLOCK - 1) / BLOCK;
+        crate::launch!(self, "add_bias_kernel", (grid, 1, 1), BLOCK, 0,
+                [dst, &self.tensors_dev[ti], &ty, &ni]);
+        Ok(())
+    }
+
+    pub fn qknorm(&self, ti: Option<usize>, v: &CudaSlice<f32>, heads: usize, hd: usize,
+                  stride: usize, t_count: usize) -> Res<()> {
+        let Some(ti) = ti else { return Ok(()) };
+        let ty = self.ty_of(ti) as i32;
+        let (hd_i, stride_i, eps) = (hd as i32, stride as i32, self.eps);
+        crate::launch!(self, "qknorm_kernel", (heads as u32, t_count as u32, 1), 128, 0,
+                [v, &self.tensors_dev[ti], &ty, &hd_i, &stride_i, &eps]);
+        Ok(())
+    }
+
+    pub fn rmsnorm(&self, src: &CudaSlice<f32>, ti: usize, dst: &CudaSlice<f32>, n: usize) -> Res<()> {
+        let ty = self.ty_of(ti) as i32;
+        let ni = n as i32;
+        let eps = self.eps;
+        crate::launch!(self, "rmsnorm_kernel", (1, 1, 1), BLOCK, 0,
+                [src, &self.tensors_dev[ti], &ty, dst, &ni, &eps]);
+        Ok(())
+    }
+
+    /// GEMM with pre-converted bf16 activations (producer-fused path).
+    pub fn gemm_batched_bf16(&self, ti: usize, xb: &CudaSlice<u16>, y: &CudaSlice<f32>,
+                             rows: usize, cols: usize, t_count: usize) -> Res<()> {
+        let ty = self.ty_of(ti) as i32;
+        let row_bytes = self.row_bytes(ti, cols) as i32;
+        let (rows_i, cols_i, t_i) = (rows as i32, cols as i32, t_count as i32);
+        let (name, bm, bn) = self.bf16x_tile;
+        let grid = (((rows as u32) + bm - 1) / bm, ((t_count as u32) + bn - 1) / bn, 1);
+        crate::launch!(self, name, grid, BLOCK, 0,
+                [&self.tensors_dev[ti], xb, y, &rows_i, &cols_i, &ty, &row_bytes, &t_i]);
+        Ok(())
+    }
+
+    pub fn gemm_batched(&mut self, ti: usize, x: &CudaSlice<f32>, y: &CudaSlice<f32>,
+                        rows: usize, cols: usize, t_count: usize) -> Res<()> {
+        if cols % 32 != 0 { return Err("gemm_batched: cols%32!=0".into()); }
+        let ty = self.ty_of(ti) as i32;
+        let row_bytes = self.row_bytes(ti, cols) as i32;
+        let (rows_i, cols_i, t_i) = (rows as i32, cols as i32, t_count as i32);
+        if cols % 32 == 0 && std::env::var_os("SQUEEZE_NO_MMA").is_none() {
+            // Prefill staging (bf16act path, default on): producers write
+            // bf16 activations, staged via cp.async in an MMA tile.
+            // Bit-identical numerics to the classic path by construction
+            // (same bf16 rounding, same weight staging). Remaining f32
+            // inputs reaching here are ones no producer fusion covers
+            // (lm head on the all-logits path, GDN gated-norm out, ...).
+            if bf16act_enabled() {
+                let n = t_count * cols;
+                if n > self.act_bf16_cap {
+                    self.stream.synchronize().map_err(|e| e.to_string())?;
+                    self.act_bf16 = unsafe { self.stream.alloc::<u16>(n) }.map_err(|e| e.to_string())?;
+                    self.act_bf16_cap = n;
+                }
+                let n_i = n as i32;
+                let n4 = (n / 4) as u32;
+                let cgrid = (((n4 + BLOCK - 1) / BLOCK).min(2048), 1, 1);
+                crate::launch!(self, "f32_to_bf16_kernel", cgrid, BLOCK, 0,
+                        [x, &self.act_bf16, &n_i]);
+                let (name, bm, bn) = self.bf16x_tile;
+                let grid = (((rows as u32) + bm - 1) / bm, ((t_count as u32) + bn - 1) / bn, 1);
+                crate::launch!(self, name, grid, BLOCK, 0,
+                        [&self.tensors_dev[ti], &self.act_bf16, y, &rows_i, &cols_i, &ty, &row_bytes, &t_i]);
+                return Ok(());
+            }
+            let (name, bm, bn): (&str, u32, u32) = match std::env::var("SQUEEZE_MMA_CFG").ok().as_deref() {
+                Some("128x64") => ("gemm_mma_128x64", 128, 64),
+                Some("64x128") => ("gemm_mma_64x128", 64, 128),
+                Some("128x128") => ("gemm_mma_128x128", 128, 128),
+                Some("64x64") => ("gemm_mma_kernel", 64, 64),
+                _ => ("gemm_mma_64x128", 64, 128),
+            };
+            let grid = (((rows as u32) + bm - 1) / bm, ((t_count as u32) + bn - 1) / bn, 1);
+            crate::launch!(self, name, grid, BLOCK, 0,
+                    [&self.tensors_dev[ti], x, y, &rows_i, &cols_i, &ty, &row_bytes, &t_i]);
+            return Ok(());
+        }
+        let grid = (((rows as u32) + 31) / 32, ((t_count as u32) + 31) / 32, 1);
+        crate::launch!(self, "gemm_tiled_kernel", grid, BLOCK, 0,
+                [&self.tensors_dev[ti], x, y, &rows_i, &cols_i, &ty, &row_bytes, &t_i]);
+        Ok(())
+    }
+
+    pub fn bias_batched(&self, ti: Option<usize>, dst: &CudaSlice<f32>, n_per_row: usize, t_count: usize) -> Res<()> {
+        let Some(ti) = ti else { return Ok(()) };
+        let ty = self.ty_of(ti) as i32;
+        let ni = n_per_row as i32;
+        let total_i = (n_per_row * t_count) as i32;
+        let grid = (((n_per_row * t_count) as u32) + BLOCK - 1) / BLOCK;
+        crate::launch!(self, "add_bias_batched_kernel", (grid, 1, 1), BLOCK, 0,
+                [dst, &self.tensors_dev[ti], &ty, &ni, &total_i]);
+        Ok(())
+    }
+
+    pub fn add_inplace(&self, x: &CudaSlice<f32>, y: &CudaSlice<f32>, n: usize) -> Res<()> {
+        let ni = n as i32;
+        let grid = ((n as u32) + BLOCK - 1) / BLOCK;
+        crate::launch!(self, "add_inplace_kernel", (grid, 1, 1), BLOCK, 0, [x, y, &ni]);
+        Ok(())
+    }
+}

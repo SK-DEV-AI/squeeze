@@ -425,6 +425,195 @@ pub fn resolve_mtp_block(m: &Model, cfg: &ArchConfig) -> Result<Option<MtpTensor
     }))
 }
 
+/// Derived GDN geometry for qwen35-class hybrid archs (shared by the CPU
+/// and CUDA modules — computed exactly once here, see R3/R4 dedup).
+/// `dk == dv` is asserted (v1; llama.cpp asserts the same).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GdnGeom {
+    pub hk: usize,
+    pub hv: usize,
+    pub dk: usize,
+    pub dv: usize,
+    pub key_dim: usize,
+    pub value_dim: usize,
+    pub conv_dim: usize,
+    pub d_conv: usize,
+}
+
+/// Derive + validate GDN geometry from `cfg.gdn` (presence, non-degenerate
+/// values, `inner_size` divisibility, `dk == dv`). Both qwen35 backends call
+/// this at construction (before any backend-specific pool/GPU setup, so
+/// error precedence matches the pre-dedup modules).
+pub fn gdn_geometry(cfg: &ArchConfig) -> Result<GdnGeom, String> {
+    let g: GdnCfg = cfg.gdn.ok_or("qwen35: missing ssm geometry metadata")?;
+    let (hk, hv) = (g.n_group as usize, g.dt_rank as usize);
+    let dk = g.d_state as usize;
+    if hk == 0 || hv == 0 || dk == 0 || g.d_conv < 2 {
+        return Err(format!("qwen35: degenerate ssm geometry {g:?}"));
+    }
+    if g.d_inner as usize % hv != 0 {
+        return Err(format!("qwen35: ssm.inner_size {} not divisible by time_step_rank {hv}", g.d_inner));
+    }
+    let dv = g.d_inner as usize / hv;
+    if dv != dk {
+        return Err(format!("qwen35: dk ({dk}) != dv ({dv}); v1 supports dk == dv only"));
+    }
+    let (key_dim, value_dim) = (hk * dk, hv * dv);
+    Ok(GdnGeom {
+        hk, hv, dk, dv, key_dim, value_dim,
+        conv_dim: 2 * key_dim + value_dim,
+        d_conv: g.d_conv as usize,
+    })
+}
+
+/// Result of qwen35 tensor-geometry validation: the dimensions both
+/// backends need plus per-layer KV/GDN slot assignments.
+#[derive(Debug, Clone)]
+pub struct Qwen35Validated {
+    pub kv_dim: usize,
+    pub q_dim: usize,
+    pub n_rot: usize,
+    pub kv_slot_of_layer: Vec<Option<usize>>,
+    pub gdn_slot_of_layer: Vec<Option<usize>>,
+    pub n_full: usize,
+    pub n_gdn: usize,
+}
+
+fn tensor_dims(m: &Model, ti: usize) -> (usize, usize) {
+    let t = &m.tensors()[ti];
+    (t.dims[0] as usize, if t.n_dims > 1 { t.dims[1] as usize } else { 1 })
+}
+
+fn expect_tensor_rows(m: &Model, ti: usize, what: &str, rows: usize) -> Result<(), String> {
+    let (_, r) = tensor_dims(m, ti);
+    if r != rows {
+        return Err(format!("{what}: expected {rows} rows, tensor {} has {r}", m.tensors()[ti].name));
+    }
+    Ok(())
+}
+
+/// Validate qwen35 tensor geometry (per-layer projection row counts, conv /
+/// out dims, small-weight types, MTP block dims) and collect KV/GDN slots.
+/// Shared by CPU and CUDA modules — the tensor-shape contract lives here
+/// exactly once. Weight *loading* stays in each backend module.
+pub fn validate_qwen35_tensors(
+    m: &Model,
+    cfg: &ArchConfig,
+    layers: &[HybridLayerTensors],
+    mtp: &Option<MtpTensors>,
+    vocab: usize,
+    geom: &GdnGeom,
+) -> Result<Qwen35Validated, String> {
+    let (hv, conv_dim, value_dim, d_conv) =
+        (geom.hv, geom.conv_dim, geom.value_dim, geom.d_conv);
+    let key_dim = geom.key_dim;
+    let embd = cfg.embedding_length as usize;
+    let hd = cfg.head_dim() as usize;
+    let kv_dim = (cfg.head_count_kv * hd as u64) as usize;
+    let q_dim = cfg.head_count as usize * hd;
+    if kv_dim % 32 != 0 {
+        return Err(format!("qwen35: kv_dim {kv_dim} not a multiple of 32 (Q8 KV)"));
+    }
+    let n_rot = match cfg.rope_dim_count {
+        Some(v) => v as usize,
+        None => {
+            eprintln!("squeeze: qwen35 rope.dimension_count missing; defaulting to head_dim/4 (HF qwen35 partial_rotary_factor=0.25)");
+            hd / 4
+        }
+    };
+    if n_rot == 0 || n_rot % 2 != 0 || n_rot > hd {
+        return Err(format!("qwen35: rope dimension_count {n_rot} invalid for head_dim {hd}"));
+    }
+    let mut kv_slot_of_layer = Vec::with_capacity(layers.len());
+    let mut gdn_slot_of_layer = Vec::with_capacity(layers.len());
+    let mut n_full = 0usize;
+    let mut n_gdn = 0usize;
+    for (li, l) in layers.iter().enumerate() {
+        match cfg.layer_kind(li) {
+            LayerKind::Gdn => {
+                let gt = l.gdn.expect("resolver sets gdn for Gdn layers");
+                if let Some(ti) = gt.qkvz {
+                    expect_tensor_rows(m, ti, "attn_qkv_gate", 2 * key_dim + 2 * value_dim)?;
+                } else {
+                    expect_tensor_rows(m, gt.qkv.unwrap(), "attn_qkv", conv_dim)?;
+                    expect_tensor_rows(m, gt.gate_z.unwrap(), "attn_gate", value_dim)?;
+                }
+                if let Some(ti) = gt.beta_alpha {
+                    expect_tensor_rows(m, ti, "ssm_beta_alpha", 2 * hv)?;
+                } else {
+                    expect_tensor_rows(m, gt.beta.unwrap(), "ssm_beta", hv)?;
+                    expect_tensor_rows(m, gt.alpha.unwrap(), "ssm_alpha", hv)?;
+                }
+                let (cc, cr) = tensor_dims(m, gt.conv1d);
+                if cc != d_conv || cr != conv_dim {
+                    return Err(format!("ssm_conv1d blk.{li}: expected dims [{d_conv}, {conv_dim}], got [{cc}, {cr}]"));
+                }
+                let (oc, orr) = tensor_dims(m, gt.out);
+                if oc != value_dim || orr != embd {
+                    return Err(format!("ssm_out blk.{li}: expected dims [{value_dim}, {embd}], got [{oc}, {orr}]"));
+                }
+                for (ti, what) in [(gt.conv1d, "ssm_conv1d"), (gt.a, "ssm_a"), (gt.dt_bias, "ssm_dt"), (gt.norm, "ssm_norm")] {
+                    let t = &m.tensors()[ti];
+                    if !matches!(t.ty, 0 | 1 | 30) {
+                        return Err(format!("{what} {}: type {} not supported (expected f32/f16/bf16)", t.name, t.type_name()));
+                    }
+                }
+                gdn_slot_of_layer.push(Some(n_gdn));
+                kv_slot_of_layer.push(None);
+                n_gdn += 1;
+            }
+            _ => {
+                let f = l.full.expect("resolver sets full for Full layers");
+                expect_tensor_rows(m, f.attn_q, "attn_q", 2 * q_dim)?;
+                expect_tensor_rows(m, f.attn_k, "attn_k", kv_dim)?;
+                expect_tensor_rows(m, f.attn_v, "attn_v", kv_dim)?;
+                let (oc, _) = tensor_dims(m, f.attn_out);
+                if oc != q_dim {
+                    return Err(format!("attn_output blk.{li}: expected cols {q_dim}, got {oc}"));
+                }
+                kv_slot_of_layer.push(Some(n_full));
+                gdn_slot_of_layer.push(None);
+                n_full += 1;
+            }
+        }
+    }
+    if let Some(mt) = mtp {
+        let l = &mt.layer;
+        expect_tensor_rows(m, l.attn_q, "mtp attn_q", 2 * q_dim)?;
+        expect_tensor_rows(m, l.attn_k, "mtp attn_k", kv_dim)?;
+        expect_tensor_rows(m, l.attn_v, "mtp attn_v", kv_dim)?;
+        let (oc, _) = tensor_dims(m, l.attn_out);
+        if oc != q_dim {
+            return Err(format!("mtp attn_output: expected cols {q_dim}, got {oc}"));
+        }
+        let (ec, er) = tensor_dims(m, mt.eh_proj);
+        if ec != 2 * embd || er != embd {
+            return Err(format!("nextn.eh_proj: expected dims [{}, {embd}], got [{ec}, {er}]", 2 * embd));
+        }
+        for (ti, what) in [(mt.enorm, "nextn.enorm"), (mt.hnorm, "nextn.hnorm")] {
+            let (c1, _) = tensor_dims(m, ti);
+            if c1 != embd {
+                return Err(format!("{what}: expected len {embd}, got {c1}"));
+            }
+        }
+        if let Some(ti) = mt.shared_head_norm {
+            let (c1, _) = tensor_dims(m, ti);
+            if c1 != embd {
+                return Err(format!("nextn.shared_head_norm: expected len {embd}, got {c1}"));
+            }
+        }
+        for (oti, what) in [(mt.embed_tokens, "nextn.embed_tokens"), (mt.shared_head_head, "nextn.shared_head_head")] {
+            if let Some(ti) = oti {
+                let (c1, r1) = tensor_dims(m, ti);
+                if c1 != embd || r1 != vocab {
+                    return Err(format!("{what}: expected dims [{embd}, {vocab}], got [{c1}, {r1}]"));
+                }
+            }
+        }
+    }
+    Ok(Qwen35Validated { kv_dim, q_dim, n_rot, kv_slot_of_layer, gdn_slot_of_layer, n_full, n_gdn })
+}
+
 impl ArchConfig {
     pub fn from_model(m: &Model) -> Result<Self, String> {
         let arch = m.get_str("general.architecture")

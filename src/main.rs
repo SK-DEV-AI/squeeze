@@ -136,201 +136,29 @@ fn argmax(v: &[f32]) -> u32 {
         .map(|(i, _)| i as u32).unwrap_or(0)
 }
 
-fn run_generate_cuda_gemma(m: &gguf::Model, cfg: ArchConfig, mut tok: Tokenizer<'_>, prompt_ids: Vec<u32>, max_tokens: usize)
-    -> Result<(), Box<dyn std::error::Error>>
+/// Shared greedy CLI generate loop over any `Decoder` (the trait-object
+/// form of every per-arch loop this used to duplicate). Two eos/max
+/// orderings exist historically and are preserved exactly:
+/// - CPU style: print token, count it, break on eos (eos text IS printed).
+/// - CUDA style: break on eos before printing; also break before the
+///   forward when max_tokens is reached.
+/// `extras` preserves the qwen2-inline stderr extras (SQUEEZE_DEBUG_LOGITS
+/// dump after prefill + peak_rss line at the end).
+fn generate_loop(
+    model: &mut dyn squeeze::arch::Decoder,
+    tok: &mut Tokenizer<'_>,
+    prompt_ids: &[u32],
+    max_tokens: usize,
+    cpu_style: bool,
+    extras: bool,
+) -> Result<(), Box<dyn std::error::Error>>
 {
-    use squeeze::arch::cuda_gemma::CudaGemma;
     use std::io::Write;
-    let total_ctx = prompt_ids.len() + max_tokens + 1;
-    let mut model = CudaGemma::new(m, cfg, total_ctx)?;
-    eprintln!("loaded prompt_tokens={} (greedy, CUDA gemma SM86)", prompt_ids.len());
     let t_pre = Instant::now();
     let mut next_id: u32;
     {
-        let logits = model.forward_prompt_cuda(&prompt_ids, 0)?;
-        next_id = argmax(&logits);
-    }
-    let prefill_s = t_pre.elapsed().as_secs_f64();
-    eprintln!("prefill: {:.3}s ({:.1} tok/s)", prefill_s, prompt_ids.len() as f64 / prefill_s.max(1e-9));
-    let t_gen = Instant::now();
-    let mut generated = 0usize;
-    print!("{}", tok.decode(&prompt_ids));
-    let stdout = std::io::stdout();
-    let mut pos = prompt_ids.len();
-    for _ in 0..max_tokens {
-        if Some(next_id) == tok.eos_id { generated += 1; break; }
-        print!("{}", tok.decode(&[next_id]));
-        stdout.lock().flush().ok();
-        generated += 1;
-        if generated >= max_tokens { break; }
-        let logits = model.forward_token(next_id, pos)?;
-        pos += 1;
-        next_id = argmax(&logits);
-    }
-    let gen_s = t_gen.elapsed().as_secs_f64();
-    println!();
-    eprintln!("decode: {} tokens in {:.3}s ({:.2} tok/s, incl. first sampled token)",
-        generated, gen_s, generated as f64 / gen_s.max(1e-9));
-    Ok(())
-}
-
-fn run_generate_cuda_moe(m: &gguf::Model, cfg: ArchConfig, mut tok: Tokenizer<'_>, prompt_ids: Vec<u32>, max_tokens: usize)
-    -> Result<(), Box<dyn std::error::Error>>
-{
-    use squeeze::arch::cuda_qwen3moe::CudaQwen3Moe;
-    use std::io::Write;
-    let total_ctx = prompt_ids.len() + max_tokens + 1;
-    let mut model = CudaQwen3Moe::new(m, cfg, total_ctx)?;
-    eprintln!("loaded prompt_tokens={} (greedy, CUDA qwen3moe SM86)", prompt_ids.len());
-    let t_pre = Instant::now();
-    let mut next_id: u32;
-    {
-        let logits = model.forward_prompt_cuda(&prompt_ids, 0)?;
-        next_id = argmax(&logits);
-    }
-    let prefill_s = t_pre.elapsed().as_secs_f64();
-    eprintln!("prefill: {:.3}s ({:.1} tok/s)", prefill_s, prompt_ids.len() as f64 / prefill_s.max(1e-9));
-    let t_gen = Instant::now();
-    let mut generated = 0usize;
-    print!("{}", tok.decode(&prompt_ids));
-    let stdout = std::io::stdout();
-    let mut pos = prompt_ids.len();
-    for _ in 0..max_tokens {
-        if Some(next_id) == tok.eos_id { generated += 1; break; }
-        print!("{}", tok.decode(&[next_id]));
-        stdout.lock().flush().ok();
-        generated += 1;
-        if generated >= max_tokens { break; }
-        let logits = model.forward_token(next_id, pos)?;
-        pos += 1;
-        next_id = argmax(&logits);
-    }
-    let gen_s = t_gen.elapsed().as_secs_f64();
-    println!();
-    eprintln!("decode: {} tokens in {:.3}s ({:.2} tok/s, incl. first sampled token)",
-        generated, gen_s, generated as f64 / gen_s.max(1e-9));
-    Ok(())
-}
-
-fn run_generate_cuda_qwen35(m: &gguf::Model, cfg: ArchConfig, mut tok: Tokenizer<'_>, prompt_ids: Vec<u32>, max_tokens: usize)
-    -> Result<(), Box<dyn std::error::Error>>
-{
-    use squeeze::arch::cuda_qwen35::CudaQwen35;
-    use std::io::Write;
-    let total_ctx = prompt_ids.len() + max_tokens + 1;
-    let mut model = CudaQwen35::new(m, cfg, total_ctx)?;
-    eprintln!("loaded prompt_tokens={} (greedy, CUDA qwen35/GDN SM86)", prompt_ids.len());
-    let t_pre = Instant::now();
-    let mut next_id: u32;
-    {
-        let logits = model.forward_prompt_cuda(&prompt_ids, 0)?;
-        next_id = argmax(&logits);
-    }
-    let prefill_s = t_pre.elapsed().as_secs_f64();
-    eprintln!("prefill: {:.3}s ({:.1} tok/s)", prefill_s, prompt_ids.len() as f64 / prefill_s.max(1e-9));
-    let t_gen = Instant::now();
-    let mut generated = 0usize;
-    print!("{}", tok.decode(&prompt_ids));
-    let stdout = std::io::stdout();
-    let mut pos = prompt_ids.len();
-    for _ in 0..max_tokens {
-        if Some(next_id) == tok.eos_id { generated += 1; break; }
-        print!("{}", tok.decode(&[next_id]));
-        stdout.lock().flush().ok();
-        generated += 1;
-        if generated >= max_tokens { break; }
-        let logits = model.forward_token(next_id, pos)?;
-        pos += 1;
-        next_id = argmax(&logits);
-    }
-    let gen_s = t_gen.elapsed().as_secs_f64();
-    println!();
-    eprintln!("decode: {} tokens in {:.3}s ({:.2} tok/s, incl. first sampled token)",
-        generated, gen_s, generated as f64 / gen_s.max(1e-9));
-    Ok(())
-}
-
-fn run_generate_hybrid(m: &gguf::Model, cfg: ArchConfig, mut tok: Tokenizer<'_>, prompt_ids: Vec<u32>, max_tokens: usize, split: usize)
-    -> Result<(), Box<dyn std::error::Error>>
-{
-    use squeeze::arch::cuda_qwen2::HybridQwen2;
-    use std::io::Write;
-    let total_ctx = prompt_ids.len() + max_tokens + 1;
-    let mut model = HybridQwen2::new(m, cfg, total_ctx, split)?;
-    eprintln!("loaded prompt_tokens={} (greedy, hybrid CPU+GPU split={split})", prompt_ids.len());
-    let t_pre = Instant::now();
-    let mut pos = prompt_ids.len();
-    let mut next_id: u32 = {
-        let logits = model.forward_prompt_h(&prompt_ids, 0, false)?;
-        argmax(&logits)
-    };
-    let prefill_s = t_pre.elapsed().as_secs_f64();
-    eprintln!("prefill: {:.3}s ({:.1} tok/s)", prefill_s, prompt_ids.len() as f64 / prefill_s.max(1e-9));
-    let t_gen = Instant::now();
-    let mut generated = 0usize;
-    print!("{}", tok.decode(&prompt_ids));
-    let stdout = std::io::stdout();
-    for _ in 0..max_tokens {
-        if Some(next_id) == tok.eos_id { generated += 1; break; }
-        print!("{}", tok.decode(&[next_id]));
-        stdout.lock().flush().ok();
-        generated += 1;
-        if generated >= max_tokens { break; }
-        let logits = model.forward_token_h(next_id, pos)?;
-        pos += 1;
-        next_id = argmax(&logits);
-    }
-    let gen_s = t_gen.elapsed().as_secs_f64();
-    println!();
-    eprintln!("decode: {} tokens in {:.3}s ({:.2} tok/s, incl. first sampled token)",
-        generated, gen_s, generated as f64 / gen_s.max(1e-9));
-    Ok(())
-}
-
-fn run_generate_cuda(path: &std::path::Path, prompt: &str, max_tokens: usize)
-    -> Result<(), Box<dyn std::error::Error>>
-{
-    use squeeze::arch::cuda_qwen2::CudaQwen2;
-    use std::io::Write;
-    let t0 = Instant::now();
-    let m = gguf::Model::open(path)?;
-    let cfg = ArchConfig::from_model(&m).map_err(|e| e.to_string())?;
-    let mut tok = Tokenizer::from_model(&m)?;
-    let prompt_ids = tok.encode(prompt, true);
-    let total_ctx = prompt_ids.len() + max_tokens + 1;
-    if total_ctx > cfg.context_length as usize { return Err("prompt+gen exceeds context".into()); }
-    if cfg.arch == "qwen3moe" {
-        if let Ok(k) = std::env::var("SQUEEZE_GPU_LAYERS") {
-            if let Ok(k) = k.parse::<usize>() {
-                let nl = cfg.block_count as usize;
-                if k > 0 && k < nl {
-                    return Err("qwen3moe: hybrid GPU-layer split not implemented; use full CUDA or SQUEEZE_GPU_LAYERS=0 (CPU)".into());
-                }
-            }
-        }
-        return run_generate_cuda_moe(&m, cfg, tok, prompt_ids, max_tokens);
-    }
-    if matches!(cfg.arch.as_str(), "gemma2" | "gemma3") {
-        return run_generate_cuda_gemma(&m, cfg, tok, prompt_ids, max_tokens);
-    }
-    if let Ok(k) = std::env::var("SQUEEZE_GPU_LAYERS") {
-        if let Ok(k) = k.parse::<usize>() {
-            let nl = cfg.block_count as usize;
-            if k > 0 && k < nl {
-                return run_generate_hybrid(&m, cfg, tok, prompt_ids, max_tokens, k);
-            }
-        }
-    }
-    if cfg.arch == "qwen35" {
-        return run_generate_cuda_qwen35(&m, cfg, tok, prompt_ids, max_tokens);
-    }
-    let mut model = CudaQwen2::new(&m, cfg, total_ctx)?;
-    eprintln!("loaded {:?} prompt_tokens={} (greedy, CUDA SM86)", t0.elapsed(), prompt_ids.len());
-    let t_pre = Instant::now();
-    let mut next_id: u32;
-    {
-        let logits = model.forward_prompt_cuda(&prompt_ids, 0)?;
-        if std::env::var_os("SQUEEZE_DEBUG_LOGITS").is_some() {
+        let logits = model.forward_prompt(prompt_ids, 0)?;
+        if extras && !cpu_style && std::env::var_os("SQUEEZE_DEBUG_LOGITS").is_some() {
             eprintln!("prompt logits[0..3]={:?} argmax={}", &logits[..3], argmax(&logits));
         }
         next_id = argmax(&logits);
@@ -339,15 +167,23 @@ fn run_generate_cuda(path: &std::path::Path, prompt: &str, max_tokens: usize)
     eprintln!("prefill: {:.3}s ({:.1} tok/s)", prefill_s, prompt_ids.len() as f64 / prefill_s.max(1e-9));
     let t_gen = Instant::now();
     let mut generated = 0usize;
-    print!("{}", tok.decode(&prompt_ids));
+    print!("{}", tok.decode(prompt_ids));
     let stdout = std::io::stdout();
     let mut pos = prompt_ids.len();
     for _ in 0..max_tokens {
-        if Some(next_id) == tok.eos_id { generated += 1; break; }
-        print!("{}", tok.decode(&[next_id]));
-        stdout.lock().flush().ok();
-        generated += 1;
-        if generated >= max_tokens { break; }
+        if cpu_style {
+            let text = tok.decode(&[next_id]);
+            print!("{text}");
+            stdout.lock().flush().ok();
+            generated += 1;
+            if Some(next_id) == tok.eos_id { break; }
+        } else {
+            if Some(next_id) == tok.eos_id { generated += 1; break; }
+            print!("{}", tok.decode(&[next_id]));
+            stdout.lock().flush().ok();
+            generated += 1;
+            if generated >= max_tokens { break; }
+        }
         let logits = model.forward_token(next_id, pos)?;
         pos += 1;
         next_id = argmax(&logits);
@@ -356,133 +192,20 @@ fn run_generate_cuda(path: &std::path::Path, prompt: &str, max_tokens: usize)
     println!();
     eprintln!("decode: {} tokens in {:.3}s ({:.2} tok/s, incl. first sampled token)",
         generated, gen_s, generated as f64 / gen_s.max(1e-9));
-    if let Ok(status) = std::fs::read_to_string("/proc/self/status") {
-        if let Some(line) = status.lines().find(|l| l.starts_with("VmHWM:")) {
-            eprintln!("peak_rss: {}", line);
+    if extras {
+        if let Ok(status) = std::fs::read_to_string("/proc/self/status") {
+            if let Some(line) = status.lines().find(|l| l.starts_with("VmHWM:")) {
+                eprintln!("peak_rss: {}", line);
+            }
         }
     }
-    Ok(())
-}
-
-fn run_generate_qwen35(m: &gguf::Model, cfg: ArchConfig, mut tok: Tokenizer<'_>, prompt_ids: Vec<u32>, max_tokens: usize)
-    -> Result<(), Box<dyn std::error::Error>>
-{
-    use squeeze::arch::qwen35::Qwen35;
-    use std::io::Write;
-    let total_ctx = prompt_ids.len() + max_tokens + 1;
-    let mut model = Qwen35::new(m, cfg, total_ctx)?;
-    eprintln!("loaded prompt_tokens={} (greedy, CPU qwen35/GDN)", prompt_ids.len());
-    let t_pre = Instant::now();
-    let mut pos = prompt_ids.len();
-    let mut next_id: u32 = {
-        let logits = model.forward_prompt(&prompt_ids, 0)?;
-        argmax(logits)
-    };
-    let prefill_s = t_pre.elapsed().as_secs_f64();
-    eprintln!("prefill: {:.3}s ({:.1} tok/s)", prefill_s, prompt_ids.len() as f64 / prefill_s.max(1e-9));
-    let t_gen = Instant::now();
-    let mut generated = 0usize;
-    print!("{}", tok.decode(&prompt_ids));
-    let stdout = std::io::stdout();
-    for _ in 0..max_tokens {
-        let text = tok.decode(&[next_id]);
-        print!("{text}");
-        stdout.lock().flush().ok();
-        generated += 1;
-        if Some(next_id) == tok.eos_id { break; }
-        let logits = model.forward_token(next_id, pos)?;
-        pos += 1;
-        next_id = argmax(logits);
-    }
-    let gen_s = t_gen.elapsed().as_secs_f64();
-    println!();
-    eprintln!("decode: {} tokens in {:.3}s ({:.2} tok/s, incl. first sampled token)",
-        generated, gen_s, generated as f64 / gen_s.max(1e-9));
-    Ok(())
-}
-
-fn run_generate_gemma(m: &gguf::Model, cfg: ArchConfig, mut tok: Tokenizer<'_>, prompt_ids: Vec<u32>, max_tokens: usize)
-    -> Result<(), Box<dyn std::error::Error>>
-{
-    use squeeze::arch::gemma::Gemma;
-    use std::io::Write;
-    let total_ctx = prompt_ids.len() + max_tokens + 1;
-    let mut model = Gemma::new(m, cfg, total_ctx)?;
-    eprintln!("loaded prompt_tokens={} (greedy, CPU gemma)", prompt_ids.len());
-    let t_pre = Instant::now();
-    let mut pos = prompt_ids.len();
-    let mut next_id: u32 = {
-        let logits = model.forward_prompt(&prompt_ids, 0)?;
-        argmax(logits)
-    };
-    let prefill_s = t_pre.elapsed().as_secs_f64();
-    eprintln!("prefill: {:.3}s ({:.1} tok/s)", prefill_s, prompt_ids.len() as f64 / prefill_s.max(1e-9));
-    let t_gen = Instant::now();
-    let mut generated = 0usize;
-    print!("{}", tok.decode(&prompt_ids));
-    let stdout = std::io::stdout();
-    for _ in 0..max_tokens {
-        let text = tok.decode(&[next_id]);
-        print!("{text}");
-        stdout.lock().flush().ok();
-        generated += 1;
-        if Some(next_id) == tok.eos_id { break; }
-        let logits = model.forward_token(next_id, pos)?;
-        pos += 1;
-        next_id = argmax(logits);
-    }
-    let gen_s = t_gen.elapsed().as_secs_f64();
-    println!();
-    eprintln!("decode: {} tokens in {:.3}s ({:.2} tok/s, incl. first sampled token)",
-        generated, gen_s, generated as f64 / gen_s.max(1e-9));
-    Ok(())
-}
-
-fn run_generate_moe(m: &gguf::Model, cfg: ArchConfig, mut tok: Tokenizer<'_>, prompt_ids: Vec<u32>, max_tokens: usize)
-    -> Result<(), Box<dyn std::error::Error>>
-{
-    use squeeze::arch::qwen3moe::Qwen3Moe;
-    use std::io::Write;
-    let total_ctx = prompt_ids.len() + max_tokens + 1;
-    let mut model = Qwen3Moe::new(m, cfg, total_ctx)?;
-    eprintln!("loaded prompt_tokens={} (greedy, CPU qwen3moe)", prompt_ids.len());
-    let t_pre = Instant::now();
-    let mut pos = prompt_ids.len();
-    let mut next_id: u32 = {
-        let logits = model.forward_prompt(&prompt_ids, 0)?;
-        argmax(logits)
-    };
-    let prefill_s = t_pre.elapsed().as_secs_f64();
-    eprintln!("prefill: {:.3}s ({:.1} tok/s)", prefill_s, prompt_ids.len() as f64 / prefill_s.max(1e-9));
-    let t_gen = Instant::now();
-    let mut generated = 0usize;
-    print!("{}", tok.decode(&prompt_ids));
-    let stdout = std::io::stdout();
-    for _ in 0..max_tokens {
-        let text = tok.decode(&[next_id]);
-        print!("{text}");
-        stdout.lock().flush().ok();
-        generated += 1;
-        if Some(next_id) == tok.eos_id { break; }
-        let logits = model.forward_token(next_id, pos)?;
-        pos += 1;
-        next_id = argmax(logits);
-    }
-    let gen_s = t_gen.elapsed().as_secs_f64();
-    println!();
-    eprintln!("decode: {} tokens in {:.3}s ({:.2} tok/s, incl. first sampled token)",
-        generated, gen_s, generated as f64 / gen_s.max(1e-9));
     Ok(())
 }
 
 fn run_generate(path: &std::path::Path, prompt: &str, max_tokens: usize)
     -> Result<(), Box<dyn std::error::Error>>
 {
-    if std::env::var_os("SQUEEZE_CUDA").is_some_and(|v| v != "0") {
-        return run_generate_cuda(path, prompt, max_tokens);
-    }
-    use squeeze::arch::qwen2::Qwen2;
-    use std::io::Write;
+    let cuda = std::env::var_os("SQUEEZE_CUDA").is_some_and(|v| v != "0");
     let t0 = Instant::now();
     let m = gguf::Model::open(path)?;
     let cfg = ArchConfig::from_model(&m).map_err(|e| e.to_string())?;
@@ -490,49 +213,26 @@ fn run_generate(path: &std::path::Path, prompt: &str, max_tokens: usize)
     let prompt_ids = tok.encode(prompt, true);
     let total_ctx = prompt_ids.len() + max_tokens + 1;
     if total_ctx > cfg.context_length as usize { return Err("prompt+gen exceeds context".into()); }
-    if matches!(cfg.arch.as_str(), "gemma2" | "gemma3") {
-        return run_generate_gemma(&m, cfg, tok, prompt_ids, max_tokens);
-    }
-    if cfg.arch == "qwen35" {
-        return run_generate_qwen35(&m, cfg, tok, prompt_ids, max_tokens);
-    }
-    if cfg.arch == "qwen3moe" {
-        return run_generate_moe(&m, cfg, tok, prompt_ids, max_tokens);
-    }
-    let mut model = Qwen2::new(&m, cfg, total_ctx)?;
-    eprintln!("loaded {:?} prompt_tokens={} (greedy, CPU scalar)", t0.elapsed(), prompt_ids.len());
-    let t_pre = Instant::now();
-    let mut pos = prompt_ids.len();
-    let mut next_id: u32 = {
-        let logits = model.forward_prompt(&prompt_ids, 0)?;
-        argmax(logits)
-    };
-    let prefill_s = t_pre.elapsed().as_secs_f64();
-    eprintln!("prefill: {:.3}s ({:.1} tok/s)", prefill_s, prompt_ids.len() as f64 / prefill_s.max(1e-9));
-    let t_gen = Instant::now();
-    let mut generated = 0usize;
-    print!("{}", tok.decode(&prompt_ids));
-    let stdout = std::io::stdout();
-    for _ in 0..max_tokens {
-        let text = tok.decode(&[next_id]);
-        print!("{text}");
-        stdout.lock().flush().ok();
-        generated += 1;
-        if Some(next_id) == tok.eos_id { break; }
-        let logits = model.forward_token(next_id, pos)?;
-        pos += 1;
-        next_id = argmax(logits);
-    }
-    let gen_s = t_gen.elapsed().as_secs_f64();
-    println!();
-    eprintln!("decode: {} tokens in {:.3}s ({:.2} tok/s, incl. first sampled token)",
-        generated, gen_s, generated as f64 / gen_s.max(1e-9));
-    if let Ok(status) = std::fs::read_to_string("/proc/self/status") {
-        if let Some(line) = status.lines().find(|l| l.starts_with("VmHWM:")) {
-            eprintln!("peak_rss: {}", line);
+    let backend = if cuda { squeeze::arch::Backend::Cuda } else { squeeze::arch::Backend::Cpu };
+    let split = squeeze::arch::gpu_layers_env();
+    // Stderr label per (backend, arch) — text preserved from the pre-factory
+    // per-arch entry points; construction itself is make_decoder's job.
+    let (label, extras) = match (cuda, cfg.arch.as_str()) {
+        (true, "gemma2" | "gemma3") => (format!("loaded prompt_tokens={} (greedy, CUDA gemma SM86)", prompt_ids.len()), false),
+        (true, "qwen3moe") => (format!("loaded prompt_tokens={} (greedy, CUDA qwen3moe SM86)", prompt_ids.len()), false),
+        (true, "qwen35") => (format!("loaded prompt_tokens={} (greedy, CUDA qwen35/GDN SM86)", prompt_ids.len()), false),
+        (true, _) if matches!(split, Some(k) if k > 0 && (k as u64) < cfg.block_count) => {
+            (format!("loaded prompt_tokens={} (greedy, hybrid CPU+GPU split={})", prompt_ids.len(), split.unwrap()), false)
         }
-    }
-    Ok(())
+        (true, _) => (format!("loaded {:?} prompt_tokens={} (greedy, CUDA SM86)", t0.elapsed(), prompt_ids.len()), true),
+        (false, "gemma2" | "gemma3") => (format!("loaded prompt_tokens={} (greedy, CPU gemma)", prompt_ids.len()), false),
+        (false, "qwen35") => (format!("loaded prompt_tokens={} (greedy, CPU qwen35/GDN)", prompt_ids.len()), false),
+        (false, "qwen3moe") => (format!("loaded prompt_tokens={} (greedy, CPU qwen3moe)", prompt_ids.len()), false),
+        (false, _) => (format!("loaded {:?} prompt_tokens={} (greedy, CPU scalar)", t0.elapsed(), prompt_ids.len()), true),
+    };
+    let mut model = squeeze::arch::make_decoder(backend, &m, cfg, total_ctx, split)?;
+    eprintln!("{label}");
+    generate_loop(&mut *model, &mut tok, &prompt_ids, max_tokens, !cuda, extras)
 }
 
 fn run_config(path: &std::path::Path) -> Result<(), Box<dyn std::error::Error>> {
