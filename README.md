@@ -373,8 +373,13 @@ GPU decode ~113-141 tok/s on the 0.8B.
 
 At ≥4096 positions, decode attention splits the KV range across blocks
 (partials + combine): Qwen3-1.7B @8641 tokens decode 27.4 vs 9.8 tok/s
-(2.8×), text byte-identical; neutral at 2161 (weights dominate).
+(2.8×); neutral at 2161 (weights dominate).
 `SQUEEZE_NO_SPLITKV=1` escape; graphs bypassed past the threshold.
+(Correction 2026-12-27: the original combine kernel double-counted the
+per-slice softmax denominator in the numerator — outputs at ≥4096 ctx were
+distorted despite the "text-identical" claim above, which was only ever
+checked on highly repetitive prompts. Fixed and re-verified; see CODEMAP
+gotcha 15. Split-KV later ported to Qwen3.5 and MoE GPU modules too.)
 
 ## Milestone 32 — U4 partial offload v1 (2026-12-25)
 
