@@ -232,6 +232,16 @@ HF tokenizer json: `../qwen-tokenizer.json`.
     caught 2026-12-26 when Qwen3.5-2B CUDA degenerated (ssm_out is Q5_K)
     while CPU was coherent. Lesson: verify dequant cases over ALL 256
     elements of a block, and know which types your parity files exercise.
+15. **Split-KV combine kernel weighted numerators by `part_l` twice**
+    (latent since M31, lived in `attn_split_combine_kernel`): outputs were
+    distorted at ≥4096 ctx on the CudaQwen2 path — yet M31's "text-identical"
+    checks PASSED because its prompts were highly repetitive (argmax robust
+    to per-head scaling). Found 2026-12-27 only when the Qwen35 port's
+    kernel-vs-staged unit test compared values, and confirmed live with a
+    demanding prompt (split output degenerated, no-split correct).
+    **Lesson: text-identical on easy prompts ≠ correct.** New kernels that
+    merge/reweight partials need a value-level reference test (vs the
+    single-block kernel) across split counts, not just greedy spot checks.
 11. Measured tensor ceilings on this RTX 2050 (register-bound microbench):
     FMA 6.13, MMA FP16 = MMA BF16 = 12.86 TFLOPS (half-rate locked). The
     gpu-unlock trial (when authorised) is judged against doubling BF16/FP16.
