@@ -278,12 +278,12 @@ row updates above; this list is the single place to check "did we forget".
 
 Definition of done for the base engine. Gemma4 (next family candidate) starts only when every item here is ✅ or explicitly deferred-by-decision with user sign-off.
 
-- [ ] Prefill: weight-repack prototype measured (running); Stream-K/split-K decision (numerics-changing — needs user sanction)
+- [x] Prefill: weight-repack prototype measured (expanded-byte null 0.968×, permute-only expected ~+4% per MMQ precedent — not pursued); **Stream-K/split-K DECIDED 2026-12-27 (user-delegated): keep bitwise exactness, do not pursue** unless a future profile shows wave-tail waste >10%
 - [x] Prefill FA2 maxed (measured 2026-12-27): QB32/QB48 variants 0.83–0.90× (occupancy halves, L2 absorbs restaging) — QB16 stands; FA2-vs-direct gap recorded (@2161: 720 vs 318 tok/s; @8192: 248 vs 91)
 - [x] Qwen35 CUDA long-context decode: cliff measured (58→20.3 tok/s @8641), split-KV ported (31.9 tok/s @8629 = 1.66× recovered vs nosplit, byte-identical). **Also fixed latent combine-kernel numerator bug (CODEMAP gotcha 15) that had corrupted CudaQwen2 ≥4096 decode since M31** — coordinator-confirmed live degeneration pre-fix, identical post-fix
 - [x] MoE CUDA split-KV: cliff measured (108→10.2 @8641), ported 2026-12-27 (29.4 vs 9.7 tok/s @8701 interleaved, byte-identical incl. threshold crossing at 4096 mid-generation)
-- [ ] MTP: graph-captured draft steps measured (enable decision); CPU verify numerics-transparency decision (accept near-tie flips or keep token-loop exactness)
-- [ ] GDN scan fast variants decision (modes 1/2/4: +36–45% CPU prefill but flip greedy tokens — accept divergence or keep bit-exact mode 3 only)
+- [ ] MTP: graph-captured draft steps measured (enable decision); transparency DECIDED 2026-12-27: near-tie divergence vs nospec accepted in principle WHEN MTP is ever enabled (industry-normal, llama.cpp same) — MTP stays default-off until it is actually faster, so moot today
+- [x] GDN scan fast variants DECIDED 2026-12-27 (user-delegated): keep bit-exact mode 3 as only default; fast modes stay env-selectable research options (`SQUEEZE_GDN_VEC=1/2/4`) — exactness is the engine's core promise
 - [ ] SqrtSoftplus logf device port (only if a sqrt-softplus checkpoint is adopted; otherwise stays trigger-deferred)
 - [ ] try_capture_graph dedup (cosmetic refactor follow-up)
 - [x] inspect support column DONE 2026-12-27 (shared TypeSupport table from dispatch arms; additive section + UNSUPPORTED warning; all 7 on-disk files fully supported)
