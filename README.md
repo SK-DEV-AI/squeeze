@@ -406,10 +406,72 @@ real community Franken-MoE (4×0.6B Q4_K_M) generates coherently at
 ~28 tok/s CPU. CUDA MoE in flight. Real Gemma-2-2B GGUF verified
 CPU≡CUDA with active logit softcapping (50/30).
 
+## Milestone 35 — bf16act transfers + grouped MoE prefill (2026-12-26/27)
+
+bf16-activation producer fusion transferred to CudaGemma (+24% prefill
+@541) and CudaQwen35 (+20%); grouped-by-expert MoE prefill landed
+(CPU+CUDA: 2.13× @541 / 1.63× @2161 on Franken, bitwise vs per-token).
+
+## Milestone 36 — cubin compression, startup + thread measured nulls (2026-12-27)
+
+Embedded cubin fatbin `--compress-mode=size`: device code −66%, binary
+4.03 MB → 2.94 MB, zero behavior change. Startup-profile sweep (every
+knob vs guards): current opt3/fat-LTO/cgu1/abort/strip/native already
+optimal; cubin llvm-strip breaks module load. Thread-defaults sweep
+(0.5B/1.7B/2B × t4–16): flat 12/12 stands (0.5B penalty did not
+reproduce; RAPL check confirms t12 also wins J/token).
+
+## Milestone 37 — GDN scan bit-exact vectorization (2026-12-26)
+
+AVX2 mode-3 (per-element ops vectorized, dots sequential) default:
++5.5% prefill on 0.8B, bit-identical output. Fast FMA-dot/poly-exp
+variants measured +39–45% prefill but flip greedy tokens — env-only.
+
+## Milestone 38 — MoE device router + graphs, expf port, default-on (2026-12-27)
+
+Device-side gating/renorm/top-k (`moe_router_kernel`) + graph-capturable
+expert GEMVs removed the per-layer host sync (llama.cpp #12859 pattern).
+First landed opt-in (+9.1% decode; weights 3071/3072 bitwise — CR-exp
+last-ulp diff). Then a faithful port of glibc 2.44 `expf` (double
+exp2f core, constants from libm .rodata, `__fmul_rn` double trap
+documented) verified bit-exact over 21.5M inputs → router parity
+9216/9216 clean → graphs DEFAULT ON (Softmax/Sigmoid; SqrtSoftplus
+opt-in, logf unported). Decode 119.4 vs 109.1 tok/s host-eager.
+
+## Milestone 39 — split-KV ports + combine-kernel bug fix (2026-12-27)
+
+Split-KV decode attention ported to CudaQwen35 and CudaQwen3Moe.
+Porting exposed a latent bug since M31: `attn_split_combine_kernel`
+folded `l_s` into numerator weights (split outputs wrong on both
+archs; M31's text-identical check used robust prompts). Fixed;
+Franken-MoE @8701 decode 9.7 → 29.4 tok/s (3.0×), byte-identical incl.
+the pos=4096 graph→eager crossing; CudaQwen2 repaired in passing.
+
+## Milestone 40 — measured nulls + refactors (2026-12-27)
+
+MTP graph-captured drafts +0.1% (DRAM-bound; MTP stays off); Q4_K
+expanded-byte weight repack 0.968× (env-only); persistent-tile
+scheduler negative; BN256 tiles below bar (env-only). Refactors:
+CudaCommon adopted by cuda_qwen3moe, `try_capture_graph` deduped into
+cuda_common, inspect gained a tensor-type support column.
+
+## Milestone 41 — base polish sweep (2026-12-27)
+
+Full verification over all 7 on-disk GGUFs (CPU≡CUDA greedy32 identical
+on 1.7B/gemma-2/qwen35-0.8b/MoE; coherent mid-generation divergences on
+0.5B/gemma-3/2B-MTP — numerics class, documented), server smokes ×4
+families, cold-cache TTFT measured (0.80 s cold vs 0.33–0.44 s warm),
+E-core/RAPL micro-prototypes, env-knob inventory (all keep-with-reason,
+zero removals), docs factual refresh. Evidence:
+`../test-fixtures/polish-sweep/`. Base checklist now has only the
+user-side suspend/resume item open (see STATUS.md).
+
 ## Next milestones (audit2 sequencing + user requirements U1-U4)
 
-1. MoE (qwen3moe CPU module in flight) → DeepSeek MLA post-16 GiB.
-2. MTP-head speculation research (needs fitting draft pair in 4 GiB).
-3. GPU-unlock trial (needs user present, isolated boot entry).
+1. DeepSeek MLA post-16 GiB (first candidate family once base is signed off).
+2. MTP stays default-off (DRAM-bound on both backends; revisit only on
+   a falling bytes/token floor).
+3. GPU-unlock keep-vs-rollback decision after prefill-staging work;
+   suspend/resume re-unlock test (user action).
 4. Multimodal after Decoder v2; q4_0 KV flag ≥32K contexts;
    U4 experts-in-RAM after the 16 GiB dual-channel upgrade.

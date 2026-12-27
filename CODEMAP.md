@@ -133,7 +133,7 @@ design). README banner is first-person experimental/single-machine — keep it.
 
 ```sh
 cd /home/sk/inference-research/engine
-cargo test --release                                  # 75 pass + 5 ignored GPU tests
+cargo test --release                                  # 89 pass + 2 integration; 7 ignored (4 GPU parity + benches). NOTE: gemma/qwen35 GPU parity tests silently skip when their /tmp fixtures are missing (see STATUS debt)
 cargo test --release gpu_matches_cpu_logits -- --ignored --nocapture   # GPU parity (needs GPU+models)
 cargo build --release                                 # target-cpu=native via .cargo/config.toml
 ./target/release/squeeze inspect <model.gguf>         # arch/tensors/tokenizer, parse ms
@@ -141,13 +141,19 @@ cargo build --release                                 # target-cpu=native via .c
 SQUEEZE_CUDA=1 ./target/release/squeeze run <model.gguf> 32 "prompt"   # GPU path
 ./target/release/squeeze serve <model.gguf> --port 18099 --ctx 4096 [--cuda]
 python3 bench/bench.py <model.gguf> 4                 # squeeze vs llama-bench table
-SQUEEZE_THREADS=1..16 | SQUEEZE_NO_SPEC=1 | SQUEEZE_DEBUG_LOGITS=1 | SQUEEZE_DEBUG_SPEC=1 | SQUEEZE_DEBUG_PROMPT=1
+SQUEEZE_THREADS=1..16 | SQUEEZE_DECODE_THREADS | SQUEEZE_PREFILL_THREADS | SQUEEZE_NO_SPEC=1 | SQUEEZE_DEBUG_LOGITS=1 | SQUEEZE_DEBUG_SPEC=1 | SQUEEZE_DEBUG_PROMPT=1
 SQUEEZE_MMA_CFG=64x128(default)|128x64|128x128|64x64 | SQUEEZE_NO_MMA=1 (scalar tiled GEMM fallback)
+SQUEEZE_NO_GRAPHS=1 | SQUEEZE_NO_SPLITKV=1 | SQUEEZE_CUDA=1 | SQUEEZE_GPU_LAYERS=k | SQUEEZE_NVRTC=1
+SQUEEZE_MMA_BF16ACT=0 | SQUEEZE_MMA_SWIZZLE=8|16 | SQUEEZE_MMA_PERSIST | SQUEEZE_FA2_QB=32|48 | SQUEEZE_NO_FA2=1
+SQUEEZE_GDN_VEC=0..4 (default 3 bit-exact) | SQUEEZE_MOE_GRAPHS=0(off)|1(force) | SQUEEZE_MOE_DEVROUTER=1 | SQUEEZE_MOE_PARITY=1
+SQUEEZE_MTP_PROFILE=1 | SQUEEZE_MTP_GRAPH=1 | SQUEEZE_MTP_N=k | SQUEEZE_NO_DP4A_VERIFY=1 | SQUEEZE_Q35_SCAN2 / SQUEEZE_NO_Q35_SCAN2
+SQUEEZE_REPACK=expanded | SQUEEZE_HUGEPAGE=1 (opt-in, measured null) | SQUEEZE_NO_GROUPED_MOE=1 | SQUEEZE_MAX_MODELS=k
 ```
 
-Models on disk (`../models/`): qwen2.5-0.5b-instruct-q4_k_m (469 MB),
+Models on disk (`../models/`, 7 files): qwen2.5-0.5b-instruct-q4_k_m (469 MB),
 qwen3-1.7b-q4_k_m (1.1 GB), gemma-3-1b-it-q4_k_m (769 MB, ggml-org),
-qwen3.5-0.8b-q4_0 (537 MB, ggml-org), gemma-2-2b-it-q4_k_m (bartowski).
+qwen3.5-0.8b-q4_0 (537 MB, ggml-org), gemma-2-2b-it-q4_k_m (bartowski),
+qwen3.5-2b-mtp-q4_k_m (1.3 GB), qwen3moe-4x0.6b-q4_k_m (877 MB, Franken-MoE).
 llama.cpp reference: `../vendor-ref/llama.cpp/build/bin/{llama-cli,llama-bench}`
 (CPU-only build). Python oracle venv (persistent): `../tokvenv/bin/python`
 (tokenizers + gguf + jinja2 + sentencepiece + protobuf, via uv);
@@ -158,15 +164,18 @@ HF tokenizer json: `../qwen-tokenizer.json`.
 | File | Owns | Key entry points |
 |---|---|---|
 | `lib.rs` | module list | — |
-| `main.rs` | CLI dispatch; CPU `run` + CUDA `run_generate_cuda` | `real_main`, `run_generate`, `inspect`, `dequant` (dumps full row), `config`, `tokenize` |
+| `main.rs` | CLI dispatch (arch via `arch::make_decoder`); CPU `run` + CUDA `run_generate_cuda` | `real_main`, `run_generate`, `inspect`, `dequant` (dumps full row), `config`, `tokenize` |
 | `gguf.rs` | mmap GGUF v2/v3 parser | `Model::open`, `type_block(ty)->(elems,bytes,name)`, `get_str/get_u64/get_bool`, `string_array`, `i32_array`, `tensor_bytes` |
 | `quant.rs` | CPU dequant + matvec/matmat + Workspace | `dequant_row`, `matvec` (parallel via pool), `matvec_scalar`, `matmat`, `matmat_inner`, `Workspace{scratch,aq,ascales,deq,aq_all,ascales_all,tile_i8,tile_scales}`, `f16_to_f32`, `f32_to_f16_bits`, `quantize_q8_0_block`, `unpack_row_i8`, `unpack_q6k_row` |
 | `arch/qwen2.rs` | CPU dense forward (qwen2/qwen3/llama) | `Qwen2::new`, `forward_token`, `forward_prompt` (last logits), `forward_prompt_inner(all)`, `forward_prompt_all`, `rmsnorm_into`, `qk_norm_inplace`, `softmax` |
-| `arch/qwen3moe.rs` | CPU MoE forward (qwen3moe: router + on-demand mmap experts, shared expert, dense-layer fallback) | `Qwen3Moe::new`, `forward_token`, `forward_prompt[_all]`; CUDA = clear error (lane in flight) |
-| `arch/cuda_qwen2.rs` | CUDA dense forward | `CudaQwen2::new` (uploads weights, NVRTC-compiles `cuda_kernels.cu`), `forward_token` (dtoh logits), `forward_prompt_cuda[_all]`, helpers `gemv` (dp4a dispatch incl. Q4_K)/`gemm_batched` (MMA 64x128 default, env-selectable)/`bias[_batched]/rmsnorm/qknorm/add_inplace` |
+| `arch/qwen3moe.rs` | CPU MoE forward (qwen3moe: router + on-demand mmap experts, shared expert, dense-layer fallback) | `Qwen3Moe::new`, `forward_token`, `forward_prompt[_all]`, shared `moe_route` |
+| `arch/cuda_qwen2.rs` | CUDA dense forward (embeds `CudaCommon`) | `CudaQwen2::new`, `forward_token` (graphs + split-KV), `forward_prompt_cuda[_all]`, `HybridQwen2` (U4 split) |
+| `arch/cuda_gemma.rs` | CUDA gemma2/gemma3 forward (embeds `CudaCommon`) | `CudaGemma::new`, `forward_token` (graphs), `forward_prompt_cuda[_all]`, softcap paths |
+| `arch/cuda_qwen35.rs` | CUDA Qwen3.5 hybrid GDN forward (embeds `CudaCommon`) | `CudaQwen35::new`, `forward_token` (graphs + split-KV), `forward_prompt_cuda[_all]`, MTP draft/verify hooks |
+| `arch/cuda_qwen3moe.rs` | CUDA qwen3moe forward (embeds `CudaCommon`) | `CudaQwen3Moe::new`, `forward_token` (device router + graphs default-on + split-KV), grouped-by-expert prefill (`moe_grouped_ffn`) |
 | `arch/cuda_kernels.cu` | SM86 kernels (self-contained, no std headers) | `gemv_kernel` (scalar dequant), `gemv_int8_kernel` (dp4a q8/q5/q4), `gemv_q6k_int8_kernel` + `gemv_q4k_int8_kernel` (word-trick unpack), `quantize_q8[_batched]_kernel`, `rmsnorm[_batched]_kernel`, `rope[_batched]_kernel`, `attn[_batched]_kernel_q8` (online softmax, direct) + `attn_kernel_q8s128` (shared-staged, decode only), `silu_mul_kernel`, `copy_dequant_kernel`, `copy_rows_dequant_kernel`, `qknorm_kernel`, `gemm_tiled_kernel` (scalar FMA fallback), `gemm_mma_impl<BM,BN,WM,WN>` + wrappers (bf16 `mma.sync` m16n8k16) |
 | `arch/mod.rs` | arch registry + `Decoder` trait + `Backend`/`make_decoder` factory (single dispatch point for CLI+server) | adding an arch = CPU module + CUDA module + Decoder impl in server.rs + ONE match arm here (see ARCH-REFACTOR-REPORT.md checklist) |
-| `arch/cuda_common.rs` | shared CUDA host layer: stream/module/fns/tensors upload, GraphHandle, gemv/gemm_batched(+bf16)/bias/rmsnorm/qknorm launchers, ONE bf16act gate | `CudaCommon::new(...)`, `launch!` macro; adopted by cuda_qwen2/gemma/qwen35 (cuda_qwen3moe adoption pending) |
+| `arch/cuda_common.rs` | shared CUDA host layer: stream/module/fns/tensors upload, GraphHandle + `try_capture_graph`, gemv/gemm_batched(+bf16)/bias/rmsnorm/qknorm launchers, ONE bf16act gate | `CudaCommon::new(...)`, `launch!` macro; adopted by all four CUDA arch modules |
 | `config.rs` | ArchConfig from `{arch}.*` metadata | `ArchConfig::from_model`, `head_dim()`, `is_swa/layer_window/rope_base_for`, `resolve_swa_pattern` (GGUF pattern > HF qwen2/3 default i>=28) |
 | `tokenizer.rs` | BPE (gpt2/qwen2/llama3 pre-types) + SPM (`llama` GGUF) | `Tokenizer::from_model` (borrowed slices into mmap), `encode`/`encode_spm`/`spm_bpe`, `decode`/`decode_spm`/`decode_seq`, `pretokenize`, `qwen2_pretokenize`, `llama3_pretokenize` |
 | `sample.rs` | Sampler (greedy/temp/top-k/top-p/repeat-penalty, xorshift RNG) | `Sampler::new(temp,top_k,top_p,seed,repeat_penalty)`, `sample`, `sample_penalized`, `argmax` |
@@ -209,8 +218,10 @@ HF tokenizer json: `../qwen-tokenizer.json`.
 4. Matvec chunk byte-offset scales by **256 elements/chunk** (not chunk index).
 5. CPU pools are phase-aware: ONE pool sized max(decode,prefill), per-batch
    parked-worker limits (defaults measured 12 decode / 12 prefill on this
-   box, 1.7B). 0.5B decode runs ~5% slower at 12t than 4t —
-   `SQUEEZE_THREADS=4` (or `_DECODE_THREADS`/`_PREFILL_THREADS`) restores it.
+   box, 1.7B). (Historical note: "0.5B ~5% slower at 12t than 4t" did NOT
+   reproduce in the 2026-12-27 thread-defaults sweep — warm t4 paired
+   0.98 vs t12 on 0.5B; flat 12/12 stands. `SQUEEZE_THREADS`,
+   `_DECODE_THREADS`, `_PREFILL_THREADS` envs still override.)
 6. Verify ISA in the binary (`objdump | grep vpdpbusd`), not in config files.
 7. `/tmp` wipes on reboot — persistent artifacts live under
    `~/inference-research/` (tokvenv, vendor-ref, models). `perf` needs the
@@ -222,6 +233,16 @@ HF tokenizer json: `../qwen-tokenizer.json`.
    pad strides (33 floats in scalar tiled GEMM; 17 bf16-pairs in MMA tiles).
 10. Block-reduce helpers that reuse one shared slot must `__syncthreads()` at
     entry — back-to-back max→sum reduces race on the shared slot otherwise.
+11. Measured tensor ceilings on this RTX 2050 (register-bound microbench):
+    FMA 6.13, MMA FP16 = MMA BF16 = 12.86 TFLOPS (half-rate locked). The
+    gpu-unlock trial (when authorised) is judged against doubling BF16/FP16.
+    `mma.sync` m16n8k16 fragment mapping in `cuda_kernels.cu` was verified
+    empirically (standalone test vs CPU matmul, 0/128 mismatches).
+12. Q8 KV scales are per-32 over the FLATTENED kv row. For head_dim%32!=0 a
+    head spans partial scale blocks — attention must index scales by
+    absolute element idx/32 (CPU `kv_dot`/`kv_accum` fast-path only when
+    hd%32==0; CUDA staged kernel is hd=128-template only). Found via tiny
+    llama (hd=16) test; hd=64/128 models unaffected.
 13. llama-cli wraps prompts in a default chat template even for raw `-p`
     prompts (62 tokens for "Hello world" on tiny-llama) — for engine
     comparisons use our server, a python reference, or the raw completion
@@ -229,11 +250,6 @@ HF tokenizer json: `../qwen-tokenizer.json`.
     llama-cli die with `unordered_map::at` in conversation mode. HF hub
     401s from this IP WITHOUT a UA header; with `-A "Mozilla/5.0"` downloads
     and the API work (ggml-org/bartowski mirrors used for gemma-2).
-12. Q8 KV scales are per-32 over the FLATTENED kv row. For head_dim%32!=0 a
-    head spans partial scale blocks — attention must index scales by
-    absolute element idx/32 (CPU `kv_dot`/`kv_accum` fast-path only when
-    hd%32==0; CUDA staged kernel is hd=128-template only). Found via tiny
-    llama (hd=16) test; hd=64/128 models unaffected.
 14. CUDA `dequant_elem` case 13 (Q5_K) indexed the qh bit-plane as
     `group*32 + (local&31)` — qh is ONE 32-byte array; element e takes bit
     e/32 of byte e%32 (CPU `dequant_q5_k` rotating masks are the truth).
@@ -252,11 +268,6 @@ HF tokenizer json: `../qwen-tokenizer.json`.
     **Lesson: text-identical on easy prompts ≠ correct.** New kernels that
     merge/reweight partials need a value-level reference test (vs the
     single-block kernel) across split counts, not just greedy spot checks.
-11. Measured tensor ceilings on this RTX 2050 (register-bound microbench):
-    FMA 6.13, MMA FP16 = MMA BF16 = 12.86 TFLOPS (half-rate locked). The
-    gpu-unlock trial (when authorised) is judged against doubling BF16/FP16.
-    `mma.sync` m16n8k16 fragment mapping in `cuda_kernels.cu` was verified
-    empirically (standalone test vs CPU matmul, 0/128 mismatches).
 
 ## Backend selection
 
@@ -270,17 +281,22 @@ HF tokenizer json: `../qwen-tokenizer.json`.
   hardcoded). Hybrid split: `SQUEEZE_GPU_LAYERS=k` = first k layers CPU,
   rest GPU (qwen-family, eager).
 
-## Performance snapshot (2026-12-24 session 2, this box)
+## Performance snapshot (2026-12-27 polish sweep, this box; `../test-fixtures/polish-sweep/`)
 
-| Path | Qwen2.5-0.5B Q4_K_M | Qwen3-1.7B Q4_K_M |
-|---|---|---|
-| CPU decode | ~42 tok/s | ~12 tok/s |
-| CPU prefill (batched) | 57 tok/s (721 tok) | — |
-| CUDA decode (short ctx) | ~186 tok/s | ~81 tok/s |
-| CUDA decode @2161 tok ctx | 43.8 tok/s | 35.7 tok/s (staged attn) |
-| CUDA decode @8641 tok ctx (split-KV) | — | 27.4 tok/s (vs 9.8 unsplit) |
-| CUDA prefill (MMA bf16 + FA2, 541 tok) | ~2218 tok/s | ~1058 tok/s |
-| CUDA prefill (2161 tok, 1.7B) | — | ~630 tok/s |
-| Qwen3.5-0.8B GPU (q4_0) | prefill ~2416 tok/s @541 (scan2), decode ~113-141 tok/s (graphs) |
-| llama.cpp CPU (ref) | tg128 ~37-46, pp512 ~257 tok/s | — |
-| llama.cpp GPU (archive R13) | Qwen3-1.7B all-GPU tg 88.6, pp 4721 tok/s | roofline target |
+Headline numbers measured 2026-12-27 (32-tok greedy decode, 541-tok prefill;
+full per-model table + logs in `../test-fixtures/polish-sweep/sweep.json`):
+
+| Model | CPU decode | CPU prefill@541 | CUDA decode | CUDA prefill@541 | CPU≡CUDA greedy32 |
+|---|---|---|---|---|---|
+| Qwen2.5-0.5B | 42.7 | 91.0 | 183.6 | 2344.7 | ✗ diverges ~tok15 (coherent) |
+| Qwen3-1.7B | 9.8 | 29.0 | 82.3 | 1453.5 | ✓ identical |
+| Gemma-3-1B | 15.8 | 61.6 | 95.4 | 2756.2 | ✗ diverges ~tok20 (known) |
+| Gemma-2-2B | 8.8 | 14.3 | 25.8 | 1096.2 | ✓ identical |
+| Qwen3.5-0.8B | 24.6 | 69.0 | 140.5 | 2809.3 | ✓ identical |
+| Qwen3.5-2B-MTP | 9.3 | 34.0 | 57.2 | 830.6 | ✗ diverges ~tok30 (coherent) |
+| Qwen3MoE-4×0.6B | 20.5 | 22.5 | 124.0 | 405.2 | ✓ identical (this prompt/len) |
+
+Long-context decode (split-KV, post combine-fix): Qwen3-1.7B @8701 tok
+26.2 tok/s (vs 9.3 unsplit); Franken-MoE @8701 29.4 (vs 9.7). Historical
+2026-12-24 rows retained in git history; llama.cpp refs: CPU tg128
+~37-46 (0.5B, archive), GPU 1.7B tg 88.6 roofline (archive R13).
