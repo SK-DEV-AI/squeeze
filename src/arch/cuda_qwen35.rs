@@ -77,6 +77,9 @@ pub struct CudaQwen35 {
     mtp_hout: CudaSlice<f32>,
     pending_host: Vec<f32>,
     pending_valid: bool,
+    // MTP cost-split profile counters (SQUEEZE_MTP_PROFILE=1, debug aid).
+    prof_on: bool, prof_draft_us: u64, prof_dtoh_us: u64,
+    prof_verify_us: u64, prof_catchup_us: u64, prof_n: u64,
     // CUDA-graph decode state (mirrors CudaQwen2/CudaGemma): dev_state[0]=
     // token_id, dev_state[1]=pos, updated per replay (one 8-byte async htod
     // on the decode stream). Single graph covers [0, kv_cap). GDN kernels
@@ -89,6 +92,12 @@ pub struct CudaQwen35 {
     graph: GraphHandle,
     graph_stage: u8,
     graphs_enabled: bool,
+    // MTP draft-step graph state (separate dev_state so trunk graphs and
+    // draft graphs never share baked pointers): [0]=token_id, [1]=pos.
+    mtp_dev_state: CudaSlice<i32>,
+    mtp_graph: GraphHandle,
+    mtp_graph_enabled: bool,
+    mtp_graph_stage: u8,
 }
 
 impl CudaQwen35 {
@@ -193,12 +202,18 @@ impl CudaQwen35 {
             mtp_hout: alloc(embd)?,
             pending_host: vec![0.0; embd],
             pending_valid: false,
+            prof_on: std::env::var_os("SQUEEZE_MTP_PROFILE").is_some(),
+            prof_draft_us: 0, prof_dtoh_us: 0, prof_verify_us: 0, prof_catchup_us: 0, prof_n: 0,
             dev_state: alloc_stream.alloc_zeros::<i32>(2).map_err(|e| e.to_string())?,
             part_acc: alloc(q_dim * 16)?,
             part_m: alloc(q_dim * 16 / hd)?,
             part_l: alloc(q_dim * 16 / hd)?,
             graph: GraphHandle(None),
             graph_stage: 0,
+            mtp_dev_state: alloc_stream.alloc_zeros::<i32>(2).map_err(|e| e.to_string())?,
+            mtp_graph: GraphHandle(None),
+            mtp_graph_enabled: std::env::var("SQUEEZE_MTP_GRAPH").map(|v| v == "1").unwrap_or(false),
+            mtp_graph_stage: 0,
             // Escape hatch SQUEEZE_NO_GRAPHS=1; debug dtoh paths bypass graphs.
             // MTP catch-up hooks after every forward, so decode graphs stay
             // off in MTP mode (eager v1; draft steps are never captured).
@@ -355,7 +370,7 @@ impl CudaQwen35 {
     /// full-attention block writing MTP KV at `pos`, leave the
     /// post-shared_head_norm hidden in `mtp_hout`. No LM head here —
     /// catch-up callers skip it; `mtp_draft` adds the head.
-    fn mtp_step_launch(&mut self, token_id: u32, pos: usize) -> Res<()> {
+    fn mtp_step_launch(&mut self, token_id: u32, pos: usize, graph_mode: bool) -> Res<()> {
         let mt = self.mtp.expect("mtp_step_launch requires resolved MTP block");
         let embd = self.cfg.embedding_length as usize;
         let ff = self.cfg.feed_forward_length as usize;
@@ -372,10 +387,17 @@ impl CudaQwen35 {
             let ty = self.common.ty_of(emb_ti) as i32;
             let rb = self.common.row_bytes(emb_ti, embd);
             let cols_i = embd as i32;
-            let row = self.common.tensors_dev[emb_ti].slice(token_id as usize * rb..(token_id as usize + 1) * rb);
             let grid = ((embd as u32) + BLOCK - 1) / BLOCK;
-            crate::launch!(self.common, "copy_dequant_kernel", (grid, 1, 1), BLOCK, 0,
-                    [&row, &mut self.x, &ty, &cols_i]);
+            if graph_mode {
+                let tok_view = self.mtp_dev_state.slice(0..1);
+                let rb_i = rb as i32;
+                crate::launch!(self.common, "copy_dequant_token_graph_kernel", (grid, 1, 1), BLOCK, 0,
+                        [&self.common.tensors_dev[emb_ti], &tok_view, &mut self.x, &ty, &cols_i, &rb_i]);
+            } else {
+                let row = self.common.tensors_dev[emb_ti].slice(token_id as usize * rb..(token_id as usize + 1) * rb);
+                crate::launch!(self.common, "copy_dequant_kernel", (grid, 1, 1), BLOCK, 0,
+                        [&row, &mut self.x, &ty, &cols_i]);
+            }
         }
         {
             let (ni, ty_e, ty_h) = (embd as i32, self.common.ty_of(mt.enorm) as i32, self.common.ty_of(mt.hnorm) as i32);
@@ -406,23 +428,40 @@ impl CudaQwen35 {
             let (h_i, kh_i, hd_i) = (heads as i32, kv_heads as i32, hd as i32);
             let pairs = (heads * self.n_rot / 2) as u32;
             let pairs_k = (kv_heads * self.n_rot / 2) as u32;
-            crate::launch!(self.common, "q35_rope_partial_kernel", ((pairs + BLOCK - 1) / BLOCK, 1, 1), BLOCK, 0,
-                    [&mut self.q, &h_i, &hd_i, &nr_i, &pos_i, &self.freqs_dev, &self.rope_attn]);
-            crate::launch!(self.common, "q35_rope_partial_kernel", ((pairs_k + BLOCK - 1) / BLOCK, 1, 1), BLOCK, 0,
-                    [&mut self.k, &kh_i, &hd_i, &nr_i, &pos_i, &self.freqs_dev, &self.rope_attn]);
+            if graph_mode {
+                let pos_view = self.mtp_dev_state.slice(1..2);
+                crate::launch!(self.common, "q35_rope_partial_kernel_graph", ((pairs + BLOCK - 1) / BLOCK, 1, 1), BLOCK, 0,
+                        [&mut self.q, &h_i, &hd_i, &nr_i, &pos_view, &self.freqs_dev, &self.rope_attn]);
+                crate::launch!(self.common, "q35_rope_partial_kernel_graph", ((pairs_k + BLOCK - 1) / BLOCK, 1, 1), BLOCK, 0,
+                        [&mut self.k, &kh_i, &hd_i, &nr_i, &pos_view, &self.freqs_dev, &self.rope_attn]);
+            } else {
+                crate::launch!(self.common, "q35_rope_partial_kernel", ((pairs + BLOCK - 1) / BLOCK, 1, 1), BLOCK, 0,
+                        [&mut self.q, &h_i, &hd_i, &nr_i, &pos_i, &self.freqs_dev, &self.rope_attn]);
+                crate::launch!(self.common, "q35_rope_partial_kernel", ((pairs_k + BLOCK - 1) / BLOCK, 1, 1), BLOCK, 0,
+                        [&mut self.k, &kh_i, &hd_i, &nr_i, &pos_i, &self.freqs_dev, &self.rope_attn]);
+            }
         }
         // MTP KV store at pos (single layer, offset 0)
         {
-            let off = pos * kv_dim;
-            let soff = pos * (kv_dim / 32);
             let ni = kv_dim as i32;
             let nps = (kv_dim / 32) as u32;
-            let mut kd = self.mtp_kv_k_codes.slice_mut(off..off + kv_dim);
-            let mut ks = self.mtp_kv_k_scales.slice_mut(soff..soff + kv_dim / 32);
-            crate::launch!(self.common, "quantize_q8_kernel", (nps, 1, 1), 32, 0, [&self.k, &mut kd, &mut ks, &ni]);
-            let mut vd = self.mtp_kv_v_codes.slice_mut(off..off + kv_dim);
-            let mut vs = self.mtp_kv_v_scales.slice_mut(soff..soff + kv_dim / 32);
-            crate::launch!(self.common, "quantize_q8_kernel", (nps, 1, 1), 32, 0, [&self.v, &mut vd, &mut vs, &ni]);
+            if graph_mode {
+                let pos_view = self.mtp_dev_state.slice(1..2);
+                let (co, so) = (0i64, 0i64);
+                crate::launch!(self.common, "quantize_q8_kv_graph_kernel", (nps, 1, 1), 32, 0,
+                        [&self.k, &self.mtp_kv_k_codes, &self.mtp_kv_k_scales, &co, &so, &pos_view, &ni]);
+                crate::launch!(self.common, "quantize_q8_kv_graph_kernel", (nps, 1, 1), 32, 0,
+                        [&self.v, &self.mtp_kv_v_codes, &self.mtp_kv_v_scales, &co, &so, &pos_view, &ni]);
+            } else {
+                let off = pos * kv_dim;
+                let soff = pos * (kv_dim / 32);
+                let mut kd = self.mtp_kv_k_codes.slice_mut(off..off + kv_dim);
+                let mut ks = self.mtp_kv_k_scales.slice_mut(soff..soff + kv_dim / 32);
+                crate::launch!(self.common, "quantize_q8_kernel", (nps, 1, 1), 32, 0, [&self.k, &mut kd, &mut ks, &ni]);
+                let mut vd = self.mtp_kv_v_codes.slice_mut(off..off + kv_dim);
+                let mut vs = self.mtp_kv_v_scales.slice_mut(soff..soff + kv_dim / 32);
+                crate::launch!(self.common, "quantize_q8_kernel", (nps, 1, 1), 32, 0, [&self.v, &mut vd, &mut vs, &ni]);
+            }
         }
         {
             let (pos_i, hd_i, kvd_i, cap_i) = (pos as i32, hd as i32, kv_dim as i32, self.kv_cap as i32);
@@ -435,10 +474,18 @@ impl CudaQwen35 {
             let vs = self.mtp_kv_v_scales.slice(soff..soff + self.kv_cap * (kv_dim / 32));
             let swin = 0i32; // MTP block is full-attention (mirrors CPU)
             let softcap0 = 0.0f32;
-            let aname = if hd == 128 { "attn_kernel_q8s128" } else { "attn_kernel_q8" };
-            crate::launch!(self.common, aname, (heads as u32, 1, 1), 128, 0,
-                    [&self.q, &kk, &ks, &vv, &vs, &mut self.attn,
-                     &pos_i, &hd_i, &group, &kvd_i, &cap_i, &scale, &swin, &softcap0]);
+            if graph_mode {
+                let pos_view = self.mtp_dev_state.slice(1..2);
+                let aname = if hd == 128 { "attn_kernel_q8s128_graph" } else { "attn_kernel_q8_graph" };
+                crate::launch!(self.common, aname, (heads as u32, 1, 1), 128, 0,
+                        [&self.q, &kk, &ks, &vv, &vs, &mut self.attn,
+                         &pos_view, &hd_i, &group, &kvd_i, &cap_i, &scale, &swin, &softcap0]);
+            } else {
+                let aname = if hd == 128 { "attn_kernel_q8s128" } else { "attn_kernel_q8" };
+                crate::launch!(self.common, aname, (heads as u32, 1, 1), 128, 0,
+                        [&self.q, &kk, &ks, &vv, &vs, &mut self.attn,
+                         &pos_i, &hd_i, &group, &kvd_i, &cap_i, &scale, &swin, &softcap0]);
+            }
         }
         {
             let ni = q_dim as i32;
@@ -464,25 +511,86 @@ impl CudaQwen35 {
         Ok(())
     }
 
-    /// Greedy MTP draft step: stage host `h_prev`, run the block for
-    /// `token_id` at `pos`, project through the shared head, return
-    /// (argmax token, h_out) for chaining the next draft step.
-    pub fn mtp_draft(&mut self, token_id: u32, h_prev: &[f32], pos: usize) -> Res<(u32, Vec<f32>)> {
-        if !self.mtp_active { return Err("mtp not available".into()); }
-        if token_id as usize >= self.vocab { return Err("token id out of vocab".into()); }
-        if pos >= self.kv_cap { return Err("kv cache capacity exceeded".into()); }
+    /// Shared-head projection for a draft step (const args: graph-safe).
+    fn mtp_head_launch(&mut self) -> Res<()> {
         let embd = self.cfg.embedding_length as usize;
-        if h_prev.len() != embd { return Err(format!("mtp_draft: h_prev len {} != embd {embd}", h_prev.len())); }
-        self.common.stream.memcpy_htod(h_prev, &mut self.mtp_hprev).map_err(|e| e.to_string())?;
-        self.mtp_step_launch(token_id, pos)?;
         let mt = self.mtp.expect("mtp_active implies resolved block");
         let head_ti = mt.shared_head_head.unwrap_or(self.output);
         self.common.gemv(head_ti, &self.mtp_hout, &self.logits, self.vocab, embd)?;
         if head_ti == self.output {
             self.common.bias(self.output_bias, &self.logits, self.vocab)?;
         }
+        Ok(())
+    }
+
+    /// Greedy MTP draft step: stage host `h_prev`, run the block for
+    /// `token_id` at `pos`, project through the shared head, return
+    /// (argmax token, h_out) for chaining the next draft step.
+    /// With SQUEEZE_MTP_GRAPH=1 the step+head sequence is captured after
+    /// two warmup steps (mirrors the trunk decode-graph protocol) and
+    /// replayed with device-side token/pos; catch-up stays eager.
+    pub fn mtp_draft(&mut self, token_id: u32, h_prev: &[f32], pos: usize) -> Res<(u32, Vec<f32>)> {
+        if !self.mtp_active { return Err("mtp not available".into()); }
+        if token_id as usize >= self.vocab { return Err("token id out of vocab".into()); }
+        if pos >= self.kv_cap { return Err("kv cache capacity exceeded".into()); }
+        let embd = self.cfg.embedding_length as usize;
+        if h_prev.len() != embd { return Err(format!("mtp_draft: h_prev len {} != embd {embd}", h_prev.len())); }
+        let prof_t0 = if self.prof_on { Some(std::time::Instant::now()) } else { None };
+        self.common.stream.memcpy_htod(h_prev, &mut self.mtp_hprev).map_err(|e| e.to_string())?;
+        let mut graphed = false;
+        if self.mtp_graph_enabled && self.mtp_graph_stage == 2 && self.mtp_graph.0.is_some() {
+            crate::arch::cuda_common::update_dev_state(&self.common.stream, &mut self.mtp_dev_state, token_id, pos)?;
+            let g = self.mtp_graph.0.as_ref().unwrap();
+            match g.launch() {
+                Ok(()) => graphed = true,
+                Err(e) => {
+                    eprintln!("squeeze: mtp draft graph launch failed ({e}); falling back to eager");
+                    self.mtp_graph = GraphHandle(None);
+                    self.mtp_graph_enabled = false;
+                }
+            }
+        }
+        if !graphed {
+            if self.mtp_graph_enabled && self.mtp_graph_stage == 1 {
+                // Warm token 2: graph-kernel variants eagerly (this token's
+                // real execution), then capture the same sequence.
+                crate::arch::cuda_common::update_dev_state(&self.common.stream, &mut self.mtp_dev_state, token_id, pos)?;
+                self.mtp_step_launch(token_id, pos, true)?;
+                self.mtp_head_launch()?;
+                self.mtp_graph_stage = 2;
+                let stream = self.common.stream.clone();
+                let mut graph = std::mem::replace(&mut self.mtp_graph, GraphHandle(None));
+                let mut enabled = self.mtp_graph_enabled;
+                crate::arch::cuda_common::capture_graph(&stream, &mut graph, &mut enabled, || {
+                    self.mtp_step_launch(token_id, pos, true)?;
+                    self.mtp_head_launch()
+                });
+                self.mtp_graph = graph;
+                self.mtp_graph_enabled = enabled;
+            } else {
+                self.mtp_step_launch(token_id, pos, false)?;
+                self.mtp_head_launch()?;
+                if self.mtp_graph_enabled && self.mtp_graph_stage == 0 {
+                    self.mtp_graph_stage = 1;
+                }
+            }
+        }
+        if let Some(t0) = prof_t0 {
+            self.prof_draft_us += t0.elapsed().as_micros() as u64;
+        }
+        let prof_t1 = if self.prof_on { Some(std::time::Instant::now()) } else { None };
         let logits = self.common.stream.clone_dtoh(&self.logits).map_err(|e| e.to_string())?;
         let h_out = self.common.stream.clone_dtoh(&self.mtp_hout).map_err(|e| e.to_string())?;
+        if let Some(t1) = prof_t1 {
+            self.prof_dtoh_us += t1.elapsed().as_micros() as u64;
+            self.prof_n += 1;
+            if self.prof_n % 64 == 0 {
+                let n = self.prof_n as f64;
+                eprintln!("mtp profile: draft={:.0}us dtoh={:.0}us verify={:.0}us catchup={:.0}us (n={})",
+                    self.prof_draft_us as f64 / n, self.prof_dtoh_us as f64 / n,
+                    self.prof_verify_us as f64 / n, self.prof_catchup_us as f64 / n, self.prof_n);
+            }
+        }
         Ok((crate::sample::argmax(&logits), h_out))
     }
 
@@ -491,6 +599,7 @@ impl CudaQwen35 {
     /// the new pending (device-resident), then run the shifted step.
     fn mtp_catchup_token(&mut self, token_id: u32, pos: usize) -> Res<()> {
         if !self.mtp_active { return Ok(()); }
+        let prof_t0 = if self.prof_on { Some(std::time::Instant::now()) } else { None };
         let embd = self.cfg.embedding_length as usize;
         let ni = embd as i32;
         let grid = ((embd as u32) + BLOCK - 1) / BLOCK;
@@ -505,8 +614,9 @@ impl CudaQwen35 {
         }
         self.pending_valid = true;
         if was_valid {
-            self.mtp_step_launch(token_id, pos)?;
+            self.mtp_step_launch(token_id, pos, false)?;
         }
+        if let Some(t0) = prof_t0 { self.prof_catchup_us += t0.elapsed().as_micros() as u64; }
         Ok(())
     }
 
@@ -529,7 +639,7 @@ impl CudaQwen35 {
                 let src = hbuf.slice((t - 1) * embd..t * embd);
                 crate::launch!(self.common, "copy_f32_kernel", (grid, 1, 1), BLOCK, 0, [&src, &mut self.mtp_hprev, &ni]);
             }
-            self.mtp_step_launch(ids[t], start_pos + t)?;
+            self.mtp_step_launch(ids[t], start_pos + t, false)?;
         }
         let last = (ids.len() - 1) * embd;
         let src = hbuf.slice(last..last + embd);
@@ -1183,7 +1293,9 @@ impl CudaQwen35 {
         }
         self.state_pos += t_count;
         if self.mtp_active {
+            let prof_t0 = if self.prof_on { Some(std::time::Instant::now()) } else { None };
             self.mtp_catchup_rows(ids, &hbuf, start_pos)?;
+            if let Some(t0) = prof_t0 { self.prof_catchup_us += t0.elapsed().as_micros() as u64; }
         }
         let all = alloc(t_count * self.vocab)?;
         self.gemm_batched_dp4a(self.output, &hbuf, &all, self.vocab, embd, t_count, &act_codes, &act_scales)?;
@@ -1208,17 +1320,21 @@ impl CudaQwen35 {
             return Err(format!("qwen35 state_pos mismatch: start_pos {start_pos} != state_pos {} (reset_state first)", self.state_pos));
         }
         if start_pos + ids.len() > self.kv_cap { return Err("kv cap exceeded".into()); }
+        let prof_t0 = if self.prof_on { Some(std::time::Instant::now()) } else { None };
         if (2..=4).contains(&ids.len()) && std::env::var_os("SQUEEZE_NO_DP4A_VERIFY").is_none() {
             if std::env::var_os("SQUEEZE_DEBUG_SPEC").is_some() {
                 eprintln!("mtp verify: batched dp4a T={}", ids.len());
             }
-            return self.forward_prompt_dp4a_batched(ids, start_pos);
+            let r = self.forward_prompt_dp4a_batched(ids, start_pos);
+            if let Some(t0) = prof_t0 { self.prof_verify_us += t0.elapsed().as_micros() as u64; }
+            return r;
         }
         let mut out = Vec::with_capacity(ids.len() * self.vocab);
         for (i, &id) in ids.iter().enumerate() {
             let logits = self.forward_token(id, start_pos + i)?;
             out.extend_from_slice(&logits);
         }
+        if let Some(t0) = prof_t0 { self.prof_verify_us += t0.elapsed().as_micros() as u64; }
         Ok(out)
     }
     fn forward_prompt_cuda_inner(&mut self, ids: &[u32], start_pos: usize, all_logits: bool) -> Res<Vec<f32>> {
