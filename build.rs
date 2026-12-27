@@ -1,7 +1,9 @@
-//! Ahead-of-time cubin build: compile src/arch/cuda_kernels.cu to an sm_86
-//! cubin embedded via include_bytes!. Runtime loads the cubin (cuModuleLoadData
-//! via cudarc Ptx::from_binary); NVRTC remains the fallback when this file is
-//! empty (nvcc unavailable at build time) or SQUEEZE_NVRTC=1 at runtime.
+//! Ahead-of-time device-code build: compile src/arch/cuda_kernels.cu to a
+//! compressed sm_86 fatbin embedded via include_bytes! under the historical
+//! cuda_kernels.cubin filename (loaders pass the bytes straight to
+//! cuModuleLoadData via cudarc Ptx::from_binary, which accepts fatbins;
+//! the driver decompresses on load). NVRTC remains the fallback when this
+//! file is empty (nvcc unavailable at build time) or SQUEEZE_NVRTC=1.
 //! A missing nvcc must NOT fail the build — warn and emit an empty cubin.
 
 use std::path::PathBuf;
@@ -31,7 +33,12 @@ fn main() {
     let mut last_stderr = String::new();
     for nvcc in &candidates {
         let out = Command::new(nvcc)
-            .args(["-arch=sm_86", "-cubin", "-O3", "-std=c++17", "-o"])
+            // Compressed fatbin (sm_86 only) instead of raw cubin: the
+            // driver decompresses on cuModuleLoadData (same bytes path in
+            // the loaders, which detect fatbin vs cubin by magic). Measured
+            // 539KB vs 1566KB raw cubin (-66%) on this tree. Keep the
+            // output FILENAME cuda_kernels.cubin so no loader changes.
+            .args(["-arch=sm_86", "-fatbin", "--compress-mode=size", "-O3", "-std=c++17", "-o"])
             .arg(&cubin)
             .arg(&src)
             .output();
