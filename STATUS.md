@@ -280,8 +280,8 @@ Definition of done for the base engine. Gemma4 (next family candidate) starts on
 
 - [ ] Prefill: weight-repack prototype measured (running); Stream-K/split-K decision (numerics-changing — needs user sanction)
 - [ ] Prefill: FA2 attention share at long T addressed or measured-maxed (NO_FA2 deltas recorded; long-context prefill profile per arch)
-- [ ] Qwen35 CUDA long-context decode measured @8K; split-KV ported if the cliff exists there too
-- [ ] MoE CUDA split-KV decode (≥8K trigger — measure on Franken @8K, port if cliff)
+- [ ] Qwen35 CUDA long-context decode MEASURED 2026-12-27: 58→20.3 tok/s @8641 tok (cliff confirmed, 2.9×); split-KV port in flight (reuse existing kernels, host wiring only)
+- [ ] MoE CUDA split-KV: MEASURED 2026-12-27: 108→10.2 tok/s @8641 tok (cliff confirmed, 10.6×); port in flight
 - [ ] MTP: graph-captured draft steps measured (enable decision); CPU verify numerics-transparency decision (accept near-tie flips or keep token-loop exactness)
 - [ ] GDN scan fast variants decision (modes 1/2/4: +36–45% CPU prefill but flip greedy tokens — accept divergence or keep bit-exact mode 3 only)
 - [ ] SqrtSoftplus logf device port (only if a sqrt-softplus checkpoint is adopted; otherwise stays trigger-deferred)
