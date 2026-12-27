@@ -11,6 +11,30 @@ libc = "0.2"
 unicode-normalization = "0.1"
 cudarc = { version = "0.19", features = ["cuda-13040"] }
 
+# Measured 2026-12-26/27 (startup lane, this box; sizes exact, speeds
+# interleaved medians vs this baseline). This profile is already the
+# optimum found; every alternative below FAILED the adoption bar
+# (>=5% size/startup win, <=1% guard regression) and was rejected:
+#   thin LTO            size 4,160,000 (+3.2%), build same      -> reject
+#   opt-level=z         size 3,333,312 (-17%) but 1.7B decode 5.9 tok/s
+#                       (-51%) and inspect 2x slower           -> reject
+#   opt-level=s         size 3,603,088 (-10.6%) but decode -13% -> reject
+#   opt-level=2         size 3,927,880 (-2.6%), decode -3.3% med -> reject
+#   panic=unwind        size 4,322,280 (+7.2%)                  -> abort kept
+#   lld --icf=all       size -0.44%, inspect +16% (3 rounds)    -> reject
+#   relocation=static   size -1.4%, inspect/decode worse        -> reject
+#   PGO (instr. build)  size -2.0%, guards identical, inspect
+#                       -5.2% within noise; needs committed 1.7MB
+#                       profdata + ~3.3x rebuild workflow       -> reject
+#                       (revisit when kernels freeze, STATUS #22)
+#   cubin llvm-strip    --strip-unneeded/--strip-debug both break
+#                       cuModuleLoadData                        -> reject
+#   force-unwind-tables=no / -fuse-ld=lld: byte-identical nulls
+#                       (panic=abort already drops unwind tables
+#                       for our crates; rustc already links LLD).
+# BOLT untested (llvm-bolt not installed; same freeze trigger as PGO).
+# Baseline guards: size 4,032,456 B, build ~40 s, inspect ~4 ms,
+# 1.7B CPU decode ~12.2-12.8 tok/s, CUDA prefill@541 ~1450 tok/s.
 [profile.release]
 opt-level = 3
 lto = "fat"
