@@ -1746,12 +1746,11 @@ mod tests {
     #[test]
     #[ignore = "needs GPU + model file: run with --ignored"]
     fn gpu_matches_cpu_logits() {
-        let path = "/tmp/tiny-q35-fused.gguf";
-        if !std::path::Path::new(path).exists() {
-            eprintln!("skip: {path} missing (regenerate with /tmp/opencode/mkgdn_tiny.py)");
-            return;
-        }
+        let path = "/home/sk/inference-research/test-fixtures/tiny-qwen35-fused.gguf";
+        assert!(std::path::Path::new(path).exists(),
+            "tiny qwen35 fixture missing at {path} — regenerate: python3 /home/sk/inference-research/test-fixtures/mk_qwen35_tiny.py");
         let m = crate::gguf::Model::open(std::path::Path::new(path)).unwrap();
+        eprintln!("fixture: {path} ({} tensors)", m.tensors().len());
         let cfg = crate::config::ArchConfig::from_model(&m).unwrap();
         let cfg2 = cfg.clone();
         let mut cpu = crate::arch::qwen35::Qwen35::new(&m, cfg, 64).unwrap();

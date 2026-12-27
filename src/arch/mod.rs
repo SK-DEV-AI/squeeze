@@ -99,12 +99,18 @@ pub fn make_decoder<'m>(
 ) -> Result<Box<dyn Decoder + 'm>, String> {
     let nl = cfg.block_count as usize;
     let hybrid = matches!(hybrid_split, Some(k) if k > 0 && k < nl);
+    // Unknown archs are a loud error in both arms — no silent dense
+    // fallback (a new family must add its arm here deliberately).
+    let unsupported = |arch: &str| -> String {
+        format!("unsupported arch '{arch}' (supported: qwen2, qwen3, llama, gemma2, gemma3, qwen35, qwen3moe)")
+    };
     Ok(match backend {
         Backend::Cpu => match cfg.arch.as_str() {
             "gemma2" | "gemma3" => Box::new(gemma::Gemma::new(m, cfg, kv_cap)?),
             "qwen35" => Box::new(qwen35::Qwen35::new(m, cfg, kv_cap)?),
             "qwen3moe" => Box::new(qwen3moe::Qwen3Moe::new(m, cfg, kv_cap)?),
-            _ => Box::new(qwen2::Qwen2::new(m, cfg, kv_cap)?),
+            "qwen2" | "qwen3" | "llama" => Box::new(qwen2::Qwen2::new(m, cfg, kv_cap)?),
+            other => return Err(unsupported(other)),
         },
         Backend::Cuda => {
             if hybrid && cfg.arch == "qwen3moe" {
@@ -114,11 +120,12 @@ pub fn make_decoder<'m>(
                 "qwen35" => Box::new(cuda_qwen35::CudaQwen35::new(m, cfg, kv_cap)?),
                 "gemma2" | "gemma3" => Box::new(cuda_gemma::CudaGemma::new(m, cfg, kv_cap)?),
                 "qwen3moe" => Box::new(cuda_qwen3moe::CudaQwen3Moe::new(m, cfg, kv_cap)?),
-                _ if hybrid => {
+                "qwen2" | "qwen3" | "llama" if hybrid => {
                     let k = hybrid_split.unwrap();
                     Box::new(cuda_qwen2::HybridQwen2::new(m, cfg, kv_cap, k)?)
                 }
-                _ => Box::new(cuda_qwen2::CudaQwen2::new(m, cfg, kv_cap)?),
+                "qwen2" | "qwen3" | "llama" => Box::new(cuda_qwen2::CudaQwen2::new(m, cfg, kv_cap)?),
+                other => return Err(unsupported(other)),
             }
         }
     })
