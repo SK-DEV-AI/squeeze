@@ -286,7 +286,7 @@ Definition of done for the base engine. Gemma4 (next family candidate) starts on
 - [ ] GDN scan fast variants decision (modes 1/2/4: +36–45% CPU prefill but flip greedy tokens — accept divergence or keep bit-exact mode 3 only)
 - [ ] SqrtSoftplus logf device port (only if a sqrt-softplus checkpoint is adopted; otherwise stays trigger-deferred)
 - [ ] try_capture_graph dedup (cosmetic refactor follow-up)
-- [ ] inspect support column (minor)
+- [x] inspect support column DONE 2026-12-27 (shared TypeSupport table from dispatch arms; additive section + UNSUPPORTED warning; all 7 on-disk files fully supported)
 - [ ] Polish pass: full test suite + all-arch CPU≡CUDA greedy sweep on real files, bench harness refresh, README/CODEMAP factual refresh, remove env-gated dead prototypes or keep-with-reason documented
 - [ ] User-side: suspend/resume unlock test + reboot (toggle module activation already built+embedded)
 
