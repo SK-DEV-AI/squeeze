@@ -285,7 +285,7 @@ Definition of done for the base engine. Gemma4 (next family candidate) starts on
 - [ ] MTP: graph-captured draft steps measured (enable decision); transparency DECIDED 2026-12-27: near-tie divergence vs nospec accepted in principle WHEN MTP is ever enabled (industry-normal, llama.cpp same) — MTP stays default-off until it is actually faster, so moot today
 - [x] GDN scan fast variants DECIDED 2026-12-27 (user-delegated): keep bit-exact mode 3 as only default; fast modes stay env-selectable research options (`SQUEEZE_GDN_VEC=1/2/4`) — exactness is the engine's core promise
 - [ ] SqrtSoftplus logf device port (only if a sqrt-softplus checkpoint is adopted; otherwise stays trigger-deferred)
-- [ ] try_capture_graph dedup (cosmetic refactor follow-up)
+- [x] try_capture_graph dedup DONE 2026-12-27 (one shared helper in cuda_common; ~20-line take-out/put-back wrappers remain ×3 by borrow necessity; greedy byte-identical incl. capture+replay)
 - [x] inspect support column DONE 2026-12-27 (shared TypeSupport table from dispatch arms; additive section + UNSUPPORTED warning; all 7 on-disk files fully supported)
 - [ ] Polish pass: full test suite + all-arch CPU≡CUDA greedy sweep on real files, bench harness refresh, README/CODEMAP factual refresh, remove env-gated dead prototypes or keep-with-reason documented
 - [ ] User-side: suspend/resume unlock test + reboot (toggle module activation already built+embedded)
