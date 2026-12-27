@@ -97,6 +97,9 @@ pub struct CudaQwen3Moe {
     moe_parity: bool,       // SQUEEZE_MOE_PARITY=1: compare device vs host route per layer
     logits: CudaSlice<f32>,
     kv_k_codes: CudaSlice<i8>, kv_k_scales: CudaSlice<f32>,
+    // Split-KV decode scratch (long-context eager path, mirrors
+    // CudaQwen2): [heads][16 splits][hd] partials + m/l.
+    part_acc: CudaSlice<f32>, part_m: CudaSlice<f32>, part_l: CudaSlice<f32>,
     kv_v_codes: CudaSlice<i8>, kv_v_scales: CudaSlice<f32>,
 }
 
@@ -148,7 +151,7 @@ impl CudaQwen3Moe {
             "gemv_kernel", "copy_dequant_kernel", "rmsnorm_kernel", "add_bias_kernel",
             "add_inplace_kernel", "silu_mul_kernel", "copy_f32_kernel", "rope_kernel",
             "attn_kernel_q8", "attn_batched_kernel_q8", "attn_fa2_kernel_q8_128", "attn_fa2_kernel_q8_256",
-            "attn_kernel_q8s128", "quantize_q8_batched_kernel", "quantize_q8_kernel",
+            "attn_kernel_q8s128", "attn_split_kernel_q8_128", "attn_split_kernel_q8_256", "attn_split_combine_kernel", "quantize_q8_batched_kernel", "quantize_q8_kernel",
             "gemv_int8_kernel", "gemv_q6k_int8_kernel", "gemv_q4k_int8_kernel",
             "rmsnorm_batched_kernel", "gemm_tiled_kernel", "gemm_mma_kernel", "gemm_mma_128x64",
             "gemm_mma_64x128", "gemm_mma_128x128", "add_bias_batched_kernel", "qknorm_kernel",
@@ -313,6 +316,9 @@ impl CudaQwen3Moe {
             dev_router_eager: std::env::var("SQUEEZE_MOE_DEVROUTER").map(|v| v != "0" && !v.is_empty()).unwrap_or(false),
             moe_parity: std::env::var("SQUEEZE_MOE_PARITY").map(|v| v != "0" && !v.is_empty()).unwrap_or(false),
             logits: alloc(vocab)?,
+            part_acc: alloc(q_dim * 16)?,
+            part_m: alloc(q_dim / hd_n.max(1) * 16)?,
+            part_l: alloc(q_dim / hd_n.max(1) * 16)?,
             kv_k_codes: alloc_stream.alloc_zeros::<i8>(nl * kv_cap * kv_dim).map_err(|e| e.to_string())?,
             kv_k_scales: alloc(nl * kv_cap * (kv_dim / 32))?,
             kv_v_codes: alloc_stream.alloc_zeros::<i8>(nl * kv_cap * kv_dim).map_err(|e| e.to_string())?,
@@ -750,7 +756,15 @@ impl CudaQwen3Moe {
 
     pub fn forward_token(&mut self, token_id: u32, pos: usize) -> Res<Vec<f32>> {
         if pos >= self.kv_cap { return Err("kv cap exceeded".into()); }
-        if self.graphs_enabled {
+        // Long-context decode uses the split-KV eager path (graphs
+        // bypassed, CudaQwen2 pattern). Eager launch takes host
+        // token/pos directly and never reads dev_state, so crossing
+        // into split mid-session cannot desync the device router;
+        // the host-router eager path selects identically to the
+        // device router (bitwise since the expf port).
+        let split_active = pos >= 4096 && matches!(self.cfg.head_dim(), 128 | 256)
+            && std::env::var_os("SQUEEZE_NO_SPLITKV").is_none();
+        if self.graphs_enabled && !split_active {
             if self.graph.0.is_some() {
                 crate::arch::cuda_common::update_dev_state(&self.common.stream, &mut self.dev_state, token_id, pos)?;
                 let g = self.graph.0.as_ref().unwrap();
@@ -875,7 +889,23 @@ impl CudaQwen3Moe {
                 let vs = self.kv_v_scales.slice(soff..soff + self.kv_cap * (kv_dim / 32));
                 let swin = self.cfg.layer_window(li).map(|w| w as i32).unwrap_or(0);
                 let softcap0 = 0.0f32;
-                if graph_mode {
+                let use_split = !graph_mode && pos >= 4096 && (hd == 128 || hd == 256)
+                    && std::env::var_os("SQUEEZE_NO_SPLITKV").is_none();
+                if use_split {
+                    let start0 = match self.cfg.layer_window(li) {
+                        Some(w) => (pos + 1).saturating_sub(w as usize),
+                        None => 0,
+                    } as i32;
+                    let visible = pos as i32 - start0 + 1;
+                    let splits = ((visible + 1023) / 1024).clamp(1, 16);
+                    let pname = if hd == 128 { "attn_split_kernel_q8_128" } else { "attn_split_kernel_q8_256" };
+                    let (pos_i2, splits_i) = (pos as i32, splits);
+                    crate::launch!(self.common, pname, (heads as u32 * splits as u32, 1, 1), 128, 0,
+                            [&self.q, &kk, &ks, &vv, &vs, &mut self.part_acc, &mut self.part_m, &mut self.part_l,
+                             &pos_i2, &start0, &splits_i, &hd_i, &group, &kvd_i, &scale, &swin, &softcap0]);
+                    crate::launch!(self.common, "attn_split_combine_kernel", (heads as u32, 1, 1), 128, 0,
+                            [&self.part_acc, &self.part_m, &self.part_l, &mut self.attn, &hd_i, &splits_i]);
+                } else if graph_mode {
                     let pos_view = self.dev_state.slice(1..2);
                     let aname = if hd == 128 { "attn_kernel_q8s128_graph" } else { "attn_kernel_q8_graph" };
                     crate::launch!(self.common, aname, (heads as u32, 1, 1), 128, 0,

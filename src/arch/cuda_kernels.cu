@@ -849,7 +849,10 @@ extern "C" __global__ void attn_split_kernel_q8_256(const float* __restrict__ q,
     (void)swa_window;
 }
 
-// Merge split partials: out = sum_s exp(m_s - M) * l_s * acc_s / sum_s exp(m_s - M) * l_s.
+// Merge split partials: out = sum_s exp(m_s - M) * acc_s / sum_s exp(m_s - M) * l_s.
+// (acc_s is already the exp(score-m_s)-weighted V sum; l_s belongs
+// only in the denominator — the pre-2026-12-27 version folded l_s
+// into the numerator weights too, corrupting every split>1 result.)
 extern "C" __global__ void attn_split_combine_kernel(const float* __restrict__ part_acc,
                                                      const float* __restrict__ part_m,
                                                      const float* __restrict__ part_l,
@@ -865,9 +868,9 @@ extern "C" __global__ void attn_split_combine_kernel(const float* __restrict__ p
         float denom = 0.0f;
         for (int s = 0; s < splits; ++s) {
             float ms = part_m[head * splits + s];
-            float w = (ms <= -1e29f || M <= -1e29f) ? 0.0f : expf(ms - M) * part_l[head * splits + s];
-            coefs[s] = w;
-            denom += w;
+            float ew = (ms <= -1e29f || M <= -1e29f) ? 0.0f : expf(ms - M);
+            coefs[s] = ew;
+            denom += ew * part_l[head * splits + s];
         }
         denom_s = denom;
     }
