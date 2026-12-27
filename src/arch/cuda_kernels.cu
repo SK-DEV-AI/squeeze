@@ -638,6 +638,183 @@ extern "C" __global__ void attn_fa2_kernel_q8_256(const float* __restrict__ q, c
     attn_fa2_impl<256>(q, kc, ks, vc, vs, out, pos0, t_count, group, kv_dim, scale, softcap, swa_window, qstride);
 }
 
+// Query-block variants (QB=32/48, KT=128 fixed): identical per-query
+// accumulation/rescale order to attn_fa2_impl (same KV tile size and
+// online-softmax sequence per row), only more queries share each staged
+// KV tile. Shared: scores[QB][128] + tile[128][HD+4] + sct — QB32/hd128
+// fits (~35KB); hd256 QB32 would exceed the 48KB static limit (33KB tile
+// + 16KB scores), so QB variants are hd128-only for now.
+template <int HD, int QB, bool BF16OUT = false>
+__device__ __forceinline__ void attn_fa2_qb_impl(
+        const float* __restrict__ q, const int8_t* __restrict__ kc, const float* __restrict__ ks,
+        const int8_t* __restrict__ vc, const float* __restrict__ vs, float* __restrict__ out,
+        int pos0, int t_count, int group, int kv_dim, float scale, float softcap,
+        int swa_window, int qstride) {
+    const int DPTH = HD / 32;
+    const int QPW = QB / 4;
+    __shared__ uint8_t tile[128][HD + 4];
+    __shared__ float sct[128][HD / 32];
+    __shared__ float scores[QB][128];
+    int tid = threadIdx.x;
+    int warp = tid / 32, lane = tid % 32;
+    int head = blockIdx.x;
+    int t0 = blockIdx.y * QB;
+    int kvh = (head / group) * HD;
+    int nps = kv_dim / 32;
+    int pos_max = pos0 + min(t_count, t0 + QB) - 1;
+    if (pos_max < pos0 + t0) return;
+    int start0 = 0;
+    if (swa_window > 0) {
+        int s = pos0 + t0 - swa_window + 1;
+        start0 = s > 0 ? s : 0;
+    }
+    float qcache[QPW][DPTH];
+    float acc[QPW][DPTH];
+    float m_st[QPW], l_st[QPW];
+    #pragma unroll
+    for (int qi = 0; qi < QPW; ++qi) {
+        int gt = t0 + warp + 4 * qi;
+        const float* qr = q + (size_t)gt * qstride + head * HD + lane * DPTH;
+        #pragma unroll
+        for (int d = 0; d < DPTH; ++d) qcache[qi][d] = (gt < t_count) ? qr[d] : 0.0f;
+        #pragma unroll
+        for (int d = 0; d < DPTH; ++d) acc[qi][d] = 0.0f;
+        m_st[qi] = -1e30f;
+        l_st[qi] = 0.0f;
+    }
+    for (int base = start0; base <= pos_max; base += 128) {
+        for (int idx = tid; idx < 128 * HD; idx += 128) {
+            int tl = idx / HD, j = idx % HD;
+            int tt = base + tl;
+            tile[tl][j] = (tt <= pos_max) ? (uint8_t)kc[(size_t)tt * kv_dim + kvh + j] : 0;
+        }
+        for (int idx = tid; idx < 128 * (HD / 32); idx += 128) {
+            int tl = idx / (HD / 32), c = idx % (HD / 32);
+            int tt = base + tl;
+            sct[tl][c] = (tt <= pos_max) ? ks[(size_t)tt * nps + kvh / 32 + c] : 0.0f;
+        }
+        __syncthreads();
+        #pragma unroll
+        for (int qi = 0; qi < QPW; ++qi) {
+            int gt = t0 + warp + 4 * qi;
+            if (gt >= t_count) continue;
+            int pos_q = pos0 + gt;
+            int start_q = (swa_window > 0 && pos_q - swa_window + 1 > 0) ? pos_q - swa_window + 1 : 0;
+            float tile_max = -1e30f;
+            for (int kt = 0; kt < 128; ++kt) {
+                int tt = base + kt;
+                float s = 0.0f;
+                if (tt <= pos_q && tt >= start_q) {
+                    #pragma unroll
+                    for (int d = 0; d < DPTH; ++d) {
+                        int loc = lane * DPTH + d;
+                        s += qcache[qi][d] * (float)(int8_t)tile[kt][loc] * sct[kt][loc / 32];
+                    }
+                    for (int o = 16; o > 0; o >>= 1) s += __shfl_down_sync(0xffffffffu, s, o);
+                    s = __shfl_sync(0xffffffffu, s, 0);
+                    float ss = s * scale;
+                    if (softcap > 0.0f) ss = softcap * tanhf(ss / softcap);
+                    if (lane == 0) {
+                        scores[warp * QPW + qi][kt] = ss;
+                        if (ss > tile_max) tile_max = ss;
+                    }
+                } else if (lane == 0) {
+                    scores[warp * QPW + qi][kt] = -1e30f;
+                }
+            }
+            float tmax = __shfl_sync(0xffffffffu, tile_max, 0);
+            float newm = fmaxf(m_st[qi], tmax);
+            if (newm > -1e29f) {
+                float alpha = (m_st[qi] <= -1e29f) ? 0.0f : expf(m_st[qi] - newm);
+                #pragma unroll
+                for (int d = 0; d < DPTH; ++d) acc[qi][d] *= alpha;
+                l_st[qi] *= alpha;
+                m_st[qi] = newm;
+                float psum = 0.0f;
+                for (int idx = lane; idx < 128; idx += 32) {
+                    float p = expf(scores[warp * QPW + qi][idx] - newm);
+                    scores[warp * QPW + qi][idx] = p;
+                    psum += p;
+                }
+                for (int o = 16; o > 0; o >>= 1) psum += __shfl_down_sync(0xffffffffu, psum, o);
+                l_st[qi] += __shfl_sync(0xffffffffu, psum, 0);
+            }
+        }
+        __syncthreads();
+        for (int idx = tid; idx < 128 * HD; idx += 128) {
+            int tl = idx / HD, j = idx % HD;
+            int tt = base + tl;
+            tile[tl][j] = (tt <= pos_max) ? (uint8_t)vc[(size_t)tt * kv_dim + kvh + j] : 0;
+        }
+        for (int idx = tid; idx < 128 * (HD / 32); idx += 128) {
+            int tl = idx / (HD / 32), c = idx % (HD / 32);
+            int tt = base + tl;
+            sct[tl][c] = (tt <= pos_max) ? vs[(size_t)tt * nps + kvh / 32 + c] : 0.0f;
+        }
+        __syncthreads();
+        #pragma unroll
+        for (int qi = 0; qi < QPW; ++qi) {
+            int gt = t0 + warp + 4 * qi;
+            if (gt >= t_count) continue;
+            for (int kt = 0; kt < 128; ++kt) {
+                float p = scores[warp * QPW + qi][kt];
+                if (p == 0.0f) continue;
+                #pragma unroll
+                for (int d = 0; d < DPTH; ++d) {
+                    int loc = lane * DPTH + d;
+                    acc[qi][d] += p * (float)(int8_t)tile[kt][loc] * sct[kt][loc / 32];
+                }
+            }
+        }
+        __syncthreads();
+    }
+    #pragma unroll
+    for (int qi = 0; qi < QPW; ++qi) {
+        int gt = t0 + warp + 4 * qi;
+        if (gt >= t_count) continue;
+        float inv = (l_st[qi] > 0.0f) ? 1.0f / l_st[qi] : 0.0f;
+        if (BF16OUT) {
+            uint16_t* out16 = (uint16_t*)out;
+            uint32_t* orow2 = (uint32_t*)(out16 + (size_t)gt * qstride + head * HD + lane * DPTH);
+            #pragma unroll
+            for (int d = 0; d < DPTH; d += 2) orow2[d / 2] = pack_bf16_pair(acc[qi][d] * inv, acc[qi][d + 1] * inv);
+        } else {
+            float* orow = out + (size_t)gt * qstride + head * HD + lane * DPTH;
+            #pragma unroll
+            for (int d = 0; d < DPTH; ++d) orow[d] = acc[qi][d] * inv;
+        }
+    }
+}
+
+extern "C" __global__ void attn_fa2_qb32_kernel_q8_128(const float* __restrict__ q, const int8_t* __restrict__ kc,
+                                                       const float* __restrict__ ks, const int8_t* __restrict__ vc,
+                                                       const float* __restrict__ vs, float* __restrict__ out,
+                                                       int pos0, int t_count, int group, int kv_dim,
+                                                       float scale, float softcap, int swa_window, int qstride) {
+    attn_fa2_qb_impl<128, 32>(q, kc, ks, vc, vs, out, pos0, t_count, group, kv_dim, scale, softcap, swa_window, qstride);
+}
+extern "C" __global__ void attn_fa2_qb48_kernel_q8_128(const float* __restrict__ q, const int8_t* __restrict__ kc,
+                                                       const float* __restrict__ ks, const int8_t* __restrict__ vc,
+                                                       const float* __restrict__ vs, float* __restrict__ out,
+                                                       int pos0, int t_count, int group, int kv_dim,
+                                                       float scale, float softcap, int swa_window, int qstride) {
+    attn_fa2_qb_impl<128, 48>(q, kc, ks, vc, vs, out, pos0, t_count, group, kv_dim, scale, softcap, swa_window, qstride);
+}
+extern "C" __global__ void attn_fa2_qb32_bf16_kernel_q8_128(const float* __restrict__ q, const int8_t* __restrict__ kc,
+                                                            const float* __restrict__ ks, const int8_t* __restrict__ vc,
+                                                            const float* __restrict__ vs, uint16_t* __restrict__ out,
+                                                            int pos0, int t_count, int group, int kv_dim,
+                                                            float scale, float softcap, int swa_window, int qstride) {
+    attn_fa2_qb_impl<128, 32, true>(q, kc, ks, vc, vs, (float*)out, pos0, t_count, group, kv_dim, scale, softcap, swa_window, qstride);
+}
+extern "C" __global__ void attn_fa2_qb48_bf16_kernel_q8_128(const float* __restrict__ q, const int8_t* __restrict__ kc,
+                                                            const float* __restrict__ ks, const int8_t* __restrict__ vc,
+                                                            const float* __restrict__ vs, uint16_t* __restrict__ out,
+                                                            int pos0, int t_count, int group, int kv_dim,
+                                                            float scale, float softcap, int swa_window, int qstride) {
+    attn_fa2_qb_impl<128, 48, true>(q, kc, ks, vc, vs, (float*)out, pos0, t_count, group, kv_dim, scale, softcap, swa_window, qstride);
+}
+
 // ---- Staged (shared-memory tiled) Q8_0 KV attention, head_dim templated ----
 // Cooperative coalesced loads of K/V tiles into shared, then scores/accumulate
 // from shared. Fixes the uncoalesced strided reads of the direct kernels at
