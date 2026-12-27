@@ -187,6 +187,12 @@ pub struct CudaCommon {
     /// env-selected for cuda_qwen2 (`bf16x_tile_from_env`), the fixed
     /// shipped 64x128 tile for archs that only load that kernel.
     pub bf16x_tile: (&'static str, u32, u32),
+    /// Per-arch bf16act opt-out (default true): set false at construction
+    /// for archs that deliberately never adopted the bf16-activation path
+    /// (cuda_qwen3moe measured 1.002x and kept the classic MMA dispatch —
+    /// STATUS debt ledger). `gemm_batched` then behaves exactly as the
+    /// pre-common per-arch copy did.
+    pub bf16act: bool,
 }
 
 impl CudaCommon {
@@ -205,6 +211,7 @@ impl CudaCommon {
         Ok(CudaCommon {
             stream, _module: module, fns, tensors_dev, ty_cache,
             act_codes, act_scales, act_bf16, act_bf16_cap: 0, eps, bf16x_tile,
+            bf16act: true,
         })
     }
 
@@ -219,14 +226,28 @@ impl CudaCommon {
     pub fn gemv(&self, ti: usize, x: &CudaSlice<f32>, y: &CudaSlice<f32>, rows: usize, cols: usize)
         -> Res<()>
     {
-        let ty = self.ty_of(ti) as i32;
-        let row_bytes = self.row_bytes(ti, cols) as i32;
+        let w = &self.tensors_dev[ti];
+        self.gemv_slice(w, 0..w.len(), self.ty_of(ti), x, y, rows, cols)
+    }
+
+    /// GEMV over a byte-range view into an uploaded tensor (e.g. one
+    /// expert's slice of a stacked expert tensor — qwen3moe) instead of a
+    /// whole tensor. Same type dispatch, same kernels, same launch order
+    /// as `gemv` — only the weight pointer differs (a view, never a copy).
+    pub fn gemv_slice(&self, w_full: &CudaSlice<u8>, byte_range: std::ops::Range<usize>, ty: u32,
+                      x: &CudaSlice<f32>, y: &CudaSlice<f32>,
+                      rows: usize, cols: usize) -> Res<()>
+    {
+        let w = w_full.slice(byte_range);
+        let ty = ty as i32;
+        let (per, bb, _) = crate::gguf::type_block(ty as u32).unwrap();
+        let row_bytes = (cols / per as usize * bb as usize) as i32;
         let (rows_i, cols_i) = (rows as i32, cols as i32);
         if ty == 14 && cols % 256 == 0 && cols <= 8192 {
             crate::launch!(self, "quantize_q8_kernel", ((cols / 32) as u32, 1, 1), 32, 0,
                     [x, &self.act_codes, &self.act_scales, &cols_i]);
             crate::launch!(self, "gemv_q6k_int8_kernel", (rows as u32, 1, 1), 32, 0,
-                    [&self.tensors_dev[ti], &self.act_codes, &self.act_scales, y,
+                    [&w, &self.act_codes, &self.act_scales, y,
                      &rows_i, &cols_i, &row_bytes]);
             return Ok(());
         }
@@ -234,7 +255,7 @@ impl CudaCommon {
             crate::launch!(self, "quantize_q8_kernel", ((cols / 32) as u32, 1, 1), 32, 0,
                     [x, &self.act_codes, &self.act_scales, &cols_i]);
             crate::launch!(self, "gemv_int8_kernel", (rows as u32, 1, 1), 32, 0,
-                    [&self.tensors_dev[ti], &self.act_codes, &self.act_scales, y,
+                    [&w, &self.act_codes, &self.act_scales, y,
                      &rows_i, &cols_i, &ty, &row_bytes]);
             return Ok(());
         }
@@ -242,12 +263,12 @@ impl CudaCommon {
             crate::launch!(self, "quantize_q8_kernel", ((cols / 32) as u32, 1, 1), 32, 0,
                     [x, &self.act_codes, &self.act_scales, &cols_i]);
             crate::launch!(self, "gemv_q4k_int8_kernel", (rows as u32, 1, 1), 32, 0,
-                    [&self.tensors_dev[ti], &self.act_codes, &self.act_scales, y,
+                    [&w, &self.act_codes, &self.act_scales, y,
                      &rows_i, &cols_i, &row_bytes]);
             return Ok(());
         }
         crate::launch!(self, "gemv_kernel", (rows as u32, 1, 1), BLOCK, 0,
-                [&self.tensors_dev[ti], x, y, &rows_i, &cols_i, &ty, &row_bytes]);
+                [&w, x, y, &rows_i, &cols_i, &ty, &row_bytes]);
         Ok(())
     }
 
@@ -306,7 +327,7 @@ impl CudaCommon {
             // (same bf16 rounding, same weight staging). Remaining f32
             // inputs reaching here are ones no producer fusion covers
             // (lm head on the all-logits path, GDN gated-norm out, ...).
-            if bf16act_enabled() {
+            if self.bf16act && bf16act_enabled() {
                 let n = t_count * cols;
                 if n > self.act_bf16_cap {
                     self.stream.synchronize().map_err(|e| e.to_string())?;

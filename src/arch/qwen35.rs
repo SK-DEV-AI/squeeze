@@ -16,8 +16,8 @@
 //! prompt length. The scan is sequential in v1 (see debt notes in commit).
 
 use crate::arch::qwen2::{do_add_bias, do_matmat, do_matvec, do_rmsnorm, kv_accum, kv_dot, qk_norm_inplace, softmax};
-use crate::config::{ArchConfig, GdnCfg, HybridLayerTensors, LayerKind};
-use crate::gguf::{Model, TensorInfo};
+use crate::config::{ArchConfig, HybridLayerTensors};
+use crate::gguf::Model;
 use crate::quant;
 
 type Res<T> = Result<T, String>;
@@ -506,41 +506,18 @@ pub fn rope_partial_rotate(v: &mut [f32], heads: usize, stride: usize, n_rot: us
     }
 }
 
-fn dims_of(m: &Model, ti: usize) -> (usize, usize) {
-    let t: &TensorInfo = &m.tensors()[ti];
-    (t.dims[0] as usize, if t.n_dims > 1 { t.dims[1] as usize } else { 1 })
-}
-
-fn expect_rows(m: &Model, ti: usize, what: &str, rows: usize) -> Res<()> {
-    let (_, r) = dims_of(m, ti);
-    if r != rows {
-        return Err(format!("{what}: expected {rows} rows, tensor {} has {r}", m.tensors()[ti].name));
-    }
-    Ok(())
-}
-
 impl<'m> Qwen35<'m> {
     pub fn new(m: &'m Model, cfg: ArchConfig, kv_cap: usize) -> Res<Self> {
         if cfg.arch != "qwen35" {
             return Err(format!("qwen35 module: unsupported arch {}", cfg.arch));
         }
-        let g: GdnCfg = cfg.gdn.ok_or("qwen35: missing ssm geometry metadata")?;
-        let (hk, hv) = (g.n_group as usize, g.dt_rank as usize);
-        let dk = g.d_state as usize;
-        if hk == 0 || hv == 0 || dk == 0 || g.d_conv < 2 {
-            return Err(format!("qwen35: degenerate ssm geometry {g:?}"));
-        }
-        // dv from inner_size = Hv·dv; v1 asserts dk == dv (llama does too).
-        if g.d_inner as usize % hv != 0 {
-            return Err(format!("qwen35: ssm.inner_size {} not divisible by time_step_rank {hv}", g.d_inner));
-        }
-        let dv = g.d_inner as usize / hv;
-        if dv != dk {
-            return Err(format!("qwen35: dk ({dk}) != dv ({dv}); v1 supports dk == dv only"));
-        }
-        let (key_dim, value_dim) = (hk * dk, hv * dv);
-        let conv_dim = 2 * key_dim + value_dim;
-        let d_conv = g.d_conv as usize;
+        // GDN geometry via the shared config.rs contract (identical
+        // checks/messages to the CUDA module; dk == dv asserted there).
+        let geom = crate::config::gdn_geometry(&cfg)?;
+        let (hk, hv, dk, dv) = (geom.hk, geom.hv, geom.dk, geom.dv);
+        let (key_dim, value_dim) = (geom.key_dim, geom.value_dim);
+        let conv_dim = geom.conv_dim;
+        let d_conv = geom.d_conv;
         let idx = |name: &str| -> Res<usize> {
             m.tensors().iter().position(|t| t.name == name).ok_or_else(|| format!("missing tensor {name}"))
         };
@@ -553,132 +530,52 @@ impl<'m> Qwen35<'m> {
         let embd = cfg.embedding_length as usize;
         let ff = cfg.feed_forward_length as usize;
         let hd = cfg.head_dim() as usize;
-        let kv_dim = (cfg.head_count_kv * hd as u64) as usize;
-        if kv_dim % 32 != 0 {
-            return Err(format!("qwen35: kv_dim {kv_dim} not a multiple of 32 (Q8 KV)"));
-        }
-        let n_rot = match cfg.rope_dim_count {
-            Some(v) => v as usize,
-            None => {
-                eprintln!("squeeze: qwen35 rope.dimension_count missing; defaulting to head_dim/4 (HF qwen35 partial_rotary_factor=0.25)");
-                hd / 4
-            }
-        };
-        if n_rot == 0 || n_rot % 2 != 0 || n_rot > hd {
-            return Err(format!("qwen35: rope dimension_count {n_rot} invalid for head_dim {hd}"));
-        }
-        // Validate dims + collect slots.
-        let mut kv_slot_of_layer = Vec::with_capacity(layers.len());
-        let mut gdn_slot_of_layer = Vec::with_capacity(layers.len());
-        let mut n_full = 0usize;
-        let mut n_gdn = 0usize;
-        let mut gdn_small: Vec<GdnSmall> = Vec::new();
-        for (li, l) in layers.iter().enumerate() {
-            match cfg.layer_kind(li) {
-                LayerKind::Gdn => {
-                    let gt = l.gdn.expect("resolver sets gdn for Gdn layers");
-                    if let Some(ti) = gt.qkvz {
-                        expect_rows(m, ti, "attn_qkv_gate", 2 * key_dim + 2 * value_dim)?;
-                    } else {
-                        expect_rows(m, gt.qkv.unwrap(), "attn_qkv", conv_dim)?;
-                        expect_rows(m, gt.gate_z.unwrap(), "attn_gate", value_dim)?;
+        let _ = hd;
+        // Tensor-shape validation + slot assignment via the shared
+        // config.rs contract (identical checks/messages/order to the CUDA
+        // module): kv_dim%32, rope width, per-layer row/dim/type checks,
+        // MTP block checks.
+        let validated = crate::config::validate_qwen35_tensors(m, &cfg, &layers, &mtp, vocab, &geom)?;
+        let kv_dim = validated.kv_dim;
+        let q_dim = validated.q_dim;
+        let n_rot = validated.n_rot;
+        let kv_slot_of_layer = validated.kv_slot_of_layer;
+        let gdn_slot_of_layer = validated.gdn_slot_of_layer;
+        let n_full = validated.n_full;
+        let n_gdn = validated.n_gdn;
+        // Preload per-GDN-slot small weights (backend-specific: stays here).
+        let mut gdn_small: Vec<GdnSmall> = Vec::with_capacity(n_gdn);
+        for l in layers.iter() {
+            if let Some(gt) = l.gdn {
+                // Preload small weights (F32/F16/BF16 only: block-quant
+                // types cannot hold 4-wide conv rows or Hv-vectors).
+                let load1d = |ti: usize, n: usize, what: &str| -> Res<Vec<f32>> {
+                    let t = &m.tensors()[ti];
+                    if !matches!(t.ty, 0 | 1 | 30) {
+                        return Err(format!("{what} {}: type {} not supported (expected f32/f16/bf16)", t.name, t.type_name()));
                     }
-                    if let Some(ti) = gt.beta_alpha {
-                        expect_rows(m, ti, "ssm_beta_alpha", 2 * hv)?;
-                    } else {
-                        expect_rows(m, gt.beta.unwrap(), "ssm_beta", hv)?;
-                        expect_rows(m, gt.alpha.unwrap(), "ssm_alpha", hv)?;
-                    }
-                    let (cc, cr) = dims_of(m, gt.conv1d);
-                    if cc != d_conv || cr != conv_dim {
-                        return Err(format!("ssm_conv1d blk.{li}: expected dims [{d_conv}, {conv_dim}], got [{cc}, {cr}]"));
-                    }
-                    let (oc, orr) = dims_of(m, gt.out);
-                    if oc != value_dim || orr != embd {
-                        return Err(format!("ssm_out blk.{li}: expected dims [{value_dim}, {embd}], got [{oc}, {orr}]"));
-                    }
-                    // Preload small weights (F32/F16/BF16 only: block-quant
-                    // types cannot hold 4-wide conv rows or Hv-vectors).
-                    let load1d = |ti: usize, n: usize, what: &str| -> Res<Vec<f32>> {
-                        let t = &m.tensors()[ti];
-                        if !matches!(t.ty, 0 | 1 | 30) {
-                            return Err(format!("{what} {}: type {} not supported (expected f32/f16/bf16)", t.name, t.type_name()));
-                        }
-                        let mut v = vec![0f32; n];
-                        quant::dequant_row(t.ty, m.tensor_bytes(t), &mut v)
-                            .map_err(|e| format!("{what} {}: {e}", t.name))?;
-                        Ok(v)
-                    };
-                    let a = load1d(gt.a, hv, "ssm_a")?;
-                    let dt = load1d(gt.dt_bias, hv, "ssm_dt")?;
-                    let norm = load1d(gt.norm, dv, "ssm_norm")?;
-                    let ct = &m.tensors()[gt.conv1d];
-                    if !matches!(ct.ty, 0 | 1 | 30) {
-                        return Err(format!("ssm_conv1d {}: type {} not supported (expected f32/f16/bf16)", ct.name, ct.type_name()));
-                    }
-                    let mut conv = vec![0f32; conv_dim * d_conv];
-                    let crow_bytes = ct.size_bytes as usize / conv_dim;
-                    for c in 0..conv_dim {
-                        let row = &m.tensor_bytes(ct)[c * crow_bytes..(c + 1) * crow_bytes];
-                        quant::dequant_row(ct.ty, row, &mut conv[c * d_conv..(c + 1) * d_conv])
-                            .map_err(|e| format!("ssm_conv1d {}: {e}", ct.name))?;
-                    }
-                    gdn_small.push(GdnSmall { a, dt, norm, conv });
-                    gdn_slot_of_layer.push(Some(n_gdn));
-                    kv_slot_of_layer.push(None);
-                    n_gdn += 1;
+                    let mut v = vec![0f32; n];
+                    quant::dequant_row(t.ty, m.tensor_bytes(t), &mut v)
+                        .map_err(|e| format!("{what} {}: {e}", t.name))?;
+                    Ok(v)
+                };
+                let a = load1d(gt.a, hv, "ssm_a")?;
+                let dt = load1d(gt.dt_bias, hv, "ssm_dt")?;
+                let norm = load1d(gt.norm, dv, "ssm_norm")?;
+                let ct = &m.tensors()[gt.conv1d];
+                if !matches!(ct.ty, 0 | 1 | 30) {
+                    return Err(format!("ssm_conv1d {}: type {} not supported (expected f32/f16/bf16)", ct.name, ct.type_name()));
                 }
-                _ => {
-                    let f = l.full.expect("resolver sets full for Full layers");
-                    expect_rows(m, f.attn_q, "attn_q", 2 * cfg.head_count as usize * hd)?;
-                    expect_rows(m, f.attn_k, "attn_k", kv_dim)?;
-                    expect_rows(m, f.attn_v, "attn_v", kv_dim)?;
-                    let (oc, _) = dims_of(m, f.attn_out);
-                    if oc != cfg.head_count as usize * hd {
-                        return Err(format!("attn_output blk.{li}: expected cols {}, got {oc}", cfg.head_count as usize * hd));
-                    }
-                    kv_slot_of_layer.push(Some(n_full));
-                    gdn_slot_of_layer.push(None);
-                    n_full += 1;
+                let mut conv = vec![0f32; conv_dim * d_conv];
+                let crow_bytes = ct.size_bytes as usize / conv_dim;
+                for c in 0..conv_dim {
+                    let row = &m.tensor_bytes(ct)[c * crow_bytes..(c + 1) * crow_bytes];
+                    quant::dequant_row(ct.ty, row, &mut conv[c * d_conv..(c + 1) * d_conv])
+                        .map_err(|e| format!("ssm_conv1d {}: {e}", ct.name))?;
                 }
+                gdn_small.push(GdnSmall { a, dt, norm, conv });
             }
         }
-        if let Some(mt) = &mtp {
-            let l = &mt.layer;
-            expect_rows(m, l.attn_q, "mtp attn_q", 2 * cfg.head_count as usize * hd)?;
-            expect_rows(m, l.attn_k, "mtp attn_k", kv_dim)?;
-            expect_rows(m, l.attn_v, "mtp attn_v", kv_dim)?;
-            let (oc, _) = dims_of(m, l.attn_out);
-            let qd = cfg.head_count as usize * hd;
-            if oc != qd {
-                return Err(format!("mtp attn_output: expected cols {qd}, got {oc}"));
-            }
-            let (ec, er) = dims_of(m, mt.eh_proj);
-            if ec != 2 * embd || er != embd {
-                return Err(format!("nextn.eh_proj: expected dims [{}, {embd}], got [{ec}, {er}]", 2 * embd));
-            }
-            for (ti, what) in [(mt.enorm, "nextn.enorm"), (mt.hnorm, "nextn.hnorm")] {
-                let (c1, _) = dims_of(m, ti);
-                if c1 != embd {
-                    return Err(format!("{what}: expected len {embd}, got {c1}"));
-                }
-            }
-            if let Some(ti) = mt.shared_head_norm {
-                let (c1, _) = dims_of(m, ti);
-                if c1 != embd {
-                    return Err(format!("nextn.shared_head_norm: expected len {embd}, got {c1}"));
-                }
-            }
-            for (oti, what) in [(mt.embed_tokens, "nextn.embed_tokens"), (mt.shared_head_head, "nextn.shared_head_head")] {
-                if let Some(ti) = oti {
-                    let (c1, r1) = dims_of(m, ti);
-                    if c1 != embd || r1 != vocab {
-                        return Err(format!("{what}: expected dims [{embd}, {vocab}], got [{c1}, {r1}]"));
-                    }
-                }
-            }
-        }
-        let q_dim = cfg.head_count as usize * hd;
         Ok(Qwen35 {
             m, cfg, layers, tok_embd, vocab,
             output_norm: idx("output_norm.weight")?,
