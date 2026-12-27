@@ -119,6 +119,16 @@ Re-entry order: **this file → STATUS.md (audit) → README.md (milestone log)*
 the specific source file(s) whole. Landscape/research: `../REPORT.md`,
 `../deep-opt-research/REPORT.md`, `../model-lab-digest.md`, `UNLOCKS-EVAL.md`.
 
+## Publishing (public snapshot repo)
+
+GitHub `SK-DEV-AI/squeeze` is a **single-commit snapshot** (user order
+2026-12-27: development history stays local/private). Local `main` upstream
+tracking is intentionally unset. To refresh the public repo:
+`git archive HEAD | tar -x -C /tmp/opencode/squeeze-public` (fresh dir) →
+`git init -b main` there → commit "squeeze — initial public snapshot" →
+`git push -f origin main`. Never plain `git push` from this repo (non-ff by
+design). README banner is first-person experimental/single-machine — keep it.
+
 ## Commands (exact)
 
 ```sh
