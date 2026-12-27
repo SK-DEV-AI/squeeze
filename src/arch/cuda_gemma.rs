@@ -161,46 +161,26 @@ impl CudaGemma {
     /// for this instance; the caller has already produced correct logits
     /// eagerly for the current token, so failure only costs future speed.
     fn try_capture_graph(&mut self, token_id: u32, pos: usize) {
-        use cudarc::driver::sys;
-        // dev_state values must be enqueued BEFORE capture begins: inside the
-        // graph they would be recorded as a memcpy from this stack array.
+        // The shared helper needs &mut graph/enabled while the capture
+        // closure mutably borrows self for the launch sequence — take the
+        // graph handle out, run, put it back (capture runs once per
+        // instance). dev_state is NOT swapped: captured kernels bake in
+        // its device pointer, so it must stay the real slice.
+        // dev_state values must be enqueued BEFORE capture begins: inside
+        // the graph they would be recorded as a memcpy from a stack array.
+        // (On the real slice — captured kernels bake in its pointer.)
         if crate::arch::cuda_common::update_dev_state(&self.common.stream, &mut self.dev_state, token_id, pos).is_err() {
             self.graphs_enabled = false;
             return;
         }
-        if let Err(e) = self.common.stream.begin_capture(sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL) {
-            eprintln!("squeeze: cuda graph begin_capture failed ({e}); continuing eager");
-            self.graphs_enabled = false;
-            return;
-        }
-        let launched = self.forward_token_launch(token_id, pos, true);
-        if let Err(e) = launched {
-            eprintln!("squeeze: cuda graph capture launch failed ({e}); continuing eager");
-            // Terminate the (invalidated) capture so the stream is usable again.
-            let _ = self.common.stream.end_capture(sys::CUgraphInstantiate_flags(0));
-            let _ = self.common.stream.synchronize();
-            self.graphs_enabled = false;
-            return;
-        }
-        match self.common.stream.end_capture(sys::CUgraphInstantiate_flags(0)) {
-            Ok(Some(g)) => {
-                if let Err(e) = g.upload() {
-                    eprintln!("squeeze: cuda graph upload failed ({e}); continuing eager");
-                    self.graphs_enabled = false;
-                    return;
-                }
-                self.graph.0 = Some(g);
-            }
-            Ok(None) => {
-                eprintln!("squeeze: cuda graph capture produced no graph; continuing eager");
-                self.graphs_enabled = false;
-            }
-            Err(e) => {
-                eprintln!("squeeze: cuda graph end_capture failed ({e}); continuing eager");
-                self.graphs_enabled = false;
-            }
-        }
+        let stream = self.common.stream.clone();
+        let mut graph = std::mem::replace(&mut self.graph, GraphHandle(None));
+        let mut enabled = self.graphs_enabled;
+        crate::arch::cuda_common::capture_graph(&stream, &mut graph, &mut enabled, || self.forward_token_launch(token_id, pos, true));
+        self.graph = graph;
+        self.graphs_enabled = enabled;
     }
+
 
     /// Logits dtoh + host-side final softcap (stays outside any graph, in
     /// every path: replay, warmup, and eager fallback alike).

@@ -139,6 +139,60 @@ pub fn update_dev_state(stream: &Arc<CudaStream>, dev_state: &mut CudaSlice<i32>
     stream.memcpy_htod(&vals[..], dev_state).map_err(|e| e.to_string())
 }
 
+/// Capture one decode step (graph-kernel launches only, no execution, no
+/// host syncs) into `graph`. Shared by cuda_qwen2/cuda_gemma/cuda_qwen35 —
+/// their capture bodies were textually identical except the launch call,
+/// now passed as `launch`. Any failure disables graphs permanently for
+/// this instance (`*graphs_enabled = false`); the caller has already
+/// produced correct logits eagerly for the current token, so failure only
+/// costs future speed. Log lines are the historical per-module strings,
+/// preserved verbatim.
+///
+/// The caller enqueues `update_dev_state` on its REAL dev_state slice
+/// before calling this: graph kernels capture that slice's device pointer
+/// at record time, so the slice must never be swapped out during capture
+/// (a taken-out dummy would be baked into the graph and replay would read
+/// stale zeros — verified by byte-identical spot checks).
+pub fn capture_graph(
+    stream: &Arc<CudaStream>,
+    graph: &mut GraphHandle,
+    graphs_enabled: &mut bool,
+    launch: impl FnOnce() -> Res<()>,
+) {
+    use cudarc::driver::sys;
+    if let Err(e) = stream.begin_capture(sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL) {
+        eprintln!("squeeze: cuda graph begin_capture failed ({e}); continuing eager");
+        *graphs_enabled = false;
+        return;
+    }
+    if let Err(e) = launch() {
+        eprintln!("squeeze: cuda graph capture launch failed ({e}); continuing eager");
+        // Terminate the (invalidated) capture so the stream is usable again.
+        let _ = stream.end_capture(sys::CUgraphInstantiate_flags(0));
+        let _ = stream.synchronize();
+        *graphs_enabled = false;
+        return;
+    }
+    match stream.end_capture(sys::CUgraphInstantiate_flags(0)) {
+        Ok(Some(g)) => {
+            if let Err(e) = g.upload() {
+                eprintln!("squeeze: cuda graph upload failed ({e}); continuing eager");
+                *graphs_enabled = false;
+                return;
+            }
+            graph.0 = Some(g);
+        }
+        Ok(None) => {
+            eprintln!("squeeze: cuda graph capture produced no graph; continuing eager");
+            *graphs_enabled = false;
+        }
+        Err(e) => {
+            eprintln!("squeeze: cuda graph end_capture failed ({e}); continuing eager");
+            *graphs_enabled = false;
+        }
+    }
+}
+
 /// bf16-activation cp.async GEMM path gate (single source of truth for
 /// producer fusion + GEMM dispatch): DEFAULT ON (measured 1.34x @541 /
 /// 1.15x @2161 prefill on qwen2, bitwise-identical MMA inputs);
