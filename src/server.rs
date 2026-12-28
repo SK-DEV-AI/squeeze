@@ -497,6 +497,11 @@ fn json_escape(s: &str) -> String { json::escape(s) }
 
 struct LoadedModel<'a> {
     model: Box<dyn Decoder + 'a>,
+    /// CPU embedding/reranker path, present only for GGUFs declaring a
+    /// pooling_type (qwen-family decoder embedding/reranker files).
+    /// Separate Qwen2 instance from `model` (own KV), so embedding calls
+    /// never disturb generation history/KV state.
+    embedder: Option<crate::arch::embed::Embedder<'a>>,
     /// Vision tower from SQUEEZE_MMPROJ (mmproj GGUF), if configured.
     vision: Option<Arc<crate::arch::multimodal::VisionTower<'static>>>,
     tok: Tokenizer<'a>,
@@ -745,6 +750,132 @@ fn finish_request(
     write_response(w, 200, "application/json", &body_json)
 }
 
+/// POST /v1/embeddings (OpenAI-compatible): {"model"?, "input": str|[str]
+/// |[int]|[int], "dimensions"?} -> {"object":"list","data":[{"object":
+/// "embedding","index":i,"embedding":[...]}],"model":...,"usage":{...}}.
+/// `dimensions` truncates + renormalises (MRL; Qwen3-Embedding supports it).
+fn handle_embeddings(
+    lm: &mut LoadedModel, canonical: &str, w: &mut impl Write, body: &Json,
+) -> Result<(), String> {
+    use crate::arch::embed::Pooling;
+    let emb = lm.embedder.as_mut()
+        .ok_or_else(|| format!("model {canonical} is not an embedding model (no qwen-family pooling_type GGUF)"))?;
+    if emb.pooling() == Pooling::Rank || emb.is_reranker() {
+        return Err(format!("model {canonical} is a reranker; use POST /v1/rerank"));
+    }
+    let input = body.get("input").ok_or("missing input")?;
+    // Token-id inputs bypass prepare_ids (already tokenised by the client).
+    let mut seqs: Vec<Vec<u32>> = Vec::new();
+    let mut prompt_tokens = 0usize;
+    match input {
+        Json::Str(s) => {
+            let ids = emb.prepare_ids(&mut lm.tok, s)?;
+            prompt_tokens += ids.len();
+            seqs.push(ids);
+        }
+        Json::Arr(a) if !a.is_empty() && a.iter().all(|v| v.as_str().is_some()) => {
+            for v in a {
+                let ids = emb.prepare_ids(&mut lm.tok, v.as_str().unwrap())?;
+                prompt_tokens += ids.len();
+                seqs.push(ids);
+            }
+        }
+        Json::Arr(a) if !a.is_empty() && a[0].as_u64().is_some() => {
+            let ids: Vec<u32> = a.iter().map(|v| v.as_u64().map(|n| n as u32).ok_or("bad token id in input")).collect::<Result<_, _>>()?;
+            prompt_tokens += ids.len();
+            seqs.push(ids);
+        }
+        Json::Arr(a) => {
+            for v in a {
+                let inner = v.as_arr().ok_or("input must be string, [string], [int] or [[int]]")?;
+                let ids: Vec<u32> = inner.iter().map(|x| x.as_u64().map(|n| n as u32).ok_or("bad token id in input")).collect::<Result<_, _>>()?;
+                prompt_tokens += ids.len();
+                seqs.push(ids);
+            }
+        }
+        _ => return Err("input must be string or array".into()),
+    }
+    if seqs.is_empty() { return Err("empty input".into()); }
+    let dimensions = body.get("dimensions").and_then(|v| v.as_u64()).map(|d| d as usize);
+    if let Some(d) = dimensions {
+        if d == 0 || d > emb.dim() {
+            return Err(format!("dimensions {d} out of range 1..={}", emb.dim()));
+        }
+    }
+    let t0 = std::time::Instant::now();
+    let mut embs = emb.embed_seqs(&seqs)?;
+    if let Some(d) = dimensions {
+        for e in &mut embs {
+            e.truncate(d);
+            crate::arch::embed::l2_normalize(e);
+        }
+    }
+    eprintln!("embeddings: {} input(s), {prompt_tokens} tokens in {:.3}s ({:.1} tok/s)",
+        embs.len(), t0.elapsed().as_secs_f64(), prompt_tokens as f64 / t0.elapsed().as_secs_f64().max(1e-9));
+    let data = embs.iter().enumerate().map(|(i, e)| {
+        let vals = e.iter().map(|v| format!("{v}")).collect::<Vec<_>>().join(",");
+        format!("{{\"object\":\"embedding\",\"index\":{i},\"embedding\":[{vals}]}}")
+    }).collect::<Vec<_>>().join(",");
+    let resp = format!("{{\"object\":\"list\",\"data\":[{data}],\"model\":{},\"usage\":{{\"prompt_tokens\":{prompt_tokens},\"total_tokens\":{prompt_tokens}}}}}",
+        json_escape(canonical));
+    write_response(w, 200, "application/json", &resp)
+}
+
+/// POST /v1/rerank (+ /v1/reranking alias, llama.cpp-compatible):
+/// {"model"?, "query": str, "documents"|"texts": [str]} ->
+/// {"model":..., "object":"list", "results":[{"index":i,
+/// "relevance_score":p, "document":{"text":...}} sorted by score desc],
+/// "usage":{...}}. Score = P("yes") from the cls head (softmax).
+fn handle_rerank(
+    lm: &mut LoadedModel, canonical: &str, w: &mut impl Write, body: &Json,
+) -> Result<(), String> {
+    let emb = lm.embedder.as_mut()
+        .ok_or_else(|| format!("model {canonical} is not a reranker (no pooling_type GGUF)"))?;
+    if !emb.is_reranker() {
+        return Err(format!("model {canonical} is an embedding model (no cls.output head); use POST /v1/embeddings"));
+    }
+    let query = body.get("query").and_then(|v| v.as_str())
+        .ok_or("missing query")?.to_string();
+    let docs_json = body.get("documents").or_else(|| body.get("texts")).or_else(|| body.get("input"))
+        .ok_or("missing documents array")?;
+    let mut docs: Vec<String> = Vec::new();
+    match docs_json {
+        Json::Str(s) => docs.push(s.clone()),
+        Json::Arr(a) => {
+            for v in a {
+                if let Some(s) = v.as_str() { docs.push(s.to_string()); }
+                else if let Some(t) = v.get("text").and_then(|x| x.as_str()) { docs.push(t.to_string()); }
+                else { return Err("documents must be strings or {\"text\":...} objects".into()); }
+            }
+        }
+        _ => return Err("documents must be a string or array of strings".into()),
+    }
+    if docs.is_empty() { return Err("empty documents".into()); }
+    let prompts: Vec<String> = docs.iter().map(|d| emb.rerank_prompt(&query, d)).collect();
+    let mut seqs: Vec<Vec<u32>> = Vec::with_capacity(prompts.len());
+    let mut prompt_tokens = 0usize;
+    for p in &prompts {
+        let ids = lm.tok.encode(p, true);
+        prompt_tokens += ids.len();
+        seqs.push(ids);
+    }
+    let t0 = std::time::Instant::now();
+    let mut scores: Vec<f32> = Vec::with_capacity(seqs.len());
+    for s in &seqs { scores.push(emb.rerank_score_ids(s)?); }
+    eprintln!("rerank: {} doc(s), {prompt_tokens} tokens in {:.3}s ({:.1} tok/s)",
+        docs.len(), t0.elapsed().as_secs_f64(), prompt_tokens as f64 / t0.elapsed().as_secs_f64().max(1e-9));
+    let mut order: Vec<usize> = (0..docs.len()).collect();
+    order.sort_by(|&a, &b| scores[b].partial_cmp(&scores[a]).unwrap_or(std::cmp::Ordering::Equal)
+        .then(a.cmp(&b)));
+    let results = order.iter().map(|&i| {
+        format!("{{\"index\":{i},\"relevance_score\":{},\"document\":{{\"text\":{}}}}}",
+            scores[i], json_escape(&docs[i]))
+    }).collect::<Vec<_>>().join(",");
+    let resp = format!("{{\"model\":{},\"object\":\"list\",\"results\":[{results}],\"usage\":{{\"prompt_tokens\":{prompt_tokens},\"total_tokens\":{prompt_tokens}}}}}",
+        json_escape(canonical));
+    write_response(w, 200, "application/json", &resp)
+}
+
 /// Lock-free server info: answered without touching generation state, so
 /// /health and /v1/models stay instant while a generation runs.
 struct ServerInfo {
@@ -817,8 +948,26 @@ fn load_model(model_file: &'static Model, kv_cap_req: usize, cuda: bool) -> Resu
         && matches!(gpu_layers_env, Some(k) if k > 0 && k < nl) {
         eprintln!("squeeze: hybrid split at layer {}/{nl} (CPU prefix + GPU suffix)", gpu_layers_env.unwrap());
     }
+    // Embedding/reranker GGUFs declare {arch}.pooling_type. Only the CPU
+    // qwen-family trunk has an embedding path (v1); a pooling model of any
+    // other arch still loads for generation and 400s on embed endpoints.
+    let pooling = crate::arch::embed::pooling_of(model_file, &cfg)?;
+    let embedder = if pooling != crate::arch::embed::Pooling::None
+        && matches!(cfg.arch.as_str(), "qwen2" | "qwen3" | "llama") {
+        let emb = crate::arch::embed::Embedder::new(model_file, cfg.clone(), kv_cap)?;
+        eprintln!("loaded {} model {model_name} (pooling {}, dim {}, embed ctx {kv_cap})",
+            if emb.is_reranker() { "reranker" } else { "embedding" },
+            emb.pooling().name(), emb.dim());
+        Some(emb)
+    } else {
+        None
+    };
+    // An embedding/reranker file served for generation anyway gets a small
+    // decoder KV (its realistic use is /v1/embeddings|/v1/rerank; this caps
+    // the duplicate KV allocation of the separate Embedder instance).
+    let decoder_kv = if embedder.is_some() { kv_cap.min(256) } else { kv_cap };
     let decoder: Box<dyn Decoder + 'static> =
-        crate::arch::make_decoder(backend, model_file, cfg, kv_cap, gpu_layers_env)?;
+        crate::arch::make_decoder(backend, model_file, cfg, decoder_kv, gpu_layers_env)?;
     // Optional vision tower (multimodal base lane): SQUEEZE_MMPROJ points at
     // an mmproj GGUF; leaked like the text models (process-lifetime server).
     let vision = match std::env::var("SQUEEZE_MMPROJ") {
@@ -832,7 +981,7 @@ fn load_model(model_file: &'static Model, kv_cap_req: usize, cuda: bool) -> Resu
         _ => None,
     };
     eprintln!("loaded model {model_name} (ctx {kv_cap})");
-    Ok(LoadedModel { model: decoder, vision, tok, template, history: Vec::new(), history_kv_len: 0, model_name, kv_cap })
+    Ok(LoadedModel { model: decoder, embedder, vision, tok, template, history: Vec::new(), history_kv_len: 0, model_name, kv_cap })
 }
 
 pub fn run(model_paths: &[std::path::PathBuf], port: u16, kv_cap: usize, cuda: bool) -> Result<(), String> {
@@ -950,6 +1099,30 @@ fn handle_conn(shared: &Mutex<Registry>, info: &ServerInfo, stream: &mut std::ne
                         Err(e) => err_response(stream, 400, &e),
                     }
                 }
+                Err(e) => err_response(stream, if e.starts_with("model not found") { 404 } else { 400 }, &e),
+            }
+        }
+        ("POST", "/v1/embeddings") => {
+            let body = json::parse(&body_text).map_err(|e| e.to_string())?;
+            let requested = body.get("model").and_then(|v| v.as_str()).map(|s| s.to_string());
+            let mut reg = shared.lock().unwrap();
+            match reg.get_or_load(requested.as_deref()) {
+                Ok((lm, canonical)) => match handle_embeddings(lm, &canonical, stream, &body) {
+                    Ok(()) => Ok(()),
+                    Err(e) => err_response(stream, 400, &e),
+                },
+                Err(e) => err_response(stream, if e.starts_with("model not found") { 404 } else { 400 }, &e),
+            }
+        }
+        ("POST", "/v1/rerank") | ("POST", "/v1/reranking") => {
+            let body = json::parse(&body_text).map_err(|e| e.to_string())?;
+            let requested = body.get("model").and_then(|v| v.as_str()).map(|s| s.to_string());
+            let mut reg = shared.lock().unwrap();
+            match reg.get_or_load(requested.as_deref()) {
+                Ok((lm, canonical)) => match handle_rerank(lm, &canonical, stream, &body) {
+                    Ok(()) => Ok(()),
+                    Err(e) => err_response(stream, 400, &e),
+                },
                 Err(e) => err_response(stream, if e.starts_with("model not found") { 404 } else { 400 }, &e),
             }
         }
