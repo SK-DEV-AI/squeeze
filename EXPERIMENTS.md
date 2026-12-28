@@ -1,7 +1,8 @@
 # squeeze — experiments & decisions log
 
 Single index of measured experiments (including nulls), default-off features,
-and numerics decisions, so nothing gets re-tried or misremembered. Detail
+and numerics decisions, so nothing gets re-tried or misremembered. Per-family
+transfer status of every optimization: `OPTIMIZATIONS.md`. Detail
 lives in STATUS.md (debt ledger), CODEMAP.md (gotchas), Cargo.toml comments,
 and per-lane reports under `../` (private). Numbers are from this box
 (i5-12450H + RTX 2050 SM86 4GiB) unless noted.

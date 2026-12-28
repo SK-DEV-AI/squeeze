@@ -121,7 +121,9 @@ models only for subagents.
   lane that starts coding before reading gets stopped and sent back.
 
 Re-entry order: **this file → STATUS.md (audit) → README.md (milestone log) →
-EXPERIMENTS.md (measured nulls + default-off inventory)** →
+EXPERIMENTS.md (measured nulls + default-off inventory) → OPTIMIZATIONS.md
+(per-optimization × per-family transfer matrix; new-family lanes must
+disposition their column before merge)** →
 the specific source file(s) whole. Landscape/research: `../REPORT.md`,
 `../deep-opt-research/REPORT.md`, `../model-lab-digest.md`, `UNLOCKS-EVAL.md`.
 

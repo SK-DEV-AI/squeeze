@@ -1,0 +1,62 @@
+# squeeze — optimization transfer matrix
+
+Single checklist answering: **"optimization X — does it apply to family Y,
+and has anyone measured it there?"** Exists so no optimization is forgotten
+when a new model family is added (user concern, 2026-12-28).
+
+**Rule (standing):** when a new family/modality lane lands, the coordinator
+fills that family's column for EVERY row below before merge — ✅ applied +
+measured / ✗ measured null here / — not applicable (reason) / ⬜ untested
+(owning lane + trigger). A new-family lane's brief must point at this file.
+Detail per row lives in STATUS.md (audit/debt) and EXPERIMENTS.md (nulls).
+
+Legend: ✅ applied+measured · 🟡 partial/env-only · ✗ measured null/rejected here · ⬜ untested · — n/a
+
+## Global (engine-wide, automatic for any family once its arch module exists)
+
+| Optimization | qwen2/3 | gemma2/3 | qwen3.5 GDN | qwen3moe | gemma4 | llama | vision | embed |
+|---|---|---|---|---|---|---|---|---|
+| GGUF mmap loader + config resolution | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ⬜ |
+| Tokenizer dispatch (BPE/SPM per file; UGM ⬜ global gap) | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ⬜ |
+| CPU quant kernels (per type, incl. Q5_K/IQ4) | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ⬜ |
+| Phase-aware thread pool (12/12, measured) | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ⬜ |
+| Sampling + repeat penalty | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | — |
+| Prefix-KV reuse (server) | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | — |
+| Prompt-lookup speculation (greedy, JSON-guarded) | ✅ | ✅ | 🟡 hybrids excluded by design | ✅ | ⬜ | ✅ | — | — |
+| Safetensors→GGUF converter | ✅ | ✅ | ⬜ | ✅ | ⬜ | ✅ | 🟡 text-only (gemma3) | ⬜ |
+| Q8_0 KV (CPU f16-scales / CUDA f32-scales) | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | — |
+
+## Per-family CUDA (port + measure each time — never assume transfer)
+
+| Optimization | qwen2/3 | gemma2/3 | qwen3.5 GDN | qwen3moe | gemma4 | llama | vision | embed |
+|---|---|---|---|---|---|---|---|---|
+| dp4a GEMV decode | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ⬜ CPU-only | ⬜ |
+| BF16 MMA prefill | ✅ | ✅ | ✅ | ✅ grouped experts | ⬜ | ✅ | ⬜ | ⬜ |
+| bf16act staging (default-on) | ✅ +34% | ✅ +24% | ✅ +20% | ✗ 1.002× excluded | ⬜ | ✅ (via qwen2 module) | ⬜ | ⬜ |
+| FA2 prefill attention | ✅ | ✅ | ⬜ | ⬜ | 🟡 hd≤256 only (hd512 direct) | ✅ | ⬜ | ⬜ |
+| CUDA graphs decode | ✅ | ✅ | ✅ | ✅ Softmax/Sigmoid default-on | ⬜ | ✅ | ⬜ | ⬜ |
+| Split-KV decode (≥4096 pos) | ✅ | ⬜ | ✅ | ✅ | 🟡 hd≤256 only | ✅ | ⬜ | — |
+| Windowed low-bit KV (K6/K7 cold) | 🟡 env-gated, 0.77× @16K | ⬜ (+V-outlier caution) | ⬜ | ⬜ | ⬜ | ⬜ | — | — |
+| SWA clamp (config-driven) | ✅ | ✅ | — | ✅ | ✅ per-layer-type | ✅ | ✅ via text tower | ⬜ |
+
+## Arch-specific (exist only where the architecture has the structure)
+
+| Optimization | Where | Transfer rule |
+|---|---|---|
+| GDN scan2 warp-shard + bit-exact AVX scan | qwen3.5 only | re-measure if another GDN/hybrid family lands |
+| MTP draft/verify (default-OFF, DRAM-bound) | qwen3.5 MTP head only | only families shipping MTP heads; measured slower everywhere tried |
+| Grouped-by-expert prefill | qwen3moe only | any future MoE family: port + measure |
+| Device router + faithful glibc expf port | qwen3moe only | Softmax/Sigmoid only; SqrtSoftplus opt-in (dropped trigger) |
+| Gemma softcap / sandwich-norm / shared-KV / PLE paths | gemma2/3/4 modules | per-Gemma-generation; verify per checkpoint |
+| Vision SigLIP+projector (CPU, ~110 s encode) | gemma3-4b only | new VLM = new tower research; CUDA hook ⬜ |
+| Sparse-attention variants | per checkpoint only (row 25, STATUS) | never generic — dispatch lives in the arch module |
+
+## Globally measured nulls / decided-against (do not re-try without new evidence)
+
+- Hugepages decode: noise-null (opt-in only).
+- Release-profile variants (thin-LTO/opt2/z/ICF/static/PGO): current profile optimal.
+- BN256/BK64 tiles, CUTLASS swizzle, persistent-static scheduling, expanded-byte repack: env-only or rejected (EXPERIMENTS.md).
+- Stream-K/split-K: decided against 2026-12-27 (bitwise exactness default).
+- Cross-layer KV sharing (MiniCache / trained codec): ✗ measured dead on qwen3-1.7b + gemma3 (cosine ≈0.00).
+- Double-buffered MMA staging: measured worse (occupancy), reverted. B-ldmatrix.trans: failed empirical tests.
+- TurboQuant KV: deferred (upstream fork-only); windowed low-bit KV is the pursue path.
