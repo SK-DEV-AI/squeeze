@@ -34,6 +34,18 @@ pub struct CudaQwen2 {
     kv_v_codes: CudaSlice<i8>, kv_v_scales: CudaSlice<f32>,
     // Split-KV decode scratch: [heads][16 splits][hd] partials + m/l.
     part_acc: CudaSlice<f32>, part_m: CudaSlice<f32>, part_l: CudaSlice<f32>,
+    // Windowed-KV prototype (SQUEEZE_KV_WINDOW=N tokens, default off):
+    // positions older than the newest kv_window tokens are demoted
+    // from the Q8_0 buffers into packed K6/V5 cold tiers (per-32
+    // absmax groups); the split-KV attention then reads cold ranges
+    // from the packed tier and the hot window from Q8_0. Demotion is
+    // decode-time only (prefill writes Q8_0 as today; first decode
+    // step bulk-demotes the cold prefix). kv_demoted = watermark:
+    // positions [0, kv_demoted) are present in the cold tier.
+    kv_k_lo: Option<CudaSlice<u8>>,
+    kv_v_lo: Option<CudaSlice<u8>>,
+    kv_window: usize,
+    kv_demoted: usize,
     // CUDA-graph decode state. dev_state[0]=token_id, dev_state[1]=pos, updated
     // per replay (one 8-byte async htod on the decode stream, before launch).
     // Bucket policy: a single graph covers the whole [0, kv_cap) pos range —
@@ -70,6 +82,7 @@ impl CudaQwen2 {
             "gemv_kernel", "copy_dequant_kernel", "rmsnorm_kernel", "add_bias_kernel",
             "add_inplace_kernel", "silu_mul_kernel", "copy_f32_kernel", "rope_kernel",
             "attn_kernel_q8", "attn_batched_kernel_q8", "attn_fa2_kernel_q8_128", "attn_fa2_kernel_q8_256", "attn_split_kernel_q8_128", "attn_split_kernel_q8_256", "attn_split_combine_kernel", "attn_kernel_q8s128", "quantize_q8_batched_kernel", "quantize_q8_kernel", "gemv_int8_kernel", "gemv_q6k_int8_kernel",
+            "kv_demote_k6_kernel", "kv_demote_v5_kernel", "attn_split_lo_kernel_q8_128", "attn_split_q8off_kernel_q8_128",
             "rmsnorm_batched_kernel", "rmsnorm_batched_bf16_kernel", "silu_mul_bf16_kernel", "attn_fa2_bf16_kernel_q8_128", "attn_fa2_bf16_kernel_q8_256", "attn_fa2_qb32_kernel_q8_128", "attn_fa2_qb48_kernel_q8_128", "attn_fa2_qb32_bf16_kernel_q8_128", "attn_fa2_qb48_bf16_kernel_q8_128", "gemm_tiled_kernel", "gemm_mma_kernel", "gemm_mma_128x64", "gemm_mma_64x128", "gemm_mma_128x128", "f32_to_bf16_kernel", "gemm_mma_bf16x_64x128", "gemm_mma_bf16x_64x128swz8", "gemm_mma_bf16x_64x128swz16", "gemm_mma_bf16x_64x128persist", "repack_q4k_kernel", "gemm_mma_bf16x_64x128rpk", "gemm_mma_bf16x_64x256", "gemm_mma_bf16x_64x256w2", "gemm_mma_bf16x_64x128k64", "add_bias_batched_kernel", "qknorm_kernel", "gemv_q4k_int8_kernel",
             "rope_batched_kernel", "copy_rows_dequant_kernel",
             "copy_dequant_token_graph_kernel", "rope_kernel_graph",
@@ -140,6 +153,17 @@ impl CudaQwen2 {
         let alloc = |n: usize| alloc_stream.alloc_zeros::<f32>(n).map_err(|e| e.to_string());
         let n_heads = cfg.head_count as usize;
         let hd_n = cfg.head_dim() as usize;
+        // Windowed-KV prototype gate: SQUEEZE_KV_WINDOW=<tokens>
+        // (1 = default window 2048; minimum 512). Only the hd=128
+        // split-KV kernels exist, so other head dims stay off.
+        let kv_window: usize = std::env::var("SQUEEZE_KV_WINDOW").ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .map(|v| if v == 1 { 2048 } else { v.max(512) }).unwrap_or(0);
+        let (kv_k_lo, kv_v_lo) = if kv_window > 0 && hd_n == 128 {
+            let g = kv_dim / 32;
+            (Some(alloc_stream.alloc_zeros::<u8>(nl * kv_cap * g * 26 + 64).map_err(|e| e.to_string())?),
+             Some(alloc_stream.alloc_zeros::<u8>(nl * kv_cap * g * 22 + 64).map_err(|e| e.to_string())?))
+        } else { (None, None) };
         Ok(CudaQwen2 {
             cfg, layers, tok_embd, vocab,
             output_norm: idx("output_norm.weight")?,
@@ -156,6 +180,7 @@ impl CudaQwen2 {
             part_acc: alloc(n_heads * 16 * hd_n)?,
             part_m: alloc(n_heads * 16)?,
             part_l: alloc(n_heads * 16)?,
+            kv_k_lo, kv_v_lo, kv_window, kv_demoted: 0,
             dev_state: alloc_stream.alloc_zeros::<i32>(2).map_err(|e| e.to_string())?,
             repacked,
             graph: GraphHandle(None),
@@ -258,6 +283,33 @@ impl CudaQwen2 {
         Ok(())
     }
 
+    /// Windowed-KV demote: requantize Q8_0 KV rows [from, to) of layer
+    /// `li` into the packed K6/V5 cold tier. Idempotent (same source
+    /// rows → same packed bytes), so re-demotion after an error or a
+    /// session restart is harmless.
+    fn kv_demote_layer(&mut self, li: usize, from: usize, to: usize) -> Res<()> {
+        let (Some(klo), Some(vlo)) = (&self.kv_k_lo, &self.kv_v_lo) else { return Ok(()); };
+        if from >= to { return Ok(()); }
+        let kv_dim = (self.cfg.head_count_kv * self.cfg.head_dim()) as usize;
+        let groups = (kv_dim / 32) as u32;
+        let (kvd_i, cap_i) = (kv_dim as i32, self.kv_cap as i32);
+        let pos0_i = (li * self.kv_cap + from) as i32;
+        let k_row = (kv_dim / 32 * 26) as i32;
+        let v_row = (kv_dim / 32 * 22) as i32;
+        // Chunk bulk demotes: gridDim.y is capped at 65535 rows/launch.
+        let mut done = 0usize;
+        while done < to - from {
+            let rows = ((to - from - done) as u32).min(32768);
+            let p0 = pos0_i + done as i32;
+            crate::launch!(self.common, "kv_demote_k6_kernel", (groups, rows, 1), 32, 0,
+                    [&self.kv_k_codes, &self.kv_k_scales, klo, &kvd_i, &cap_i, &p0, &k_row]);
+            crate::launch!(self.common, "kv_demote_v5_kernel", (groups, rows, 1), 32, 0,
+                    [&self.kv_v_codes, &self.kv_v_scales, vlo, &kvd_i, &cap_i, &p0, &v_row]);
+            done += rows as usize;
+        }
+        Ok(())
+    }
+
     pub fn forward_token(&mut self, token_id: u32, pos: usize) -> Res<Vec<f32>> {
         if pos >= self.kv_cap { return Err("kv cap exceeded".into()); }
         // Long-context decode uses split-KV eager path (graphs bypassed).
@@ -322,6 +374,13 @@ impl CudaQwen2 {
         let group = (heads / kv_heads.max(1)) as i32;
         let eps = self.cfg.norm_rms_eps as f32;
         let _ = eps;
+        // Windowed-KV prototype activation for this launch (eager,
+        // split-eligible, full layer range only — hybrid suffix and
+        // graph capture stay on the plain paths).
+        let kvwin_active = self.kv_window > 0 && self.kv_k_lo.is_some() && !graph_mode
+            && pos >= 4096 && hd == 128 && range.start == 0 && range.end == self.layers.len()
+            && std::env::var_os("SQUEEZE_NO_SPLITKV").is_none();
+        let win_target = (pos + 1).saturating_sub(self.kv_window);
         // embedding (skipped for split suffix: hidden state preset by caller)
         if embed {
             let ty = self.common.ty_of(self.tok_embd) as i32;
@@ -416,6 +475,12 @@ impl CudaQwen2 {
                     crate::launch!(self.common, "quantize_q8_kernel", (nps, 1, 1), 32, 0, [&self.v, &mut vd, &mut vs, &ni]);
                 }
             }
+            // Windowed-KV: demote rows leaving the hot window for this
+            // layer before attention reads the cold tier (watermark
+            // advances after the layer loop).
+            if kvwin_active && win_target > self.kv_demoted {
+                self.kv_demote_layer(li, self.kv_demoted, win_target)?;
+            }
             // attention: grid (heads), KV pointers sliced to this layer
             {
                 let (pos_i, hd_i, kvd_i, cap_i) = (pos as i32, hd as i32, kv_dim as i32, self.kv_cap as i32);
@@ -430,11 +495,38 @@ impl CudaQwen2 {
                 let softcap0 = 0.0f32;
                 let use_split = !graph_mode && pos >= 4096 && (hd == 128 || hd == 256)
                     && std::env::var_os("SQUEEZE_NO_SPLITKV").is_none();
-                if use_split {
-                    let start0 = match self.cfg.layer_window(li) {
-                        Some(w) => (pos + 1).saturating_sub(w as usize),
-                        None => 0,
-                    } as i32;
+                let start0 = match self.cfg.layer_window(li) {
+                    Some(w) => (pos + 1).saturating_sub(w as usize),
+                    None => 0,
+                } as i32;
+                // Windowed-KV prototype branch (env-gated, hd=128 only):
+                // demote rows leaving the hot window, then two-pass
+                // split attention — cold packed tier + hot Q8_0 window —
+                // into disjoint part slots, one combine over the union.
+                let cold_end = win_target as i32;
+                if kvwin_active && cold_end > start0 {
+                    let cold_len = (cold_end - start0) as usize;
+                    let hot_len = (pos as i32 - cold_end + 1) as usize;
+                    let hot_splits = ((hot_len + 1023) / 1024).clamp(1, 4) as i32;
+                    let cold_splits = (((cold_len + 3071) / 3072).clamp(1, 12) as i32).min(16 - hot_splits);
+                    let total_splits = cold_splits + hot_splits;
+                    let (k_row, v_row) = ((kv_dim / 32 * 26) as i32, (kv_dim / 32 * 22) as i32);
+                    let klo_full = self.kv_k_lo.as_ref().unwrap();
+                    let vlo_full = self.kv_v_lo.as_ref().unwrap();
+                    let klo = klo_full.slice(li * self.kv_cap * (k_row as usize)..(li + 1) * self.kv_cap * (k_row as usize));
+                    let vlo = vlo_full.slice(li * self.kv_cap * (v_row as usize)..(li + 1) * self.kv_cap * (v_row as usize));
+                    crate::launch!(self.common, "attn_split_lo_kernel_q8_128", (heads as u32 * cold_splits as u32, 1, 1), 128, 0,
+                            [&self.q, &klo, &vlo, &mut self.part_acc, &mut self.part_m, &mut self.part_l,
+                             &start0, &cold_end, &cold_splits, &total_splits, &0i32, &hd_i, &group, &kvd_i,
+                             &k_row, &v_row, &scale, &softcap0]);
+                    let pos1_i = pos_i + 1; // range_end is exclusive
+                    crate::launch!(self.common, "attn_split_q8off_kernel_q8_128", (heads as u32 * hot_splits as u32, 1, 1), 128, 0,
+                            [&self.q, &kk, &ks, &vv, &vs, &mut self.part_acc, &mut self.part_m, &mut self.part_l,
+                             &cold_end, &pos1_i, &hot_splits, &total_splits, &cold_splits, &hd_i, &group, &kvd_i,
+                             &scale, &softcap0]);
+                    crate::launch!(self.common, "attn_split_combine_kernel", (heads as u32, 1, 1), 128, 0,
+                            [&self.part_acc, &self.part_m, &self.part_l, &mut self.attn, &hd_i, &total_splits]);
+                } else if use_split {
                     let visible = pos as i32 - start0 + 1;
                     let splits = ((visible + 1023) / 1024).clamp(1, 16);
                     let pname = if hd == 128 { "attn_split_kernel_q8_128" } else { "attn_split_kernel_q8_256" };
@@ -478,6 +570,11 @@ impl CudaQwen2 {
         self.common.rmsnorm(&self.x, self.output_norm, &self.h, embd)?;
         self.common.gemv(self.output, &self.h, &self.logits, self.vocab, embd)?;
         self.common.bias(self.output_bias, &self.logits, self.vocab)?;
+        // Advance the window demote watermark once every layer has
+        // demoted [old, target) this token (see KV-store section).
+        if kvwin_active && win_target > self.kv_demoted {
+            self.kv_demoted = win_target;
+        }
         Ok(())
     }
 
@@ -868,5 +965,176 @@ mod tests {
         for i in 0..896 {
             assert!((got3[i] - x3[i] * inv3 * w3[i]).abs() < 1e-4, "i{i}: {} vs {}", got3[i], x3[i] * inv3 * w3[i]);
         }
+    }
+
+    /// Windowed-KV quality evidence (feat/kv-window prototype):
+    /// teacher-forced top-256 KL + argmax agreement of the windowed
+    /// (SQUEEZE_KV_WINDOW=2048) CUDA path vs the plain Q8_0 CUDA
+    /// reference at ~8K and ~16K context, plus a CPU spot-check at
+    /// 4K. Megakernel-style method (top-256 of reference per position).
+    #[test]
+    #[ignore = "needs GPU + 1.7B model: run with --ignored (slow: minutes)"]
+    fn kv_window_kl_parity() {
+        let path = "/home/sk/inference-research/models/qwen3-1.7b-q4_k_m.gguf";
+        let m = crate::gguf::Model::open(std::path::Path::new(path)).unwrap();
+        let mut tok = crate::tokenizer::Tokenizer::from_model(&m).unwrap();
+        let text = "The quick brown fox jumps over the lazy dog. ".repeat(1800);
+        let ids = tok.encode(&text, true);
+        fn softmax_top256(logits: &[f32]) -> (Vec<(u32, f64)>, Vec<f64>) {
+            let mx = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max) as f64;
+            let exps: Vec<f64> = logits.iter().map(|&v| ((v as f64) - mx).exp()).collect();
+            let sum: f64 = exps.iter().sum();
+            let probs: Vec<f64> = exps.iter().map(|&e| e / sum).collect();
+            let mut idx: Vec<u32> = (0..probs.len() as u32).collect();
+            idx.select_nth_unstable_by(256, |&a, &b| {
+                probs[b as usize].partial_cmp(&probs[a as usize]).unwrap_or(std::cmp::Ordering::Equal)
+            });
+            let top: Vec<(u32, f64)> = idx[..256].iter().map(|&i| (i, probs[i as usize])).collect();
+            (top, probs)
+        }
+        let run_phase = |window: bool, ids: &[u32], prefill_len: usize, scored: usize, cap: usize| -> Vec<Vec<f32>> {
+            if window {
+                unsafe { std::env::set_var("SQUEEZE_KV_WINDOW", "2048") };
+            } else {
+                unsafe { std::env::remove_var("SQUEEZE_KV_WINDOW") };
+            }
+            let cfg = crate::config::ArchConfig::from_model(&m).unwrap();
+            let mut gpu = CudaQwen2::new(&m, cfg, cap).unwrap();
+            // Chunked prefill: single-shot 16K prefill OOMs on the 4 GiB
+            // card (prefill activation buffers); 4096-token chunks fit.
+            let mut off = 0usize;
+            while off < prefill_len {
+                let end = (off + 4096).min(prefill_len);
+                gpu.forward_prompt_cuda(&ids[off..end], off).unwrap();
+                off = end;
+            }
+            let mut out = Vec::new();
+            let t0 = std::time::Instant::now();
+            for t in 0..scored {
+                let pos = prefill_len + t;
+                let lg = gpu.forward_token(ids[pos], pos).unwrap();
+                out.push(lg);
+            }
+            eprintln!("KVWIN timing window={window} prefill_len={prefill_len} scored={scored} decode_toks={:.2}",
+                scored as f64 / t0.elapsed().as_secs_f64());
+            out
+        };
+        let kl_agree = |reference: &[Vec<f32>], cand: &[Vec<f32>], label: &str| {
+            let mut kl_sum = 0.0f64;
+            let mut agree = 0usize;
+            for (lr, lc) in reference.iter().zip(cand) {
+                let (top, pr) = softmax_top256(lr);
+                let (_, pc) = softmax_top256(lc);
+                let mut kl = 0.0f64;
+                for (i, p) in &top {
+                    let q = pc[*i as usize].max(1e-300);
+                    kl += p * (p.ln() - q.ln());
+                }
+                kl_sum += kl;
+                if crate::sample::argmax(lr) == crate::sample::argmax(lc) { agree += 1; }
+            }
+            let n = reference.len().max(1);
+            eprintln!("KVWIN {label}: mean_top256_KL={:.9} argmax_agree={}/{} ({:.2}%)",
+                kl_sum / n as f64, agree, n, 100.0 * agree as f64 / n as f64);
+            (kl_sum / n as f64, agree as f64 / n as f64)
+        };
+        // ~8K phase
+        let (p8, s8) = (8400usize, 300usize);
+        let ref8 = run_phase(false, &ids, p8, s8, p8 + s8 + 64);
+        let win8 = run_phase(true, &ids, p8, s8, p8 + s8 + 64);
+        let (kl8, ag8) = kl_agree(&ref8, &win8, "8K window-vs-q8ref");
+        assert!(ag8 > 0.95, "argmax agreement collapsed @8K: {ag8:.3}");
+        assert!(kl8 < 0.01, "KL too high @8K: {kl8:.9}");
+    }
+
+    /// 16K phase + CPU spot-check @4K (separate test/process so GPU
+    /// memory from the 8K phase's instances cannot OOM this phase).
+    #[test]
+    #[ignore = "needs GPU + 1.7B model: run with --ignored (slow: minutes)"]
+    fn kv_window_kl_16k_cpu() {
+        let path = "/home/sk/inference-research/models/qwen3-1.7b-q4_k_m.gguf";
+        let m = crate::gguf::Model::open(std::path::Path::new(path)).unwrap();
+        let mut tok = crate::tokenizer::Tokenizer::from_model(&m).unwrap();
+        let text = "The quick brown fox jumps over the lazy dog. ".repeat(1800);
+        let ids = tok.encode(&text, true);
+        fn softmax_top256(logits: &[f32]) -> (Vec<(u32, f64)>, Vec<f64>) {
+            let mx = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max) as f64;
+            let exps: Vec<f64> = logits.iter().map(|&v| ((v as f64) - mx).exp()).collect();
+            let sum: f64 = exps.iter().sum();
+            let probs: Vec<f64> = exps.iter().map(|&e| e / sum).collect();
+            let mut idx: Vec<u32> = (0..probs.len() as u32).collect();
+            idx.select_nth_unstable_by(256, |&a, &b| {
+                probs[b as usize].partial_cmp(&probs[a as usize]).unwrap_or(std::cmp::Ordering::Equal)
+            });
+            let top: Vec<(u32, f64)> = idx[..256].iter().map(|&i| (i, probs[i as usize])).collect();
+            (top, probs)
+        }
+        let run_phase = |window: bool, ids: &[u32], prefill_len: usize, scored: usize, cap: usize| -> Vec<Vec<f32>> {
+            if window {
+                unsafe { std::env::set_var("SQUEEZE_KV_WINDOW", "2048") };
+            } else {
+                unsafe { std::env::remove_var("SQUEEZE_KV_WINDOW") };
+            }
+            let cfg = crate::config::ArchConfig::from_model(&m).unwrap();
+            let mut gpu = CudaQwen2::new(&m, cfg, cap).unwrap();
+            // Chunked prefill: single-shot 16K prefill OOMs on the 4 GiB
+            // card (prefill activation buffers); 4096-token chunks fit.
+            let mut off = 0usize;
+            while off < prefill_len {
+                let end = (off + 4096).min(prefill_len);
+                gpu.forward_prompt_cuda(&ids[off..end], off).unwrap();
+                off = end;
+            }
+            let mut out = Vec::new();
+            let t0 = std::time::Instant::now();
+            for t in 0..scored {
+                let pos = prefill_len + t;
+                let lg = gpu.forward_token(ids[pos], pos).unwrap();
+                out.push(lg);
+            }
+            eprintln!("KVWIN timing window={window} prefill_len={prefill_len} scored={scored} decode_toks={:.2}",
+                scored as f64 / t0.elapsed().as_secs_f64());
+            out
+        };
+        let kl_agree = |reference: &[Vec<f32>], cand: &[Vec<f32>], label: &str| {
+            let mut kl_sum = 0.0f64;
+            let mut agree = 0usize;
+            for (lr, lc) in reference.iter().zip(cand) {
+                let (top, pr) = softmax_top256(lr);
+                let (_, pc) = softmax_top256(lc);
+                let mut kl = 0.0f64;
+                for (i, p) in &top {
+                    let q = pc[*i as usize].max(1e-300);
+                    kl += p * (p.ln() - q.ln());
+                }
+                kl_sum += kl;
+                if crate::sample::argmax(lr) == crate::sample::argmax(lc) { agree += 1; }
+            }
+            let n = reference.len().max(1);
+            eprintln!("KVWIN {label}: mean_top256_KL={:.9} argmax_agree={}/{} ({:.2}%)",
+                kl_sum / n as f64, agree, n, 100.0 * agree as f64 / n as f64);
+            (kl_sum / n as f64, agree as f64 / n as f64)
+        };
+        // ~16K phase
+        let (p16, s16) = (16400usize, 256usize);
+        let ref16 = run_phase(false, &ids, p16, s16, p16 + s16 + 64);
+        let win16 = run_phase(true, &ids, p16, s16, p16 + s16 + 64);
+        let (kl16, ag16) = kl_agree(&ref16, &win16, "16K window-vs-q8ref");
+        // CPU spot-check @4K: CPU Q8 reference vs CUDA Q8 reference
+        {
+            let cfg = crate::config::ArchConfig::from_model(&m).unwrap();
+            let mut cpu = crate::arch::qwen2::Qwen2::new(&m, cfg, 4200).unwrap();
+            let p4 = 4000usize;
+            cpu.forward_prompt(&ids[..p4], 0).unwrap();
+            let mut cl = Vec::new();
+            let cref = run_phase(false, &ids, p4, 128, p4 + 192);
+            for t in 0..128 {
+                let pos = p4 + t;
+                cl.push(cpu.forward_token(ids[pos], pos).unwrap().to_vec());
+            }
+            let _ = kl_agree(&cref, &cl, "4K cpu-vs-cudaq8ref (sanity)");
+        }
+        assert!(ag16 > 0.95, "argmax agreement collapsed @16K: {ag16:.3}");
+        assert!(kl16 < 0.01, "KL too high @16K: {kl16:.9}");
     }
 }
