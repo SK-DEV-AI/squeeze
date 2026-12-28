@@ -515,8 +515,12 @@ impl CudaQwen2 {
                 if kvwin_active && cold_end > start0 {
                     let cold_len = (cold_end - start0) as usize;
                     let hot_len = (pos as i32 - cold_end + 1) as usize;
-                    let hot_splits = ((hot_len + 1023) / 1024).clamp(1, 4) as i32;
-                    let cold_splits = (((cold_len + 3071) / 3072).clamp(1, 12) as i32).min(16 - hot_splits);
+                    // ~1024-position slices everywhere (matches Q8-split
+                    // parallelism): at 16K this lifts the cold pass from
+                    // 5 to 14 blocks/head group — measured 1665->1254 us
+                    // in the standalone harness (occupancy-bound at 5).
+                    let hot_splits = ((hot_len + 511) / 512).clamp(1, 4) as i32;
+                    let cold_splits = (((cold_len + 1023) / 1024).clamp(1, 16) as i32).min(16 - hot_splits);
                     let total_splits = cold_splits + hot_splits;
                     let (k_row, v_row) = ((kv_dim / 32 * if self.kv_kbits == 7 { 30 } else { 26 }) as i32, (kv_dim / 32 * 22) as i32);
                     let klo_full = self.kv_k_lo.as_ref().unwrap();
@@ -1166,7 +1170,8 @@ mod tests {
         let win16 = run_phase(true, &ids, p16, s16, p16 + s16 + 64);
         let (kl16, ag16) = kl_agree(&ref16, &win16, "16K window-vs-q8ref");
         // CPU spot-check @4K: CPU Q8 reference vs CUDA Q8 reference
-        {
+        // (skippable via SQUEEZE_KVWIN_SKIP_CPU=1 for timing iterations)
+        if std::env::var_os("SQUEEZE_KVWIN_SKIP_CPU").is_none() {
             let cfg = crate::config::ArchConfig::from_model(&m).unwrap();
             let mut cpu = crate::arch::qwen2::Qwen2::new(&m, cfg, 4200).unwrap();
             let p4 = 4000usize;
