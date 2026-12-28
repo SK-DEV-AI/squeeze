@@ -328,6 +328,7 @@ impl EP {
             let test: &'static str = match self.next() {
                 Some(ETok::Id(s)) => match s.as_str() {
                     "defined" => "defined", "none" => "none", "string" => "string",
+                    "iterable" => "iterable",
                     "number" => "number", "false" => "false", "true" => "true",
                     other => return Err(format!("unsupported test: {other}")),
                 },
@@ -517,6 +518,10 @@ fn eval(e: &Expr, env: &Env) -> Result<Val, String> {
             let v = eval(base, env)?;
             match f.as_str() {
                 "tojson" => Val::S(crate::json::stringify(&v.to_json())),
+                "trim" => match &v {
+                    Val::S(s) => Val::S(s.trim().to_string()),
+                    _ => return Err("trim of unsupported value".into()),
+                },
                 "length" => match &v {
                     Val::Arr(a) => Val::I(a.len() as i64),
                     Val::S(s) => Val::I(s.chars().count() as i64),
@@ -555,6 +560,7 @@ fn eval(e: &Expr, env: &Env) -> Result<Val, String> {
             let r = match *test {
                 "defined" => v != Val::U,
                 "none" => v == Val::U,
+                "iterable" => matches!(v, Val::Arr(_) | Val::Obj(_)),
                 "string" => matches!(v, Val::S(_)),
                 "number" => matches!(v, Val::I(_)),
                 "false" => v == Val::B(false),

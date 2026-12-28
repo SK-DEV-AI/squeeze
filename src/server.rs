@@ -56,6 +56,11 @@ impl<'m> Decoder for Gemma<'m> {
     fn forward_token(&mut self, id: u32, pos: usize) -> Result<Vec<f32>, String> {
         Ok(Gemma::forward_token(self, id, pos)?.to_vec())
     }
+    fn supports_image_embd(&self) -> bool { true }
+    fn forward_prompt_embd(&mut self, ids: &[u32], start_pos: usize,
+                           overrides: &[(usize, &[f32])]) -> Result<Vec<f32>, String> {
+        Gemma::forward_prompt_embd(self, ids, start_pos, overrides)
+    }
 }
 
 impl<'m> Decoder for crate::arch::qwen35::Qwen35<'m> {
@@ -221,6 +226,7 @@ fn generate(
     max_tokens: usize,
     sampler: &mut Sampler,
     allow_spec: bool,
+    embd_overrides: &[(usize, &[f32])],
     mut sink: impl FnMut(u32) -> bool,
 ) -> Result<GenOut, String> {
     if prompt_ids.is_empty() { return Err("empty prompt".into()); }
@@ -244,7 +250,10 @@ fn generate(
     // MTP replaces the recurrent speculation ban when the arch provides a
     // NextN head: snapshot/restore makes partial accepts exact (see below).
     let mtp_on = allow_spec && recurrent && model.mtp_available() && crate::spec::mtp_n() > 0;
-    let allow_spec = allow_spec && !recurrent;
+    // Multimodal prefill (embedding overrides) is always a full prefill from
+    // pos 0 with no speculation: overrides index the whole prompt, and
+    // prompt-lookup would compare placeholder ids across different images.
+    let allow_spec = allow_spec && !recurrent && embd_overrides.is_empty();
     let (mut mtp_rounds, mut mtp_drafted, mut mtp_accepted) = (0u64, 0u64, 0u64);
     // Env-gated per-phase MTP round timing (SQUEEZE_MTP_PROFILE=1): draft /
     // snapshot / verify-forward / restore+replay cumulative seconds.
@@ -252,7 +261,14 @@ fn generate(
     let (mut prof_draft, mut prof_snap, mut prof_verify, mut prof_restore) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
     let mut pending: u32;
     {
-        let logits = model.forward_prompt(prefill, start_pos)?;
+        let logits = if embd_overrides.is_empty() {
+            model.forward_prompt(prefill, start_pos)?
+        } else {
+            if start_pos != 0 {
+                return Err("multimodal request requires full prefill (no prefix reuse)".into());
+            }
+            model.forward_prompt_embd(prefill, start_pos, embd_overrides)?
+        };
         pending = sampler.sample_penalized(&logits, prompt_ids);
     }
     // Invariants: seq = logical tokens (prompt + generated so far);
@@ -481,6 +497,8 @@ fn json_escape(s: &str) -> String { json::escape(s) }
 
 struct LoadedModel<'a> {
     model: Box<dyn Decoder + 'a>,
+    /// Vision tower from SQUEEZE_MMPROJ (mmproj GGUF), if configured.
+    vision: Option<Arc<crate::arch::multimodal::VisionTower<'static>>>,
     tok: Tokenizer<'a>,
     template: Option<String>,
     history: Vec<u32>,
@@ -513,13 +531,43 @@ fn err_response(w: &mut impl Write, status: u16, msg: &str) -> Result<(), String
     write_response(w, status, "application/json", &body)
 }
 
+fn is_image_part(p: &Json) -> bool {
+    matches!(p.get("type").and_then(|t| t.as_str()), Some("image_url") | Some("image"))
+        || p.get("image_url").is_some()
+}
+
+/// Collect decoded image bytes from OpenAI `image_url` parts (data URIs only)
+/// and Anthropic-style `{"type":"image","source":{"type":"base64","data":…}}`.
+fn extract_images(v: &Json, out: &mut Vec<Vec<u8>>) -> Result<(), String> {
+    if let Json::Arr(parts) = v {
+        for p in parts {
+            if !is_image_part(p) { continue; }
+            if let Some(url) = p.get("image_url").and_then(|u| u.get("url")).and_then(|u| u.as_str()) {
+                out.push(crate::arch::multimodal::decode_data_uri(url)?);
+            } else if let Some(data) = p.get("source").and_then(|s| s.get("data")).and_then(|d| d.as_str()) {
+                out.push(crate::arch::multimodal::decode_base64(data)?);
+            } else if let Some(url) = p.get("url").and_then(|u| u.as_str()) {
+                out.push(crate::arch::multimodal::decode_data_uri(url)?);
+            } else {
+                return Err("image part without url/data".into());
+            }
+        }
+    }
+    Ok(())
+}
+
 fn content_to_string(v: &Json) -> Result<String, String> {
     match v {
         Json::Str(s) => Ok(s.clone()),
         Json::Arr(parts) => {
             let mut out = String::new();
             for p in parts {
-                if let Some(t) = p.get("text").and_then(|x| x.as_str()) { out.push_str(t); }
+                if is_image_part(p) {
+                    // Marker pair; handle_chat expands it with soft-token
+                    // placeholders and overrides their embeddings.
+                    out.push_str("<start_of_image><end_of_image>");
+                }
+                else if let Some(t) = p.get("text").and_then(|x| x.as_str()) { out.push_str(t); }
                 else if let Some(t) = p.as_str() { out.push_str(t); }
             }
             Ok(out)
@@ -535,8 +583,10 @@ fn handle_chat(
     let template = ctx.template.as_deref().ok_or("model has no chat template")?;
     let msgs_json = body.get("messages").and_then(|m| m.as_arr()).ok_or("missing messages array")?;
     let mut messages: Vec<Message> = Vec::new();
+    let mut images: Vec<Vec<u8>> = Vec::new();
     for m in msgs_json {
         let role = m.get("role").and_then(|r| r.as_str()).unwrap_or("user").to_string();
+        if let Some(c) = m.get("content") { extract_images(c, &mut images)?; }
         let content = m.get("content").map(|c| content_to_string(c)).transpose()?.unwrap_or_default();
         let tool_calls = m.get("tool_calls").cloned();
         messages.push(Message { role, content, tool_calls });
@@ -548,13 +598,48 @@ fn handle_chat(
         eprintln!("--- rendered prompt ---\n{prompt_text}\n---");
     }
     let prompt_ids = ctx.tok.encode(&prompt_text, true);
-    finish_request(ctx, w, body, stream, prompt_ids, true)
+    if images.is_empty() {
+        return finish_request(ctx, w, body, stream, prompt_ids, true, &[]);
+    }
+    // Multimodal request: expand marker pairs with soft-token placeholders,
+    // encode images, and override those positions' embeddings. Full prefill
+    // only (placeholder ids would poison prefix-KV reuse across images).
+    let vision = ctx.vision.clone()
+        .ok_or("image input but no vision tower configured (set SQUEEZE_MMPROJ to an mmproj GGUF)")?;
+    if !ctx.model.supports_image_embd() {
+        return Err("image input not supported by this backend (CPU Gemma only in the base lane)".into());
+    }
+    let tok_id = |name: &str| ctx.tok.tokens.iter().position(|t| *t == name.as_bytes()).map(|i| i as u32);
+    let (Some(start_id), Some(end_id)) = (tok_id("<start_of_image>"), tok_id("<end_of_image>")) else {
+        return Err("tokenizer lacks <start_of_image>/<end_of_image>".into());
+    };
+    let n_soft = vision.n_soft_tokens();
+    let t_enc = std::time::Instant::now();
+    let mut encoded: Vec<Vec<f32>> = Vec::with_capacity(images.len());
+    for img in &images { encoded.push(vision.encode_image(img)?); }
+    eprintln!("vision encode: {} image(s) in {:.2}s", images.len(), t_enc.elapsed().as_secs_f64());
+    let placeholder = ctx.tok.bos_id.unwrap_or(0);
+    let (expanded, spans) = crate::arch::multimodal::expand_image_spans(
+        &prompt_ids, start_id, end_id, placeholder, n_soft)?;
+    if spans.len() != images.len() {
+        return Err(format!("prompt has {} image marker(s) but {} image(s) were sent", spans.len(), images.len()));
+    }
+    let dim = vision.proj_dim();
+    let mut overrides: Vec<(usize, &[f32])> = Vec::with_capacity(spans.len() * n_soft);
+    for (i, &span) in spans.iter().enumerate() {
+        for r in 0..n_soft {
+            overrides.push((span + r, &encoded[i][r * dim..(r + 1) * dim]));
+        }
+    }
+    ctx.history.clear();
+    ctx.history_kv_len = 0;
+    finish_request(ctx, w, body, stream, expanded, true, &overrides)
 }
 
 #[allow(clippy::too_many_arguments)]
 fn finish_request(
     ctx: &mut LoadedModel, w: &mut impl Write, body: &Json, stream: bool,
-    prompt_ids: Vec<u32>, is_chat: bool,
+    prompt_ids: Vec<u32>, is_chat: bool, embd_overrides: &[(usize, &[f32])],
 ) -> Result<(), String> {
     let max_tokens = body.get("max_tokens").or_else(|| body.get("max_completion_tokens"))
         .and_then(|v| v.as_u64()).unwrap_or(256) as usize;
@@ -589,7 +674,7 @@ fn finish_request(
         let tok_ref = &ctx.tok;
         let allow_spec = temp == 0.0 && repeat_penalty == 1.0 && std::env::var_os("SQUEEZE_NO_SPEC").is_none();
         generate(&mut *ctx.model, tok_ref, &mut ctx.history, &mut ctx.history_kv_len, &prompt_ids,
-                 max_tokens, &mut sampler, allow_spec, |tid| {
+                 max_tokens, &mut sampler, allow_spec, embd_overrides, |tid| {
             // decode incrementally: emit only valid UTF-8 prefix
             let piece = tok_ref.decode(&[tid]);
             if stream {
@@ -734,8 +819,20 @@ fn load_model(model_file: &'static Model, kv_cap_req: usize, cuda: bool) -> Resu
     }
     let decoder: Box<dyn Decoder + 'static> =
         crate::arch::make_decoder(backend, model_file, cfg, kv_cap, gpu_layers_env)?;
+    // Optional vision tower (multimodal base lane): SQUEEZE_MMPROJ points at
+    // an mmproj GGUF; leaked like the text models (process-lifetime server).
+    let vision = match std::env::var("SQUEEZE_MMPROJ") {
+        Ok(p) if !p.is_empty() => {
+            let vm: &'static Model = Box::leak(Box::new(
+                Model::open(std::path::Path::new(&p)).map_err(|e| format!("mmproj {p}: {e}"))?));
+            let vt = crate::arch::multimodal::VisionTower::new(vm)?;
+            eprintln!("loaded vision tower {} ({} soft tokens/image)", p, vt.n_soft_tokens());
+            Some(Arc::new(vt))
+        }
+        _ => None,
+    };
     eprintln!("loaded model {model_name} (ctx {kv_cap})");
-    Ok(LoadedModel { model: decoder, tok, template, history: Vec::new(), history_kv_len: 0, model_name, kv_cap })
+    Ok(LoadedModel { model: decoder, vision, tok, template, history: Vec::new(), history_kv_len: 0, model_name, kv_cap })
 }
 
 pub fn run(model_paths: &[std::path::PathBuf], port: u16, kv_cap: usize, cuda: bool) -> Result<(), String> {
@@ -848,7 +945,7 @@ fn handle_conn(shared: &Mutex<Registry>, info: &ServerInfo, stream: &mut std::ne
             match reg.get_or_load(requested.as_deref()) {
                 Ok((lm, _)) => {
                     let prompt_ids = lm.tok.encode(&prompt, true);
-                    match finish_request(lm, stream, &body, stream_flag, prompt_ids, false) {
+                    match finish_request(lm, stream, &body, stream_flag, prompt_ids, false, &[]) {
                         Ok(()) => Ok(()),
                         Err(e) => err_response(stream, 400, &e),
                     }

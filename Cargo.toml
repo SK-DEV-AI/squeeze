@@ -10,6 +10,8 @@ memmap2 = "0.9"
 libc = "0.2"
 unicode-normalization = "0.1"
 cudarc = { version = "0.19", features = ["cuda-13040"] }
+# Multimodal lane: no image decoder exists in-tree; minimal png+jpeg only.
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 
 # Measured 2026-12-26/27 (startup lane, this box; sizes exact, speeds
 # interleaved medians vs this baseline). This profile is already the

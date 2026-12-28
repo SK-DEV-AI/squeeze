@@ -34,6 +34,7 @@ pub mod cuda_qwen3moe;
 pub mod cuda_qwen2;
 pub mod gemma;
 pub mod gemma4;
+pub mod multimodal;
 pub mod qwen2;
 pub mod qwen35;
 pub mod qwen3moe;
@@ -50,6 +51,16 @@ pub trait Decoder: Send {
     fn forward_prompt(&mut self, ids: &[u32], start_pos: usize) -> Result<Vec<f32>, String>;
     fn forward_prompt_all(&mut self, ids: &[u32], start_pos: usize) -> Result<Vec<f32>, String>;
     fn forward_token(&mut self, id: u32, pos: usize) -> Result<Vec<f32>, String>;
+    /// Multimodal prefill: like forward_prompt, but positions listed in
+    /// `overrides` (index into `ids`, row = one text-embeddingdim vector)
+    /// use the given embedding verbatim instead of the token embedding
+    /// lookup (no sqrt(embd) scaling — llama.cpp `build_inp_embd` bypass).
+    /// Backends without an embedding-override hook keep the default error.
+    fn supports_image_embd(&self) -> bool { false }
+    fn forward_prompt_embd(&mut self, _ids: &[u32], _start_pos: usize,
+                           _overrides: &[(usize, &[f32])]) -> Result<Vec<f32>, String> {
+        Err("image embeddings not supported by this backend".into())
+    }
     /// Hybrid archs with recurrent (non-KV) state (GDN): state cannot be
     /// truncated like KV rows, so prefix reuse is resume-or-reset and
     /// speculation is disabled (see server generate()).
