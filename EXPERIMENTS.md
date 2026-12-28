@@ -55,6 +55,25 @@ and per-lane reports under `../` (private). Numbers are from this box
   (partials reassociate — greedy-identical on all tests; see gotcha 15
   for the combine-kernel bug this discipline eventually caught).
 
+## Alternative languages evaluated (2026-12-28, full report: ../lang-research/REPORT.md)
+
+User question: Rust bloats the SSD (registry 1.3GB machine-wide; engine
+itself: target 295MB, binary 2.94MB, clean build ~40s) and compiles slow —
+would Rattle/River/Blood/Goose/Elixir (or a mix) be better? Rewrite time
+explicitly irrelevant; judged on fitness only.
+
+| Language | Verdict |
+|---|---|
+| Rattle | REJECT — Anthropic declared unmaintained on release day; verification guarantee void across CUDA FFI |
+| River | REJECT — no maintained language by this name (2022-dead editor toy) |
+| Blood | WATCH — most active new language (daily releases) but pre-alpha, no compat, no outside PRs, no CUDA/GGUF |
+| Goose | COEXIST-NICHE — instant warm builds, no-heap determinism, clean C interop; no shared-mem threads/VNNI/CUDA → edges only. Top mix candidate: spike for safetensors converter edge (GGUF format pinned by tests) |
+| Elixir/BEAM | COEXIST-NICHE trigger-gated — best fit for connection/registry layer only at STATUS U2 multi-client trigger; no GGUF/kernels |
+
+Rust stays the core (kernels/CUDA/KV/tokenizer/server). No language
+replaces it for this workload; Goose-for-converter spike is the only
+concrete mix proposal (optional, user-gated).
+
 ## Bugs found by the verification discipline (why exactness matters)
 
 - CUDA Q5_K dequant qh bit-plane indexing (case 13) — wrong for elements
