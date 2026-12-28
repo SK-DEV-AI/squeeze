@@ -26,6 +26,7 @@
 //! 6. Verify: `cargo test --release`, ignored GPU parity test
 //!    (`gpu_matches_cpu_logits` pattern per arch module), greedy spot
 //!    checks CPU+CUDA vs a known-good baseline on a real file.
+pub mod embed;
 pub mod cuda_common;
 pub mod cuda_gemma;
 pub mod cuda_gemma4;

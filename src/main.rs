@@ -16,6 +16,8 @@ fn usage() -> ! {
     eprintln!("  squeeze tokenize <model.gguf> <text...>");
     eprintln!("  squeeze run <model.gguf> <max_tokens> <prompt...> [--image <img> --mmproj <mmproj.gguf>]");
     eprintln!("  squeeze serve <model.gguf> [--port N] [--ctx N]");
+    eprintln!("  squeeze embed <model.gguf> [--ctx N] <text...>");
+    eprintln!("  squeeze rerank <model.gguf> [--ctx N] <query> <document...>");
     eprintln!("  squeeze convert <hf-dir> <out.gguf>");
     eprintln!("  squeeze version");
     std::process::exit(2);
@@ -99,6 +101,24 @@ fn real_main() -> i32 {
             }
             let prompt = prompt_words.join(" ");
             match run_generate(std::path::Path::new(path), &prompt, max_tokens, image.as_deref(), mmproj.as_deref()) {
+                Ok(()) => 0,
+                Err(e) => { eprintln!("error: {e}"); 1 }
+            }
+        }
+        Some("embed") => {
+            let path = args.get(2).unwrap_or_else(|| usage());
+            let (positional, ctx) = scan_ctx(&args[3..]);
+            if positional.is_empty() { usage(); }
+            match run_embed(std::path::Path::new(path), &positional, ctx) {
+                Ok(()) => 0,
+                Err(e) => { eprintln!("error: {e}"); 1 }
+            }
+        }
+        Some("rerank") => {
+            let path = args.get(2).unwrap_or_else(|| usage());
+            let (positional, ctx) = scan_ctx(&args[3..]);
+            if positional.len() < 2 { usage(); }
+            match run_rerank(std::path::Path::new(path), &positional[0], &positional[1..], ctx) {
                 Ok(()) => 0,
                 Err(e) => { eprintln!("error: {e}"); 1 }
             }
@@ -319,6 +339,100 @@ fn run_tokenize(path: &std::path::Path, text: &str) -> Result<(), Box<dyn std::e
     println!("ids ({}): {:?}", ids.len(), ids);
     println!("decoded: {:?}", back);
     assert_eq!(ids, ids2);
+    Ok(())
+}
+
+/// Split `--ctx N` out of embed/rerank tail args; the rest are positional
+/// (each positional embed arg is one input text; rerank: query then docs).
+fn scan_ctx(args: &[String]) -> (Vec<String>, Option<usize>) {
+    let mut positional = Vec::new();
+    let mut ctx = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--ctx" => { ctx = args.get(i + 1).and_then(|s| s.parse().ok()); i += 2; }
+            other => { positional.push(other.to_string()); i += 1; }
+        }
+    }
+    (positional, ctx)
+}
+
+fn peak_rss_line() -> String {
+    std::fs::read_to_string("/proc/self/status").ok()
+        .and_then(|s| s.lines().find(|l| l.starts_with("VmHWM:")).map(|l| l.to_string()))
+        .unwrap_or_default()
+}
+
+fn open_embedder(path: &std::path::Path, ctx: Option<usize>)
+    -> Result<(Tokenizer<'static>, squeeze::arch::embed::Embedder<'static>, String, usize), Box<dyn std::error::Error>>
+{
+    // Leak the Model so Embedder/Tokenizer can borrow it 'static (CLI is
+    // process-lifetime anyway, same pattern as the server's model files).
+    let m: &'static gguf::Model = Box::leak(Box::new(gguf::Model::open(path)?));
+    let cfg = ArchConfig::from_model(m).map_err(|e| e.to_string())?;
+    let name = m.get_str("general.name").unwrap_or(&cfg.arch).to_string();
+    let kv_cap = ctx.unwrap_or(4096).min(cfg.context_length as usize).max(1);
+    let tok = Tokenizer::from_model(m)?;
+    let emb = squeeze::arch::embed::Embedder::new(m, cfg.clone(), kv_cap)
+        .map_err(|e| format!("{}: {e} (embed/rerank needs a pooling_type GGUF, e.g. Qwen3-Embedding-0.6B-Q8_0.gguf)", path.display()))?;
+    Ok((tok, emb, name, kv_cap))
+}
+
+fn run_embed(path: &std::path::Path, texts: &[String], ctx: Option<usize>)
+    -> Result<(), Box<dyn std::error::Error>>
+{
+    let t_load = Instant::now();
+    let (mut tok, mut emb, name, _kv) = open_embedder(path, ctx)?;
+    let load_s = t_load.elapsed().as_secs_f64();
+    if emb.is_reranker() {
+        return Err(format!("model {name} is a reranker; use `squeeze rerank`").into());
+    }
+    let t0 = Instant::now();
+    let mut seqs = Vec::with_capacity(texts.len());
+    for t in texts { seqs.push(emb.prepare_ids(&mut tok, t)?); }
+    let n_tok: usize = seqs.iter().map(|s| s.len()).sum();
+    let t_enc = Instant::now();
+    let embs = emb.embed_seqs(&seqs)?;
+    let fwd_s = t_enc.elapsed().as_secs_f64();
+    let total_s = t0.elapsed().as_secs_f64();
+    let vals = embs.iter().map(|e| {
+        format!("[{}]", e.iter().map(|v| format!("{v}")).collect::<Vec<_>>().join(","))
+    }).collect::<Vec<_>>().join(",");
+    println!("{{\"model\":{},\"pooling\":\"{}\",\"dim\":{},\"data\":[{vals}]}}",
+        squeeze::json::escape(&name), emb.pooling().name(), emb.dim());
+    eprintln!("load: {load_s:.3}s  encode+forward: {total_s:.3}s (forward {fwd_s:.3}s)  {n_tok} tokens  {:.1} tok/s  {:.1} seq/s  {}",
+        n_tok as f64 / total_s.max(1e-9), embs.len() as f64 / total_s.max(1e-9), peak_rss_line());
+    Ok(())
+}
+
+fn run_rerank(path: &std::path::Path, query: &str, docs: &[String], ctx: Option<usize>)
+    -> Result<(), Box<dyn std::error::Error>>
+{
+    let t_load = Instant::now();
+    let (mut tok, mut emb, name, _kv) = open_embedder(path, ctx)?;
+    let load_s = t_load.elapsed().as_secs_f64();
+    if !emb.is_reranker() {
+        return Err(format!("model {name} is not a reranker (no cls.output.weight); use `squeeze embed`").into());
+    }
+    let t0 = Instant::now();
+    let prompts: Vec<String> = docs.iter().map(|d| emb.rerank_prompt(query, d)).collect();
+    let mut seqs: Vec<Vec<u32>> = Vec::with_capacity(prompts.len());
+    for p in &prompts { seqs.push(tok.encode(p, true)); }
+    let n_tok: usize = seqs.iter().map(|s| s.len()).sum();
+    let mut scores: Vec<f32> = Vec::with_capacity(seqs.len());
+    for s in &seqs { scores.push(emb.rerank_score_ids(s)?); }
+    let total_s = t0.elapsed().as_secs_f64();
+    let mut order: Vec<usize> = (0..docs.len()).collect();
+    order.sort_by(|&a, &b| scores[b].partial_cmp(&scores[a]).unwrap_or(std::cmp::Ordering::Equal).then(a.cmp(&b)));
+    let results = order.iter().map(|&i| {
+        format!("{{\"index\":{i},\"score\":{},\"document\":{}}}",
+            scores[i], squeeze::json::escape(&docs[i]))
+    }).collect::<Vec<_>>().join(",");
+    let scores_json = scores.iter().map(|v| format!("{v}")).collect::<Vec<_>>().join(",");
+    println!("{{\"model\":{},\"query\":{},\"scores\":[{scores_json}],\"results\":[{results}]}}",
+        squeeze::json::escape(&name), squeeze::json::escape(query));
+    eprintln!("load: {load_s:.3}s  rerank: {total_s:.3}s  {n_tok} tokens  {:.1} tok/s  {:.1} pairs/s  {}",
+        n_tok as f64 / total_s.max(1e-9), docs.len() as f64 / total_s.max(1e-9), peak_rss_line());
     Ok(())
 }
 
