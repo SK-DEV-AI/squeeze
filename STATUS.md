@@ -268,7 +268,7 @@ row updates above; this list is the single place to check "did we forget".
 **Decided-against (documented, revisit only on trigger)**
 - Continuous batching/PagedAttention (U2 phase 2): trigger = real multi-client use.
 - Training/fine-tuning: never (inference engine).
-- TurboQuant KV now (fork-only upstream; Q4_0 KV flag first when ≥32K contexts matter).
+- TurboQuant KV now (fork-only upstream; Q4_0 KV flag first when ≥32K contexts matter). Cross-layer KV sharing (MiniCache 2405.14366 / 2KB-Token 2612.40502) researched + measured 2026-12-28: SKIP — adjacent-layer KV cosine ≈0.00 on Qwen3-1.7B/Gemma3 (SLERP replay KL 1.3–1.7 nats), trained shared-codec needs training infeasible in 4GiB + batch-1 payoff ≤1.2×. Report: ../kv-crosslayer-research/REPORT.md. Windowed low-bit KV (kv-window lane) is the pursue path.
 - AWQ/GPTQ format pivot; EAGLE tree speculation; early-exit/Jacobi for dense models; prompt compression; iGPU tier; PGO/BOLT until kernels freeze; SSD KV tiering until RAM pressure measures.
 
 **Hardware-gated**
