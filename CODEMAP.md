@@ -139,7 +139,7 @@ design). README banner is first-person experimental/single-machine — keep it.
 
 ```sh
 cd /home/sk/inference-research/engine
-cargo test --release                                  # 89 pass + 2 integration; 7 ignored (4 GPU parity + benches). NOTE: gemma/qwen35 GPU parity tests silently skip when their /tmp fixtures are missing (see STATUS debt)
+cargo test --release                                  # 93 pass + 2 integration; 10 ignored (GPU parity incl. kv-window KL tests + benches). Fixtures persisted under ../test-fixtures/ with loud asserts (silent-skip era fixed 2026-12-27; see STATUS debt ledger)
 cargo test --release gpu_matches_cpu_logits -- --ignored --nocapture   # GPU parity (needs GPU+models)
 cargo build --release                                 # target-cpu=native via .cargo/config.toml
 ./target/release/squeeze inspect <model.gguf>         # arch/tensors/tokenizer, parse ms
