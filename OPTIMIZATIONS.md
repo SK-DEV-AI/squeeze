@@ -16,15 +16,15 @@ Legend: ✅ applied+measured · 🟡 partial/env-only · ✗ measured null/rejec
 
 | Optimization | qwen2/3 | gemma2/3 | qwen3.5 GDN | qwen3moe | gemma4 | llama | vision | embed |
 |---|---|---|---|---|---|---|---|---|
-| GGUF mmap loader + config resolution | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ⬜ |
-| Tokenizer dispatch (BPE/SPM per file; UGM ⬜ global gap) | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ⬜ |
-| CPU quant kernels (per type, incl. Q5_K/IQ4) | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ⬜ |
-| Phase-aware thread pool (12/12, measured) | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ⬜ |
+| GGUF mmap loader + config resolution | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| Tokenizer dispatch (BPE/SPM per file; UGM ⬜ global gap) | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| CPU quant kernels (per type, incl. Q5_K/IQ4) | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | 🟡 Q8_0 measured, other quants ⬜ |
+| Phase-aware thread pool (12/12, measured) | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
 | Sampling + repeat penalty | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | — |
 | Prefix-KV reuse (server) | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | — |
 | Prompt-lookup speculation (greedy, JSON-guarded) | ✅ | ✅ | 🟡 hybrids excluded by design | ✅ | ⬜ | ✅ | — | — |
 | Safetensors→GGUF converter | ✅ | ✅ | ⬜ | ✅ | ⬜ | ✅ | 🟡 text-only (gemma3) | ⬜ |
-| Q8_0 KV (CPU f16-scales / CUDA f32-scales) | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | — |
+| Q8_0 KV (CPU f16-scales / CUDA f32-scales) | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ CPU (— CUDA, CPU-only v1) |
 
 ## Per-family CUDA (port + measure each time — never assume transfer)
 
@@ -37,7 +37,7 @@ Legend: ✅ applied+measured · 🟡 partial/env-only · ✗ measured null/rejec
 | CUDA graphs decode | ✅ | ✅ | ✅ | ✅ Softmax/Sigmoid default-on | ⬜ | ✅ | ⬜ | ⬜ |
 | Split-KV decode (≥4096 pos) | ✅ | ⬜ | ✅ | ✅ | 🟡 hd≤256 only | ✅ | ⬜ | — |
 | Windowed low-bit KV (K6/K7 cold) | 🟡 env-gated, 0.77× @16K | ⬜ (+V-outlier caution) | ⬜ | ⬜ | ⬜ | ⬜ | — | — |
-| SWA clamp (config-driven) | ✅ | ✅ | — | ✅ | ✅ per-layer-type | ✅ | ✅ via text tower | ⬜ |
+| SWA clamp (config-driven) | ✅ | ✅ | — | ✅ | ✅ per-layer-type | ✅ | ✅ via text tower | 🟡 code-present, unexercised (use_sliding_window=false) |
 
 ## Arch-specific (exist only where the architecture has the structure)
 
@@ -49,6 +49,8 @@ Legend: ✅ applied+measured · 🟡 partial/env-only · ✗ measured null/rejec
 | Device router + faithful glibc expf port | qwen3moe only | Softmax/Sigmoid only; SqrtSoftplus opt-in (dropped trigger) |
 | Gemma softcap / sandwich-norm / shared-KV / PLE paths | gemma2/3/4 modules | per-Gemma-generation; verify per checkpoint |
 | Vision SigLIP+projector (CPU, ~110 s encode) | gemma3-4b only | new VLM = new tower research; CUDA hook ⬜ |
+| Embedding pooling (last-token ✅ measured / mean+CLS 🟡 unit-tested, ⬜ real-file) | embed.rs; RANK decoder head ✅ (Qwen3-Reranker) | BERT-family encoders (mean/CLS) = v2 candidate (nomic/minilm/bge) |
+| Bidirectional attention encoder | ⬜ none | BERT/XLM-R families need new encoder module; pooling code ready |
 | Sparse-attention variants | per checkpoint only (row 25, STATUS) | never generic — dispatch lives in the arch module |
 
 ## Globally measured nulls / decided-against (do not re-try without new evidence)
