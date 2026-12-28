@@ -7,8 +7,9 @@
 > split-KV at long ctx on qwen2/qwen35/moe; MoE grouped prefill 405 tok/s;
 > Gemma4-E2B + Gemma3-4B-vision (CPU) supported. KV-window prototype +
 > speed lane MERGED env-gated 2026-12-28 (0242f28 + speed merge,
-> coordinator-verified); warp-specialized-unpack lane running;
-> embeddings+reranker LANDED 2026-12-28. Public repo = single-commit snapshots
+> coordinator-verified); unpack lane MERGED (speed bar met: beats
+> Q8-split); ring-VRAM lane running; embeddings+reranker LANDED
+> 2026-12-28. Public repo = single-commit snapshots
 > (procedure in CODEMAP). GPU unlock live (toggle activates on next reboot;
 > suspend/resume test still owed by user).
 
@@ -282,7 +283,7 @@ row updates above; this list is the single place to check "did we forget".
 - Continuous batching/PagedAttention (U2 phase 2): trigger = real multi-client use.
 - Training/fine-tuning: never (inference engine).
 - TurboQuant KV now (fork-only upstream; Q4_0 KV flag first when ≥32K contexts matter). Cross-layer KV sharing (MiniCache 2405.14366 / 2KB-Token 2612.40502) researched + measured 2026-12-28: SKIP — adjacent-layer KV cosine ≈0.00 on Qwen3-1.7B/Gemma3 (SLERP replay KL 1.3–1.7 nats), trained shared-codec needs training infeasible in 4GiB + batch-1 payoff ≤1.2×. Report: ../kv-crosslayer-research/REPORT.md. Windowed low-bit KV (kv-window lane) is the pursue path.
-- Windowed KV (K6/V5 cold + 2048 Q8 ring) prototype MEASURED 2026-12-28: quality ✓ (KL ~1e-7 class @8K/16K teacher-forced, 100% argmax, repetitive-text caveat), VRAM projected −31% @32K, speed ✗ 0.35× (sequential demote packer + unpack ALU + 56 launches/token). Env-gated default-off (`SQUEEZE_KV_WINDOW`). Adoption path: (1) rebase+merge DONE 2026-12-28 (0242f28, coordinator-verified: @8701 window-on ≡ Q8-off byte-identical, default path unchanged); (2) speed lane DONE+merged 2026-12-28: parallel demote pack (bulk ~0.1 s), vectorized lo unpack, K7 cold tier (`SQUEEZE_KV_KBITS=7`) — @8.7K parity 0.98×, @16K steady-state 0.77× Q8-split (**don't adopt yet**); real-text KL K7 @16K 0.0034 / 96.5% agree (fox ~1e-7 was window-dominated). (3) warp-specialized unpack lane running; (4) ring-capped Q8 buffers for realized VRAM (projected −26.1% @32K K7, unrealized until ring cap); (5) re-measure @32K realized on 1.7B once ring-capped (32K proto doesn't fit card). Also found: single-shot 16K CLI prefill OOMs on 4GiB (chunked in-process fine) — pre-existing, unrelated.
+- Windowed KV (K6/V5 cold + 2048 Q8 ring) prototype MEASURED 2026-12-28: quality ✓ (KL ~1e-7 class @8K/16K teacher-forced, 100% argmax, repetitive-text caveat), VRAM projected −31% @32K, speed ✗ 0.35× (sequential demote packer + unpack ALU + 56 launches/token). Env-gated default-off (`SQUEEZE_KV_WINDOW`). Adoption path: (1) rebase+merge DONE 2026-12-28 (0242f28, coordinator-verified: @8701 window-on ≡ Q8-off byte-identical, default path unchanged); (2) speed lane DONE+merged 2026-12-28: parallel demote pack (bulk ~0.1 s), vectorized lo unpack, K7 cold tier (`SQUEEZE_KV_KBITS=7`) — @8.7K parity 0.98×, @16K steady-state 0.77× Q8-split (**don't adopt yet**); real-text KL K7 @16K 0.0034 / 96.5% agree (fox ~1e-7 was window-dominated). (3) unpack lane DONE+merged 2026-12-28: root cause was host split parallelism, not unpack latency (cold slices 3072→1024 pos; kernels unchanged) — @8.7K 1.12× / @16K steady 1.07× vs Q8-split, coordinator-verified @8701 (28.96 vs 25.95 tok/s, byte-identical); warp-specialized unpack NOT needed (harness: occupancy-bound). (4) ring-capped Q8 buffers lane running (realized VRAM; projected −26.1% @32K K7); (5) re-measure @32K realized on 1.7B once ring-capped (32K proto doesn't fit card). Also found: single-shot 16K CLI prefill OOMs on 4GiB (chunked in-process fine) — pre-existing, unrelated.
 - AWQ/GPTQ format pivot; EAGLE tree speculation; early-exit/Jacobi for dense models; prompt compression; iGPU tier; PGO/BOLT until kernels freeze; SSD KV tiering until RAM pressure measures.
 
 **Hardware-gated**
@@ -304,7 +305,7 @@ Definition of done for the base engine. Gemma4 (next family candidate) starts on
 - [x] try_capture_graph dedup DONE 2026-12-27 (one shared helper in cuda_common; ~20-line take-out/put-back wrappers remain ×3 by borrow necessity; greedy byte-identical incl. capture+replay)
 - [x] inspect support column DONE 2026-12-27 (shared TypeSupport table from dispatch arms; additive section + UNSUPPORTED warning; all 7 on-disk files fully supported)
 - [x] Polish pass DONE 2026-12-27: full sweep over all 7 on-disk GGUFs (CPU≡CUDA greedy32: identical on 1.7B/gemma-2/qwen35-0.8b/moe-Franken; coherent mid-generation divergences on 0.5B/gemma-3/2B-MTP — numerics class, see debt bullet), server smokes ×4 families (health+completions ✓ all; chat ✓ qwen2 only — gemma3/qwen35/Franken templates hit documented mini-Jinja gaps, loud errors), ignored GPU parity run (2 of 4 silently skip on missing /tmp fixtures — debt bullet below), env-prototype inventory dispositioned keep-with-reason (zero removals), README/CODEMAP/STATUS factual refresh. Evidence: `../test-fixtures/polish-sweep/` (sweep.py/.json/.log, micro-prototypes.md). Remaining user-side item below is the only open checklist line besides trigger-deferred sqrt-softplus
-- [ ] User-side: suspend/resume unlock test + reboot (toggle module activation already built+embedded)
+- [ ] User-side: suspend/resume unlock test still owed. Reboot DONE 2026-12-28 — toggle verified live post-boot (keep_awake=Y, AC hold engaged, device active)
 
 Explicitly NOT base blockers (trigger-gated by decision/hardware): continuous batching, TurboQuant/Q4_0 KV ≥32K, expert streaming (16 GiB), multimodal (checkpoint-gated), PGO/BOLT (kernel-freeze), SSD KV tiering.
 

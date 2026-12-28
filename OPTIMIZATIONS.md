@@ -36,7 +36,7 @@ Legend: ✅ applied+measured · 🟡 partial/env-only · ✗ measured null/rejec
 | FA2 prefill attention | ✅ | ✅ | ⬜ | ⬜ | 🟡 hd≤256 only (hd512 direct) | ✅ | ⬜ | ⬜ |
 | CUDA graphs decode | ✅ | ✅ | ✅ | ✅ Softmax/Sigmoid default-on | ⬜ | ✅ | ⬜ | ⬜ |
 | Split-KV decode (≥4096 pos) | ✅ | ⬜ | ✅ | ✅ | 🟡 hd≤256 only | ✅ | ⬜ | — |
-| Windowed low-bit KV (K6/K7 cold) | 🟡 env-gated, 0.77× @16K | ⬜ (+V-outlier caution) | ⬜ | ⬜ | ⬜ | ⬜ | — | — |
+| Windowed low-bit KV (K6/K7 cold) | 🟡 env-gated, beats Q8-split (1.12× @8.7K / 1.07× @16K); VRAM unrealized (ring ⬜) | ⬜ (+V-outlier caution) | ⬜ | ⬜ | ⬜ | ⬜ | — | — |
 | SWA clamp (config-driven) | ✅ | ✅ | — | ✅ | ✅ per-layer-type | ✅ | ✅ via text tower | 🟡 code-present, unexercised (use_sliding_window=false) |
 
 ## Arch-specific (exist only where the architecture has the structure)
