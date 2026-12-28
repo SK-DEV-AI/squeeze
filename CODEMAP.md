@@ -120,7 +120,8 @@ models only for subagents.
   the lane actually read them (its report should cite doc sections); a
   lane that starts coding before reading gets stopped and sent back.
 
-Re-entry order: **this file → STATUS.md (audit) → README.md (milestone log)** →
+Re-entry order: **this file → STATUS.md (audit) → README.md (milestone log) →
+EXPERIMENTS.md (measured nulls + default-off inventory)** →
 the specific source file(s) whole. Landscape/research: `../REPORT.md`,
 `../deep-opt-research/REPORT.md`, `../model-lab-digest.md`, `UNLOCKS-EVAL.md`.
 

@@ -1,0 +1,74 @@
+# squeeze — experiments & decisions log
+
+Single index of measured experiments (including nulls), default-off features,
+and numerics decisions, so nothing gets re-tried or misremembered. Detail
+lives in STATUS.md (debt ledger), CODEMAP.md (gotchas), Cargo.toml comments,
+and per-lane reports under `../` (private). Numbers are from this box
+(i5-12450H + RTX 2050 SM86 4GiB) unless noted.
+
+## Measured nulls / rejections (tried, measured, not adopted)
+
+| Experiment | Result | Disposition |
+|---|---|---|
+| MMA double-buffered staging (prefill) | WORSE (occupancy), 964 vs 1058 tok/s | reverted |
+| B-operand ldmatrix.trans staging | address modes failed empirical tests | manual B loads kept |
+| A-operand ldmatrix staging | perf-neutral | kept |
+| BN=256/BK64 GEMM tiles | 0.83–1.07× (occupancy-capped); best 64x256w2 1.043×@541 | env-only (`SQUEEZE_MMA_CFG`) |
+| CUTLASS grouped tile swizzling | 0.997×@541 / 1.016×@2161 | env-only (`SQUEEZE_MMA_SWIZZLE`) |
+| Persistent-static tile scheduling | 0.89–0.97× (destroys HW-scheduler L2 locality) | env-only (`SQUEEZE_MMA_PERSIST`) |
+| Expanded-byte weight repack (Q4_K→u8 codes) | 0.968×@541, +1435MiB VRAM | env-only (`SQUEEZE_REPACK`) |
+| Hugepages (MADV_HUGEPAGE) decode | 12.86 vs 12.77–12.99 tok/s (noise) | opt-in (`SQUEEZE_HUGEPAGE=1`) |
+| Release-profile variants (thin-LTO, opt2/z/s, ICF, static-reloc, PGO) | all failed guards; current profile optimal | recorded in Cargo.toml |
+| Size-adaptive thread defaults | ±noise (≤3% unprovable under desktop load) | flat 12/12 stands |
+| FA2 query-block 32/48 | 0.83–0.90× (occupancy halves) | env-only (`SQUEEZE_FA2_QB`) |
+| CPU MTP speculation | correct, acceptance 0.66–0.70, but 0.60–0.69× (verify streaming-bound) | default-off (`SQUEEZE_MTP_N=2`) |
+| CUDA MTP (token-loop verify) | 0.51–0.54× nospec | default-off |
+| CUDA MTP (batched dp4a verify) | 0.83–0.88× nospec, bitwise vs token-loop | default-off |
+| CUDA MTP (graph-captured drafts) | +0.1% over batched (DRAM-floor bound) | env-only (`SQUEEZE_MTP_GRAPH=1`) |
+| GPU-unlock effect on squeeze prefill | tensor bench 2×, squeeze +1–2% (staging-bound) | unlock left installed; toggle module built |
+| E-core-only decode | 68% of P-core speed (no free lunch) | not used |
+| Q5_0/Q4_0 small-T CPU matmat extension | measured slower than direct path | rejected |
+| TurboQuant KV | upstream fork-only/closed; windowed low-bit KV preferred path | deferred (see kv-window lane) |
+
+## Default-off / opt-in features (implemented, measured, off by decision)
+
+| Feature | Enable | Why off |
+|---|---|---|
+| MTP draft speculation (CPU+CUDA) | `SQUEEZE_MTP_N=2` | slower than plain decode on this box (see above) |
+| Fast GDN scan modes 1/2/4 | `SQUEEZE_GDN_VEC=1\|2\|4` | +36–45% CPU prefill but flips greedy tokens (numerics decision 2026-12-27: keep bit-exact mode 3 default) |
+| MoE SqrtSoftplus graphs | `SQUEEZE_MOE_GRAPHS=1` forces | logf not bit-ported; only used by 284B+ DeepSeek (no small model) |
+| BN256 / swizzle / persistent GEMM tiles | `SQUEEZE_MMA_CFG=64x256\|64x256w2`, `SQUEEZE_MMA_SWIZZLE`, `SQUEEZE_MMA_PERSIST` | measured ≤1.07× / slower |
+| Expanded-byte weight repack | `SQUEEZE_REPACK=1` | 0.968× |
+| Hugepages | `SQUEEZE_HUGEPAGE=1` | measured null |
+
+## Numerics decisions (2026-12-27, user-delegated/coordinator)
+
+- **Bitwise exactness is the default everywhere.** Numerics-changing
+  optimizations (Stream-K/split-K, fast scan modes) require explicit
+  sanction per case; none are adopted.
+- **MTP transparency:** accepted in principle *when/if* MTP is ever
+  enabled (near-tie divergence vs non-speculative is industry-normal).
+  Moot while MTP is off.
+- **Bit-exactness exceptions that ARE default:** bf16-activation MMA
+  prefill (bitwise-identical inputs by construction), packed staging
+  (bitwise tiles), grouped MoE prefill (bitwise vs per-token), split-KV
+  (partials reassociate — greedy-identical on all tests; see gotcha 15
+  for the combine-kernel bug this discipline eventually caught).
+
+## Bugs found by the verification discipline (why exactness matters)
+
+- CUDA Q5_K dequant qh bit-plane indexing (case 13) — wrong for elements
+  ≥64 of each block; survived an early "exact vs gguf-py" check that only
+  sampled part of the block. CODEMAP gotcha 14.
+- Split-KV combine kernel weighted numerators by the per-slice softmax
+  denominator `l_s` — distorted all ≥4096-token GPU decode since M31;
+  passed text checks for days because test prompts were repetitive.
+  CODEMAP gotcha 15. Lesson: value-level reference tests for any
+  partial-merge kernel; text-identical on easy prompts proves nothing.
+- Dense Q/attn buffers sized by `embd` instead of `heads*head_dim`
+  (latent until an explicit-head_dim dense geometry appears).
+- `bias_batched` missing type argument in cuda_qwen35 (unreachable on
+  current files; fixed by CudaCommon unification).
+- Owner's `libm` `expf` vs CUDA `expf` last-ulp divergence in MoE router
+  (1/3072) — solved by faithful port of this box's glibc expf (0
+  mismatches over ~18M inputs vs host).
