@@ -271,9 +271,16 @@ impl<'m> Gemma<'m> {
         Ok(&self.logits)
     }
 
-    fn forward_prompt_inner(&mut self, ids: &[u32], start_pos: usize, all_logits: bool) -> Res<Vec<f32>> {
+    fn forward_prompt_inner(&mut self, ids: &[u32], start_pos: usize, all_logits: bool,
+                            embd_overrides: &[(usize, &[f32])]) -> Res<Vec<f32>> {
         if ids.is_empty() { return Err("empty prompt".into()); }
         let t_count = ids.len();
+        for w in embd_overrides.windows(2) {
+            if w[0].0 >= w[1].0 { return Err("image embedding overrides not strictly increasing".into()); }
+        }
+        if let Some(&(last, _)) = embd_overrides.last() {
+            if last >= t_count { return Err("image embedding override index out of prompt".into()); }
+        }
         if start_pos + t_count > self.kv_cap { return Err("kv cache capacity exceeded".into()); }
         let embd = self.cfg.embedding_length as usize;
         let ff = self.cfg.feed_forward_length as usize;
@@ -310,12 +317,25 @@ impl<'m> Gemma<'m> {
             let (per, bb, _) = crate::gguf::type_block(t.ty).unwrap();
             let rb = embd / per as usize * bb as usize;
             let bytes = self.m.tensor_bytes(t);
+            let mut ov = embd_overrides.iter();
             for (idx, &id) in ids.iter().enumerate() {
                 if id as usize >= self.vocab { return Err("token id out of vocab".into()); }
-                let row = &bytes[id as usize * rb..(id as usize + 1) * rb];
-                quant::dequant_row(t.ty, row, &mut x[idx * embd..(idx + 1) * embd])
-                    .map_err(|e| e.to_string())?;
-                for val in x[idx * embd..(idx + 1) * embd].iter_mut() { *val *= emb_scale; }
+                // Multimodal override rows (projector output) replace the token
+                // embedding verbatim — no sqrt(embd) scaling (llama.cpp
+                // build_inp_embd bypass for encoded image embeddings).
+                let overridden = ov.clone().next().is_some_and(|(oi, _)| *oi == idx);
+                if overridden {
+                    let (_, orow) = ov.next().unwrap();
+                    if orow.len() != embd {
+                        return Err(format!("image embedding row {idx}: {} dims, want {embd}", orow.len()));
+                    }
+                    x[idx * embd..(idx + 1) * embd].copy_from_slice(orow);
+                } else {
+                    let row = &bytes[id as usize * rb..(id as usize + 1) * rb];
+                    quant::dequant_row(t.ty, row, &mut x[idx * embd..(idx + 1) * embd])
+                        .map_err(|e| e.to_string())?;
+                    for val in x[idx * embd..(idx + 1) * embd].iter_mut() { *val *= emb_scale; }
+                }
                 let pos = start_pos + idx;
                 for i in 0..half {
                     let ang = pos as f32 * freqs_main[i];
@@ -474,12 +494,20 @@ impl<'m> Gemma<'m> {
     }
 
     pub fn forward_prompt(&mut self, ids: &[u32], start_pos: usize) -> Res<&[f32]> {
-        self.logits = self.forward_prompt_inner(ids, start_pos, false)?;
+        self.logits = self.forward_prompt_inner(ids, start_pos, false, &[])?;
         Ok(&self.logits)
     }
 
+    /// Multimodal prefill: `overrides` maps prompt-relative positions to
+    /// projector embedding rows (copied verbatim, unscaled).
+    pub fn forward_prompt_embd(&mut self, ids: &[u32], start_pos: usize,
+                               overrides: &[(usize, &[f32])]) -> Res<Vec<f32>> {
+        self.logits = self.forward_prompt_inner(ids, start_pos, false, overrides)?;
+        Ok(self.logits.clone())
+    }
+
     pub fn forward_prompt_all(&mut self, ids: &[u32], start_pos: usize) -> Res<Vec<f32>> {
-        self.forward_prompt_inner(ids, start_pos, true)
+        self.forward_prompt_inner(ids, start_pos, true, &[])
     }
 }
 

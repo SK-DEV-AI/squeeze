@@ -14,7 +14,7 @@ fn usage() -> ! {
     eprintln!("  squeeze inspect <model.gguf> [--max-tensors N]");
     eprintln!("  squeeze config <model.gguf>");
     eprintln!("  squeeze tokenize <model.gguf> <text...>");
-    eprintln!("  squeeze run <model.gguf> <max_tokens> <prompt...>");
+    eprintln!("  squeeze run <model.gguf> <max_tokens> <prompt...> [--image <img> --mmproj <mmproj.gguf>]");
     eprintln!("  squeeze serve <model.gguf> [--port N] [--ctx N]");
     eprintln!("  squeeze convert <hf-dir> <out.gguf>");
     eprintln!("  squeeze version");
@@ -85,8 +85,20 @@ fn real_main() -> i32 {
         Some("run") => {
             let path = args.get(2).unwrap_or_else(|| usage());
             let max_tokens: usize = args.get(3).and_then(|s| s.parse().ok()).unwrap_or(32);
-            let prompt = args[4..].join(" ");
-            match run_generate(std::path::Path::new(path), &prompt, max_tokens) {
+            // Pull --image/--mmproj pairs out of the prompt tail.
+            let mut image: Option<std::path::PathBuf> = None;
+            let mut mmproj: Option<std::path::PathBuf> = None;
+            let mut prompt_words: Vec<String> = Vec::new();
+            let mut i = 4;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--image" => { image = args.get(i + 1).map(std::path::PathBuf::from); i += 2; }
+                    "--mmproj" => { mmproj = args.get(i + 1).map(std::path::PathBuf::from); i += 2; }
+                    other => { prompt_words.push(other.to_string()); i += 1; }
+                }
+            }
+            let prompt = prompt_words.join(" ");
+            match run_generate(std::path::Path::new(path), &prompt, max_tokens, image.as_deref(), mmproj.as_deref()) {
                 Ok(()) => 0,
                 Err(e) => { eprintln!("error: {e}"); 1 }
             }
@@ -151,13 +163,18 @@ fn generate_loop(
     max_tokens: usize,
     cpu_style: bool,
     extras: bool,
+    embd_overrides: &[(usize, &[f32])],
 ) -> Result<(), Box<dyn std::error::Error>>
 {
     use std::io::Write;
     let t_pre = Instant::now();
     let mut next_id: u32;
     {
-        let logits = model.forward_prompt(prompt_ids, 0)?;
+        let logits = if embd_overrides.is_empty() {
+            model.forward_prompt(prompt_ids, 0)?
+        } else {
+            model.forward_prompt_embd(prompt_ids, 0, embd_overrides)?
+        };
         if extras && !cpu_style && std::env::var_os("SQUEEZE_DEBUG_LOGITS").is_some() {
             eprintln!("prompt logits[0..3]={:?} argmax={}", &logits[..3], argmax(&logits));
         }
@@ -202,15 +219,59 @@ fn generate_loop(
     Ok(())
 }
 
-fn run_generate(path: &std::path::Path, prompt: &str, max_tokens: usize)
+fn run_generate(path: &std::path::Path, prompt: &str, max_tokens: usize,
+                image_path: Option<&std::path::Path>, mmproj_path: Option<&std::path::Path>)
     -> Result<(), Box<dyn std::error::Error>>
 {
-    let cuda = std::env::var_os("SQUEEZE_CUDA").is_some_and(|v| v != "0");
+    let mut cuda = std::env::var_os("SQUEEZE_CUDA").is_some_and(|v| v != "0");
     let t0 = Instant::now();
     let m = gguf::Model::open(path)?;
     let cfg = ArchConfig::from_model(&m).map_err(|e| e.to_string())?;
     let mut tok = Tokenizer::from_model(&m)?;
-    let prompt_ids = tok.encode(prompt, true);
+    // Multimodal: Gemma3 chat shape with one image span, expanded to soft
+    // tokens and overridden with projector embeddings (CPU Gemma only —
+    // the CUDA tower has no embedding-override hook yet).
+    let mmproj_model;
+    let vision;
+    let encoded_img: Vec<f32>;
+    let mut embd_overrides: Vec<(usize, Vec<f32>)> = Vec::new();
+    let prompt_ids: Vec<u32>;
+    if let Some(img_path) = image_path {
+        let mp = mmproj_path.map(|p| p.to_path_buf())
+            .or_else(|| std::env::var("SQUEEZE_MMPROJ").ok().map(std::path::PathBuf::from))
+            .ok_or("--image requires --mmproj <mmproj.gguf> (or SQUEEZE_MMPROJ)")?;
+        if cuda {
+            eprintln!("warning: --image forces the CPU backend (no CUDA embedding-override hook yet)");
+            cuda = false;
+        }
+        mmproj_model = gguf::Model::open(&mp)?;
+        vision = squeeze::arch::multimodal::VisionTower::new(&mmproj_model)
+            .map_err(|e| e.to_string())?;
+        let text = format!("<start_of_turn>user\n<start_of_image><end_of_image>{prompt}<end_of_turn>\n<start_of_turn>model\n");
+        let base_ids = tok.encode(&text, true);
+        let tok_id = |name: &str| tok.tokens.iter().position(|t| *t == name.as_bytes()).map(|i| i as u32);
+        let (Some(start_id), Some(end_id)) = (tok_id("<start_of_image>"), tok_id("<end_of_image>")) else {
+            return Err("tokenizer lacks <start_of_image>/<end_of_image>".into());
+        };
+        let n_soft = vision.n_soft_tokens();
+        let (expanded, spans) = squeeze::arch::multimodal::expand_image_spans(
+            &base_ids, start_id, end_id, tok.bos_id.unwrap_or(0), n_soft).map_err(|e| e.to_string())?;
+        if spans.len() != 1 { return Err(format!("expected 1 image span, got {}", spans.len()).into()); }
+        let bytes = std::fs::read(img_path)?;
+        let t_enc = Instant::now();
+        encoded_img = vision.encode_image(&bytes).map_err(|e| e.to_string())?;
+        eprintln!("vision encode: {:.2}s ({} soft tokens)", t_enc.elapsed().as_secs_f64(), n_soft);
+        let dim = vision.proj_dim();
+        for r in 0..n_soft {
+            embd_overrides.push((spans[0] + r, encoded_img[r * dim..(r + 1) * dim].to_vec()));
+        }
+        prompt_ids = expanded;
+    } else {
+        prompt_ids = tok.encode(prompt, true);
+        encoded_img = Vec::new();
+        let _ = &encoded_img;
+    }
+    let override_refs: Vec<(usize, &[f32])> = embd_overrides.iter().map(|(i, r)| (*i, r.as_slice())).collect();
     let total_ctx = prompt_ids.len() + max_tokens + 1;
     if total_ctx > cfg.context_length as usize { return Err("prompt+gen exceeds context".into()); }
     let backend = if cuda { squeeze::arch::Backend::Cuda } else { squeeze::arch::Backend::Cpu };
@@ -232,7 +293,7 @@ fn run_generate(path: &std::path::Path, prompt: &str, max_tokens: usize)
     };
     let mut model = squeeze::arch::make_decoder(backend, &m, cfg, total_ctx, split)?;
     eprintln!("{label}");
-    generate_loop(&mut *model, &mut tok, &prompt_ids, max_tokens, !cuda, extras)
+    generate_loop(&mut *model, &mut tok, &prompt_ids, max_tokens, !cuda, extras, &override_refs)
 }
 
 fn run_config(path: &std::path::Path) -> Result<(), Box<dyn std::error::Error>> {
