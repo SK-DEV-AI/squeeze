@@ -28,10 +28,12 @@
 //!    checks CPU+CUDA vs a known-good baseline on a real file.
 pub mod cuda_common;
 pub mod cuda_gemma;
+pub mod cuda_gemma4;
 pub mod cuda_qwen35;
 pub mod cuda_qwen3moe;
 pub mod cuda_qwen2;
 pub mod gemma;
+pub mod gemma4;
 pub mod qwen2;
 pub mod qwen35;
 pub mod qwen3moe;
@@ -102,10 +104,11 @@ pub fn make_decoder<'m>(
     // Unknown archs are a loud error in both arms — no silent dense
     // fallback (a new family must add its arm here deliberately).
     let unsupported = |arch: &str| -> String {
-        format!("unsupported arch '{arch}' (supported: qwen2, qwen3, llama, gemma2, gemma3, qwen35, qwen3moe)")
+        format!("unsupported arch '{arch}' (supported: qwen2, qwen3, llama, gemma2, gemma3, gemma4, qwen35, qwen3moe)")
     };
     Ok(match backend {
         Backend::Cpu => match cfg.arch.as_str() {
+            "gemma4" => Box::new(gemma4::Gemma4::new(m, cfg, kv_cap)?),
             "gemma2" | "gemma3" => Box::new(gemma::Gemma::new(m, cfg, kv_cap)?),
             "qwen35" => Box::new(qwen35::Qwen35::new(m, cfg, kv_cap)?),
             "qwen3moe" => Box::new(qwen3moe::Qwen3Moe::new(m, cfg, kv_cap)?),
@@ -117,6 +120,7 @@ pub fn make_decoder<'m>(
                 return Err("qwen3moe: hybrid GPU-layer split not implemented; use full CUDA or SQUEEZE_GPU_LAYERS=0 (CPU)".into());
             }
             match cfg.arch.as_str() {
+                "gemma4" => Box::new(cuda_gemma4::CudaGemma4::new(m, cfg, kv_cap)?),
                 "qwen35" => Box::new(cuda_qwen35::CudaQwen35::new(m, cfg, kv_cap)?),
                 "gemma2" | "gemma3" => Box::new(cuda_gemma::CudaGemma::new(m, cfg, kv_cap)?),
                 "qwen3moe" => Box::new(cuda_qwen3moe::CudaQwen3Moe::new(m, cfg, kv_cap)?),

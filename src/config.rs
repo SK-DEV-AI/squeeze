@@ -184,6 +184,22 @@ pub struct ArchConfig {
     pub full_attention_interval: Option<u64>,
     /// GDN geometry for hybrid archs (None on dense archs).
     pub gdn: Option<GdnCfg>,
+    /// SWA-layer head dim (`{arch}.attention.key_length_swa`, Gemma4);
+    /// None = use head_dim() for every layer.
+    pub head_dim_swa: Option<u64>,
+    /// SWA-layer rope width (`{arch}.rope.dimension_count_swa`, Gemma4).
+    pub rope_dim_count_swa: Option<u64>,
+    /// Trailing layers that share KV with an earlier layer
+    /// (`{arch}.attention.shared_kv_layers`, Gemma4); 0 = every layer
+    /// owns KV. Shared layers carry no K/V tensors (see kv_source).
+    pub shared_kv_layers: u64,
+    /// Per-layer embedding width (`{arch}.embedding_length_per_layer_input`,
+    /// Gemma4 E2B/E4B); 0 = no per-layer embeddings.
+    pub embd_per_layer: u64,
+    /// Per-layer FFN intermediate sizes (len == block_count). GGUF writers
+    /// emit `{arch}.feed_forward_length` as a scalar normally, but Gemma4
+    /// shared-KV tail layers are double-wide (per-layer array).
+    pub ff_lengths: Vec<u64>,
 }
 
 /// Resolve per-layer SWA flags. Sources, in priority order:
@@ -614,6 +630,142 @@ pub fn validate_qwen35_tensors(
     Ok(Qwen35Validated { kv_dim, q_dim, n_rot, kv_slot_of_layer, gdn_slot_of_layer, n_full, n_gdn })
 }
 
+/// Per-layer FFN lengths from `{arch}.feed_forward_length`: scalar →
+/// broadcast; per-layer array (Gemma4 shared-KV tail is double-wide) →
+/// as written, loud error on length mismatch.
+fn ff_lengths_for(m: &Model, arch: &str, block_count: u64) -> Result<Vec<u64>, String> {
+    let key = format!("{arch}.feed_forward_length");
+    let n = block_count as usize;
+    match m.meta(&key) {
+        None => Ok(vec![0; n]),
+        Some(v) => {
+            if let Some(x) = v.as_u64() { return Ok(vec![x; n]); }
+            if let MetaValue::Array { elem_type, len, range } = v {
+                let (et, ln, rg) = (*elem_type, *len as usize, range.clone());
+                if ln != n {
+                    return Err(format!("{key}: per-layer length {ln} != block_count {n}"));
+                }
+                let bytes = m.bytes();
+                let mut out = Vec::with_capacity(ln);
+                for i in 0..ln {
+                    let x = match et {
+                        4 => u32::from_le_bytes(bytes[rg.start + i * 4..rg.start + i * 4 + 4].try_into().map_err(|_| format!("{key}: truncated"))?) as u64,
+                        5 => i32::from_le_bytes(bytes[rg.start + i * 4..rg.start + i * 4 + 4].try_into().map_err(|_| format!("{key}: truncated"))?) as u64,
+                        10 => u64::from_le_bytes(bytes[rg.start + i * 8..rg.start + i * 8 + 8].try_into().map_err(|_| format!("{key}: truncated"))?),
+                        other => return Err(format!("{key}: unsupported array elem type {other}")),
+                    };
+                    out.push(x);
+                }
+                Ok(out)
+            } else {
+                Ok(vec![0; n])
+            }
+        }
+    }
+}
+
+/// Resolved tensors for one Gemma4 layer. K/V (and K-norm) exist only on
+/// KV-owning layers; shared-KV layers read the source layer's KV
+/// (see ArchConfig::kv_source).
+#[derive(Debug, Clone, Copy)]
+pub struct Gemma4LayerTensors {
+    pub attn_norm: usize, pub attn_q: usize,
+    pub attn_q_norm: Option<usize>,
+    pub attn_k: Option<usize>, pub attn_k_norm: Option<usize>, pub attn_v: Option<usize>,
+    pub attn_out: usize,
+    pub attn_post_norm: usize,
+    pub ffn_norm: usize, pub ffn_gate: usize, pub ffn_up: usize, pub ffn_down: usize,
+    pub ffn_post_norm: usize,
+    pub out_scale: Option<usize>,
+    pub per_layer_inp_gate: Option<usize>, pub per_layer_proj: Option<usize>,
+    pub per_layer_post_norm: Option<usize>,
+}
+
+/// Resolved Gemma4 globals (per-layer embeddings + shared rope_freqs).
+#[derive(Debug, Clone, Copy)]
+pub struct Gemma4Globals {
+    pub per_layer_tok_embd: Option<usize>,
+    pub per_layer_model_proj: Option<usize>,
+    pub per_layer_proj_norm: Option<usize>,
+    /// Precomputed proportional-rope inv frequencies for full layers
+    /// (len head_dim_full/2); None when the file has no such tensor.
+    pub rope_freqs: Option<usize>,
+}
+
+/// Resolve Gemma4 layer/global tensors (mirrors resolve_layers /
+/// resolve_hybrid_layers). Shared-KV layers must lack K/V tensors;
+/// KV-owning layers must have them — mismatches are loud errors.
+pub fn resolve_gemma4_layers(m: &Model, cfg: &ArchConfig) -> Result<(Vec<Gemma4LayerTensors>, Gemma4Globals), String> {
+    let idx = |name: &str| -> Result<usize, String> {
+        m.tensors().iter().position(|t| t.name == name).ok_or_else(|| format!("missing tensor {name}"))
+    };
+    let idx_opt = |name: &str| m.tensors().iter().position(|t| t.name == name);
+    let mut layers = Vec::with_capacity(cfg.block_count as usize);
+    for i in 0..cfg.block_count as usize {
+        let p = |s: &str| format!("blk.{i}.{s}");
+        let own_kv = cfg.has_kv(i);
+        let (attn_k, attn_k_norm, attn_v) = if own_kv {
+            (Some(idx(&p("attn_k.weight"))?), idx_opt(&p("attn_k_norm.weight")), Some(idx(&p("attn_v.weight"))?))
+        } else {
+            if idx_opt(&p("attn_k.weight")).is_some() || idx_opt(&p("attn_v.weight")).is_some() {
+                return Err(format!("gemma4 layer {i}: shared-KV layer carries K/V tensors (unexpected layout)"));
+            }
+            (None, None, None)
+        };
+        layers.push(Gemma4LayerTensors {
+            attn_norm: idx(&p("attn_norm.weight"))?,
+            attn_q: idx(&p("attn_q.weight"))?,
+            attn_q_norm: idx_opt(&p("attn_q_norm.weight")),
+            attn_k, attn_k_norm, attn_v,
+            attn_out: idx(&p("attn_output.weight"))?,
+            attn_post_norm: idx_opt(&p("attn_post_norm.weight"))
+                .or_else(|| idx_opt(&p("post_attention_norm.weight")))
+                .ok_or_else(|| format!("missing tensor {}", p("post_attention_norm.weight")))?,
+            ffn_norm: idx(&p("ffn_norm.weight"))?,
+            ffn_gate: idx(&p("ffn_gate.weight"))?,
+            ffn_up: idx(&p("ffn_up.weight"))?,
+            ffn_down: idx(&p("ffn_down.weight"))?,
+            ffn_post_norm: idx_opt(&p("ffn_post_norm.weight"))
+                .or_else(|| idx_opt(&p("post_ffw_norm.weight")))
+                .ok_or_else(|| format!("missing tensor {}", p("post_ffw_norm.weight")))?,
+            out_scale: idx_opt(&p("layer_output_scale.weight")),
+            per_layer_inp_gate: idx_opt(&p("inp_gate.weight")),
+            per_layer_proj: idx_opt(&p("proj.weight")),
+            per_layer_post_norm: idx_opt(&p("post_norm.weight")),
+        });
+    }
+    let globals = Gemma4Globals {
+        per_layer_tok_embd: idx_opt("per_layer_token_embd.weight"),
+        per_layer_model_proj: idx_opt("per_layer_model_proj.weight"),
+        per_layer_proj_norm: idx_opt("per_layer_proj_norm.weight"),
+        rope_freqs: idx_opt("rope_freqs.weight"),
+    };
+    if cfg.embd_per_layer > 0
+        && (globals.per_layer_tok_embd.is_none() || globals.per_layer_model_proj.is_none() || globals.per_layer_proj_norm.is_none()) {
+        return Err("gemma4: embedding_length_per_layer_input > 0 but per-layer embedding tensors missing".into());
+    }
+    Ok((layers, globals))
+}
+
+/// Gemma4 proportional-rope rotated width for full layers, derived from
+/// the GGUF `rope_freqs.weight` divisor tensor (1.0 = rotated pair,
+/// huge = identity): rotated pairs = leading entries equal to 1.0.
+/// Falls back to the full-layer head dim when the tensor is absent.
+pub fn gemma4_rope_dim_full(m: &Model, cfg: &ArchConfig, globals: &Gemma4Globals) -> Result<usize, String> {
+    match globals.rope_freqs {
+        Some(ti) => {
+            let t = &m.tensors()[ti];
+            let n = t.dims[0] as usize;
+            let mut ff = vec![0f32; n];
+            crate::quant::dequant_row(t.ty, m.tensor_bytes(t), &mut ff).map_err(|e| format!("rope_freqs: {e}"))?;
+            let rotated_pairs = ff.iter().take_while(|&&v| v == 1.0).count();
+            if rotated_pairs == 0 { return Err("gemma4: rope_freqs has no rotated pairs".into()); }
+            Ok(2 * rotated_pairs)
+        }
+        None => Ok(cfg.head_dim() as usize),
+    }
+}
+
 impl ArchConfig {
     pub fn from_model(m: &Model) -> Result<Self, String> {
         let arch = m.get_str("general.architecture")
@@ -705,7 +857,11 @@ impl ArchConfig {
             };
             (kinds, dim_count, sections, interval, Some(gdn_cfg))
         } else {
-            let gguf_pattern = m.i32_array(&format!("{arch}.attention.sliding_window_pattern"));
+            // Writers vary the element type (gemma4 files emit BOOL/1-byte
+            // here; gemma3/qwen emit I32) — accept both via bool_array.
+            let gguf_pattern = m.i32_array(&format!("{arch}.attention.sliding_window_pattern"))
+                .or_else(|| bool_array(m, &format!("{arch}.attention.sliding_window_pattern"))
+                    .map(|v| v.iter().map(|&b| if b { 1 } else { 0 }).collect()));
             let kinds = resolve_layer_kinds(&arch, block_count, sliding, gguf_pattern);
             (kinds, get("rope.dimension_count"),
              m.i32_array(&format!("{arch}.rope.dimension_sections")),
@@ -753,10 +909,48 @@ impl ArchConfig {
             rope_sections,
             full_attention_interval,
             gdn,
+            head_dim_swa: get("attention.key_length_swa"),
+            rope_dim_count_swa: get("rope.dimension_count_swa"),
+            shared_kv_layers: get("attention.shared_kv_layers").unwrap_or(0),
+            embd_per_layer: get("embedding_length_per_layer_input").unwrap_or(0),
+            ff_lengths: ff_lengths_for(m, &arch, block_count)?,
         })
     }
     pub fn head_dim(&self) -> u64 {
         self.head_dim_override.unwrap_or(self.embedding_length / self.head_count.max(1))
+    }
+    /// Head dim for one layer (Gemma4: SWA layers use key_length_swa).
+    pub fn head_dim_for(&self, layer: usize) -> u64 {
+        if self.is_swa(layer) {
+            if let Some(hd) = self.head_dim_swa { return hd; }
+        }
+        self.head_dim()
+    }
+    /// Rope width for one layer (Gemma4: SWA layers use dimension_count_swa).
+    pub fn rope_dim_for(&self, layer: usize) -> u64 {
+        if self.is_swa(layer) {
+            if let Some(rd) = self.rope_dim_count_swa { return rd; }
+        }
+        self.rope_dim_count.unwrap_or_else(|| self.head_dim_for(layer))
+    }
+    /// FFN intermediate size for one layer (Gemma4 per-layer array).
+    pub fn ff_for(&self, layer: usize) -> u64 {
+        self.ff_lengths.get(layer).copied().filter(|&v| v > 0).unwrap_or(self.feed_forward_length)
+    }
+    /// First layer index that does NOT own KV (shared-KV tail start).
+    pub fn kv_from_start(&self) -> usize {
+        (self.block_count as usize).saturating_sub(self.shared_kv_layers as usize)
+    }
+    /// Does this layer own (write) KV? False for Gemma4 shared-KV tail.
+    pub fn has_kv(&self, layer: usize) -> bool {
+        layer < self.kv_from_start()
+    }
+    /// KV source layer for a shared-KV layer (llama.cpp gemma4 rule:
+    /// last own-KV layer of the same SWA type). Identity for own-KV layers.
+    pub fn kv_source(&self, layer: usize) -> usize {
+        if self.has_kv(layer) { return layer; }
+        let from = self.kv_from_start();
+        from.saturating_sub(if self.is_swa(layer) { 2 } else { 1 })
     }
     pub fn layer_kind(&self, layer: usize) -> LayerKind {
         self.layer_kinds.get(layer).copied().unwrap_or(LayerKind::Full)
@@ -840,6 +1034,8 @@ mod tests {
             expert_weights_norm_eps: 0.0, expert_gating: ExpertGating::Softmax,
             trunk_layers: 4, nextn_predict_layers: 0, rope_dim_count: None,
             rope_sections: None, full_attention_interval: None, gdn: None,
+            head_dim_swa: None, rope_dim_count_swa: None, shared_kv_layers: 0,
+            embd_per_layer: 0, ff_lengths: vec![1024; 4],
         }
     }
     #[test]
