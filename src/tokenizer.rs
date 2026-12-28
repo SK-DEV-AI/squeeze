@@ -116,7 +116,7 @@ impl<'a> Tokenizer<'a> {
         let bos = m.get_u64("tokenizer.ggml.bos_token_id").map(|v| v as u32);
         let eos = m.get_u64("tokenizer.ggml.eos_token_id").map(|v| v as u32);
         let kind = match m.get_str("tokenizer.ggml.model") {
-            Some("llama") => TokKind::Spm,
+            Some("llama") | Some("gemma4") => TokKind::Spm,
             _ => TokKind::Bpe,
         };
         // `pre` only matters for BPE; SPM GGUFs may carry "default" (llama.cpp

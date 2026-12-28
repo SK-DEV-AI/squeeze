@@ -3636,3 +3636,256 @@ extern "C" __global__ void gemv_q4k_int8_kernel_graph(const uint8_t* __restrict_
     for (int o = 16; o > 0; o >>= 1) acc += __shfl_down_sync(0xffffffffu, acc, o);
     if (lane == 0) y[row] = acc;
 }
+
+// ---- gemma4 appends (2026-12-27): PLE gate gelu, elementwise mul,
+// weightless per-head V RMSNorm (grid: x = kv_heads, y = t_count). ----
+
+extern "C" __global__ void gelu_kernel(const float* __restrict__ g, float* __restrict__ out, int n) {
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x) {
+        float gv = g[i];
+        out[i] = 0.5f * gv * (1.0f + erff(gv * 0.7071067811865476f));
+    }
+}
+
+extern "C" __global__ void mul_kernel(const float* __restrict__ a, const float* __restrict__ b,
+                                      float* __restrict__ out, int n) {
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x) {
+        out[i] = a[i] * b[i];
+    }
+}
+
+// out[t*n + j] = a[t*n + j] * b[t*stride_b + off_b + j]  (in-place a == out ok)
+extern "C" __global__ void mul_gather_kernel(const float* __restrict__ a, const float* __restrict__ b,
+                                             float* __restrict__ out, int n_per_row, int stride_b,
+                                             int off_b, int rows) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    int total = rows * n_per_row;
+    if (idx >= total) return;
+    int j = idx % n_per_row;
+    int t = idx / n_per_row;
+    out[idx] = a[idx] * b[t * stride_b + off_b + j];
+}
+
+// Weightless per-head RMSNorm for V (gemma4): v *= rsqrt(mean(v^2) + eps)
+// per head row; grid (heads_kv, t_count), row pitch = stride.
+extern "C" __global__ void vnorm_kernel(float* __restrict__ v, int hd, int stride, float eps) {
+    __shared__ float inv_s;
+    float* base = v + (size_t)blockIdx.y * stride + blockIdx.x * hd;
+    if (threadIdx.x == 0) {
+        float ms = 0.0f;
+        for (int j = 0; j < hd; ++j) { float x = base[j]; ms += x * x; }
+        inv_s = rsqrtf(ms / (float)hd + eps);
+    }
+    __syncthreads();
+    for (int j = threadIdx.x; j < hd; j += blockDim.x) {
+        base[j] *= inv_s;
+    }
+}
+
+// ---- gemma4 generic-hd attention (2026-12-27) ----
+// attn_kernel_q8{,_graph} and attn_batched_kernel_q8 accumulate V into
+// only two elements per thread (j0=tid, j1=tid+128), silently dropping
+// head dims >= 256. These variants loop the accumulator over 256-wide
+// chunks (4 accumulators => hd up to 1024) with otherwise identical
+// math/order. Used when hd > 256 (gemma4 full layers, hd=512).
+
+extern "C" __global__ void attn_kernel_q8g(const float* __restrict__ q, const int8_t* __restrict__ kc,
+                                           const float* __restrict__ ks, const int8_t* __restrict__ vc,
+                                           const float* __restrict__ vs, float* __restrict__ out,
+                                           int pos, int hd, int group, int kv_dim, int cap, float scale, int swa_window, float softcap) {
+    __shared__ float scores[128];
+    __shared__ float red[4];
+    int head = blockIdx.x;
+    int kvh = (head / group) * hd;
+    int tid = threadIdx.x;
+    int nps = kv_dim / 32;
+    float m = -1e30f, l = 0.0f;
+    float accs[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    int start0 = (swa_window > 0 && pos - swa_window + 1 > 0) ? pos - swa_window + 1 : 0;
+    for (int base = start0; base <= pos; base += 128) {
+        int tt = base + tid;
+        if (tt <= pos) {
+            const float* qh = q + head * hd;
+            const int8_t* krow = kc + (size_t)tt * kv_dim + kvh;
+            const float* ksc = ks + (size_t)tt * nps;
+            float s = 0.0f;
+            #pragma unroll 8
+            for (int j = 0; j < hd; ++j) s += qh[j] * (float)krow[j] * ksc[(kvh + j) / 32];
+            { float ss = s * scale; scores[tid] = (softcap > 0.0f) ? softcap * tanhf(ss / softcap) : ss; }
+        } else {
+            scores[tid] = -1e30f;
+        }
+        float tmax = block_reduce_max_128(scores[tid], red);
+        float newm = fmaxf(m, tmax);
+        float alpha = (m <= -1e29f) ? 0.0f : expf(m - newm);
+        accs[0] *= alpha; accs[1] *= alpha; accs[2] *= alpha; accs[3] *= alpha; l *= alpha;
+        float p = (tt <= pos) ? expf(scores[tid] - newm) : 0.0f;
+        scores[tid] = p;
+        l += block_reduce_sum_128(p, red);
+        m = newm;
+        __syncthreads();
+        for (int tti = 0; tti < 128; ++tti) {
+            int tt2 = base + tti;
+            if (tt2 > pos) break;
+            float pp = scores[tti];
+            if (pp == 0.0f) continue;
+            const int8_t* vrow = vc + (size_t)tt2 * kv_dim + kvh;
+            const float* vsc = vs + (size_t)tt2 * nps;
+            for (int jb = 0; jb < hd; jb += 256) {
+                int jj0 = jb + tid, jj1 = jb + tid + 128;
+                if (jj0 < hd) accs[(jb >> 8) * 2 + 0] += pp * (float)vrow[jj0] * vsc[(kvh + jj0) / 32];
+                if (jj1 < hd) accs[(jb >> 8) * 2 + 1] += pp * (float)vrow[jj1] * vsc[(kvh + jj1) / 32];
+            }
+        }
+        __syncthreads();
+    }
+    float inv = (l > 0.0f) ? 1.0f / l : 0.0f;
+    for (int jb = 0; jb < hd; jb += 256) {
+        int jj0 = jb + tid, jj1 = jb + tid + 128;
+        if (jj0 < hd) out[head * hd + jj0] = accs[(jb >> 8) * 2 + 0] * inv;
+        if (jj1 < hd) out[head * hd + jj1] = accs[(jb >> 8) * 2 + 1] * inv;
+    }
+    (void)cap;
+}
+
+extern "C" __global__ void attn_kernel_q8g_graph(const float* __restrict__ q, const int8_t* __restrict__ kc,
+                                                 const float* __restrict__ ks, const int8_t* __restrict__ vc,
+                                                 const float* __restrict__ vs, float* __restrict__ out,
+                                                 const int* __restrict__ pos_ptr, int hd, int group, int kv_dim, int cap, float scale, int swa_window, float softcap) {
+    int pos = *pos_ptr;
+    __shared__ float scores[128];
+    __shared__ float red[4];
+    int head = blockIdx.x;
+    int kvh = (head / group) * hd;
+    int tid = threadIdx.x;
+    int nps = kv_dim / 32;
+    float m = -1e30f, l = 0.0f;
+    float accs[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    int start0 = (swa_window > 0 && pos - swa_window + 1 > 0) ? pos - swa_window + 1 : 0;
+    for (int base = start0; base <= pos; base += 128) {
+        int tt = base + tid;
+        if (tt <= pos) {
+            const float* qh = q + head * hd;
+            const int8_t* krow = kc + (size_t)tt * kv_dim + kvh;
+            const float* ksc = ks + (size_t)tt * nps;
+            float s = 0.0f;
+            #pragma unroll 8
+            for (int j = 0; j < hd; ++j) s += qh[j] * (float)krow[j] * ksc[(kvh + j) / 32];
+            { float ss = s * scale; scores[tid] = (softcap > 0.0f) ? softcap * tanhf(ss / softcap) : ss; }
+        } else {
+            scores[tid] = -1e30f;
+        }
+        float tmax = block_reduce_max_128(scores[tid], red);
+        float newm = fmaxf(m, tmax);
+        float alpha = (m <= -1e29f) ? 0.0f : expf(m - newm);
+        accs[0] *= alpha; accs[1] *= alpha; accs[2] *= alpha; accs[3] *= alpha; l *= alpha;
+        float p = (tt <= pos) ? expf(scores[tid] - newm) : 0.0f;
+        scores[tid] = p;
+        l += block_reduce_sum_128(p, red);
+        m = newm;
+        __syncthreads();
+        for (int tti = 0; tti < 128; ++tti) {
+            int tt2 = base + tti;
+            if (tt2 > pos) break;
+            float pp = scores[tti];
+            if (pp == 0.0f) continue;
+            const int8_t* vrow = vc + (size_t)tt2 * kv_dim + kvh;
+            const float* vsc = vs + (size_t)tt2 * nps;
+            for (int jb = 0; jb < hd; jb += 256) {
+                int jj0 = jb + tid, jj1 = jb + tid + 128;
+                if (jj0 < hd) accs[(jb >> 8) * 2 + 0] += pp * (float)vrow[jj0] * vsc[(kvh + jj0) / 32];
+                if (jj1 < hd) accs[(jb >> 8) * 2 + 1] += pp * (float)vrow[jj1] * vsc[(kvh + jj1) / 32];
+            }
+        }
+        __syncthreads();
+    }
+    float inv = (l > 0.0f) ? 1.0f / l : 0.0f;
+    for (int jb = 0; jb < hd; jb += 256) {
+        int jj0 = jb + tid, jj1 = jb + tid + 128;
+        if (jj0 < hd) out[head * hd + jj0] = accs[(jb >> 8) * 2 + 0] * inv;
+        if (jj1 < hd) out[head * hd + jj1] = accs[(jb >> 8) * 2 + 1] * inv;
+    }
+    (void)cap;
+}
+
+extern "C" __global__ void attn_batched_kernel_q8g(const float* __restrict__ q, const int8_t* __restrict__ kc,
+                                                   const float* __restrict__ ks, const int8_t* __restrict__ vc,
+                                                   const float* __restrict__ vs, float* __restrict__ out,
+                                                   int pos0, int hd, int group, int kv_dim, int cap, float scale, int embd, int swa_window, float softcap) {
+    __shared__ float scores[128];
+    __shared__ float red[4];
+    int head = blockIdx.x;
+    int ttoken = blockIdx.y;
+    int pos = pos0 + ttoken;
+    int kvh = (head / group) * hd;
+    int tid = threadIdx.x;
+    int nps = kv_dim / 32;
+    const float* qh = q + (size_t)ttoken * embd + head * hd;
+    float m = -1e30f, l = 0.0f;
+    float accs[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    int start0 = (swa_window > 0 && pos - swa_window + 1 > 0) ? pos - swa_window + 1 : 0;
+    for (int base = start0; base <= pos; base += 128) {
+        int tt = base + tid;
+        if (tt <= pos) {
+            const int8_t* krow = kc + (size_t)tt * kv_dim + kvh;
+            float s = 0.0f;
+            if (hd % 32 == 0) {
+                const float* ksc = ks + (size_t)tt * nps + kvh / 32;
+                for (int c = 0; c < hd / 32; ++c) {
+                    float sc = ksc[c];
+                    const int8_t* kr = krow + c * 32;
+                    const float* qr = qh + c * 32;
+                    #pragma unroll 8
+                    for (int j = 0; j < 32; ++j) s += qr[j] * (float)kr[j] * sc;
+                }
+            } else {
+                const float* ksc = ks + (size_t)tt * nps;
+                #pragma unroll 8
+                for (int j = 0; j < hd; ++j) s += qh[j] * (float)krow[j] * ksc[(kvh + j) / 32];
+            }
+            { float ss = s * scale; scores[tid] = (softcap > 0.0f) ? softcap * tanhf(ss / softcap) : ss; }
+        } else {
+            scores[tid] = -1e30f;
+        }
+        float tmax = block_reduce_max_128(scores[tid], red);
+        float newm = fmaxf(m, tmax);
+        float alpha = (m <= -1e29f) ? 0.0f : expf(m - newm);
+        accs[0] *= alpha; accs[1] *= alpha; accs[2] *= alpha; accs[3] *= alpha; l *= alpha;
+        float p = (tt <= pos) ? expf(scores[tid] - newm) : 0.0f;
+        scores[tid] = p;
+        l += block_reduce_sum_128(p, red);
+        m = newm;
+        __syncthreads();
+        for (int tti = 0; tti < 128; ++tti) {
+            int tt2 = base + tti;
+            if (tt2 > pos) break;
+            float pp = scores[tti];
+            if (pp == 0.0f) continue;
+            const int8_t* vrow = vc + (size_t)tt2 * kv_dim + kvh;
+            if (hd % 32 == 0) {
+                const float* vsc = vs + (size_t)tt2 * nps + kvh / 32;
+                for (int jb = 0; jb < hd; jb += 256) {
+                    int jj0 = jb + tid, jj1 = jb + tid + 128;
+                    if (jj0 < hd) accs[(jb >> 8) * 2 + 0] += pp * (float)vrow[jj0] * vsc[jj0 / 32];
+                    if (jj1 < hd) accs[(jb >> 8) * 2 + 1] += pp * (float)vrow[jj1] * vsc[jj1 / 32];
+                }
+            } else {
+                const float* vsc = vs + (size_t)tt2 * nps;
+                for (int jb = 0; jb < hd; jb += 256) {
+                    int jj0 = jb + tid, jj1 = jb + tid + 128;
+                    if (jj0 < hd) accs[(jb >> 8) * 2 + 0] += pp * (float)vrow[jj0] * vsc[(kvh + jj0) / 32];
+                    if (jj1 < hd) accs[(jb >> 8) * 2 + 1] += pp * (float)vrow[jj1] * vsc[(kvh + jj1) / 32];
+                }
+            }
+        }
+        __syncthreads();
+    }
+    float inv = (l > 0.0f) ? 1.0f / l : 0.0f;
+    float* orow = out + (size_t)ttoken * embd + head * hd;
+    for (int jb = 0; jb < hd; jb += 256) {
+        int jj0 = jb + tid, jj1 = jb + tid + 128;
+        if (jj0 < hd) orow[jj0] = accs[(jb >> 8) * 2 + 0] * inv;
+        if (jj1 < hd) orow[jj1] = accs[(jb >> 8) * 2 + 1] * inv;
+    }
+    (void)cap;
+}

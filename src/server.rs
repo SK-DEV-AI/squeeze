@@ -116,6 +116,32 @@ impl Decoder for crate::arch::cuda_qwen3moe::CudaQwen3Moe {
     }
 }
 
+impl<'m> Decoder for crate::arch::gemma4::Gemma4<'m> {
+    fn vocab(&self) -> usize { self.vocab() }
+    fn forward_prompt(&mut self, ids: &[u32], start_pos: usize) -> Result<Vec<f32>, String> {
+        Ok(crate::arch::gemma4::Gemma4::forward_prompt(self, ids, start_pos)?.to_vec())
+    }
+    fn forward_prompt_all(&mut self, ids: &[u32], start_pos: usize) -> Result<Vec<f32>, String> {
+        crate::arch::gemma4::Gemma4::forward_prompt_all(self, ids, start_pos)
+    }
+    fn forward_token(&mut self, id: u32, pos: usize) -> Result<Vec<f32>, String> {
+        Ok(crate::arch::gemma4::Gemma4::forward_token(self, id, pos)?.to_vec())
+    }
+}
+
+impl Decoder for crate::arch::cuda_gemma4::CudaGemma4 {
+    fn vocab(&self) -> usize { self.vocab() }
+    fn forward_prompt(&mut self, ids: &[u32], start_pos: usize) -> Result<Vec<f32>, String> {
+        self.forward_prompt_cuda(ids, start_pos)
+    }
+    fn forward_prompt_all(&mut self, ids: &[u32], start_pos: usize) -> Result<Vec<f32>, String> {
+        self.forward_prompt_cuda_all(ids, start_pos)
+    }
+    fn forward_token(&mut self, id: u32, pos: usize) -> Result<Vec<f32>, String> {
+        self.forward_token(id, pos)
+    }
+}
+
 impl Decoder for crate::arch::cuda_gemma::CudaGemma {
     fn vocab(&self) -> usize { self.vocab() }
     fn forward_prompt(&mut self, ids: &[u32], start_pos: usize) -> Result<Vec<f32>, String> {
