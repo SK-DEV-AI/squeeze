@@ -3900,9 +3900,9 @@ template <int BITS>
 __device__ __forceinline__ void kv_demote_impl(const int8_t* __restrict__ codes, const float* __restrict__ scales8,
                                uint8_t* __restrict__ packed,
                                int kv_dim, int kv_cap, int pos0, int row_bytes_lo) {
-    const int MID = (BITS == 6) ? 32 : 16;
-    const int QMAX = (BITS == 6) ? 31 : 15;
-    const int PACKB = (BITS == 6) ? 24 : 20;
+    const int MID = 1 << (BITS - 1);
+    const int QMAX = MID - 1;
+    const int PACKB = 32 * BITS / 8;
     int g = blockIdx.x;
     int row = pos0 + blockIdx.y; // flat row index into [nl][kv_cap] layout
     int t = threadIdx.x;
@@ -3911,34 +3911,36 @@ __device__ __forceinline__ void kv_demote_impl(const int8_t* __restrict__ codes,
     float v = (float)codes[(size_t)row * kv_dim + g * 32 + t] *
               scales8[(size_t)row * (kv_dim / 32) + g];
     vals[t] = v;
+    // Warp-parallel pack (speed lane): absmax via shuffle reduce
+    // (deterministic: max is order-free), every thread derives the
+    // same bf16-rounded scale and codes; then threads 0..PACKB each
+    // extract one packed byte from shared codes (disjoint writes).
+    float amax = fabsf(v);
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) amax = fmaxf(amax, __shfl_down_sync(0xffffffffu, amax, off));
+    amax = __shfl_sync(0xffffffffu, amax, 0);
+    float sraw = (amax > 0.0f) ? amax / (float)QMAX : 1.0f;
+    // Scale stored as bf16 (file is header-free: no __half intrinsics).
+    // Round-to-nearest-even on the low 16 bits; codes below use the
+    // bf16-rounded scale, so readback is exact w.r.t. stored scale.
+    uint32_t sbits = (uint32_t)__float_as_uint(sraw);
+    uint32_t rbias = 0x7fffu + ((sbits >> 16) & 1u);
+    unsigned short hbits = (unsigned short)((sbits + rbias) >> 16);
+    float s16 = __uint_as_float((uint32_t)hbits << 16);
+    int c = (s16 > 0.0f) ? (int)lrintf(v / s16) : 0;
+    c = max(-MID, min(QMAX, c));
+    scodes[t] = (uint32_t)(c + MID);
     __syncthreads();
-    if (t == 0) {
-        float amax = 0.0f;
-        for (int j = 0; j < 32; ++j) amax = fmaxf(amax, fabsf(vals[j]));
-        float sraw = (amax > 0.0f) ? amax / (float)QMAX : 1.0f;
-        // Scale stored as bf16 (file is header-free: no __half intrinsics).
-        // Round-to-nearest-even on the low 16 bits; codes below use the
-        // bf16-rounded scale, so readback is exact w.r.t. stored scale.
-        uint32_t sbits = (uint32_t)__float_as_uint(sraw);
-        uint32_t rbias = 0x7fffu + ((sbits >> 16) & 1u);
-        unsigned short hbits = (unsigned short)((sbits + rbias) >> 16);
-        float s16 = __uint_as_float((uint32_t)hbits << 16);
+    uint8_t* dst = packed + (size_t)row * row_bytes_lo + g * (PACKB + 2);
+    if (t < PACKB) {
+        uint32_t w = 0;
         for (int j = 0; j < 32; ++j) {
-            int c = (s16 > 0.0f) ? (int)lrintf(vals[j] / s16) : 0;
-            c = max(-MID, min(QMAX, c));
-            scodes[j] = (uint32_t)(c + MID);
+            int s = j * BITS - t * 8;
+            if (s >= -7 && s < 8) w |= (s >= 0) ? (scodes[j] << s) : (scodes[j] >> -s);
         }
-        uint8_t* dst = packed + (size_t)row * row_bytes_lo + g * (PACKB + 2);
-        uint32_t buf = 0;
-        int nbits = 0, bi = 0;
-        for (int j = 0; j < 32; ++j) {
-            buf |= scodes[j] << nbits;
-            nbits += BITS;
-            while (nbits >= 8) { dst[bi++] = (uint8_t)(buf & 0xffu); buf >>= 8; nbits -= 8; }
-        }
-        if (nbits > 0) dst[bi++] = (uint8_t)(buf & 0xffu);
-        *(unsigned short*)(dst + PACKB) = hbits;
+        dst[t] = (uint8_t)(w & 0xffu);
     }
+    if (t == 0) *(unsigned short*)(dst + PACKB) = hbits;
 }
 extern "C" __global__ void kv_demote_k6_kernel(const int8_t* codes, const float* scales8, uint8_t* packed,
                                                int kv_dim, int kv_cap, int pos0, int row_bytes_lo) {
@@ -3948,16 +3950,23 @@ extern "C" __global__ void kv_demote_v5_kernel(const int8_t* codes, const float*
                                                int kv_dim, int kv_cap, int pos0, int row_bytes_lo) {
     kv_demote_impl<5>(codes, scales8, packed, kv_dim, kv_cap, pos0, row_bytes_lo);
 }
+extern "C" __global__ void kv_demote_k7_kernel(const int8_t* codes, const float* scales8, uint8_t* packed,
+                                               int kv_dim, int kv_cap, int pos0, int row_bytes_lo) {
+    kv_demote_impl<7>(codes, scales8, packed, kv_dim, kv_cap, pos0, row_bytes_lo);
+}
 
 // Low-bit split partials: attn_split_impl copy with tile loads unpacking
 // packed K6/V5 groups. Tile holds (code-MID) int8 patterns; sct holds the
 // per-group f16 scale as float — same score/accumulate math as Q8 path.
-template <int HD>
+template <int HD, int KBITS = 6>
 __device__ __forceinline__ void attn_split_lo_impl(
         const float* __restrict__ qh, const uint8_t* __restrict__ kc_lo, const uint8_t* __restrict__ vc_lo,
         int slice_start, int slice_end, int group_head_offset, int kv_dim,
         int k_row_bytes, int v_row_bytes, float scale, float softcap, float* __restrict__ part_acc,
         float* __restrict__ part_m, float* __restrict__ part_l) {
+    const int KPACKB = 32 * KBITS / 8;       // packed code bytes per group
+    const int KSTRIDE = KPACKB + 2;          // + bf16 scale
+    const int KMID = 1 << (KBITS - 1);
     __shared__ uint8_t tile[128][HD + 4];
     __shared__ float sct[128][HD / 32];
     __shared__ float scores[128];
@@ -3968,26 +3977,33 @@ __device__ __forceinline__ void attn_split_lo_impl(
     float acc0 = 0.0f, acc1 = 0.0f;
     int j0 = tid, j1 = tid + 128;
     for (int base = slice_start; base < slice_end; base += 128) {
-        for (int idx = tid; idx < 128 * HD; idx += 128) {
-            int tl = idx / HD, j = idx % HD;
+        // Vectorized unpack: one word load per 4 elements. K6: 24 bits
+        // byte-aligned at (jc%8)*3; K7: 28 bits at bitpos (jc%8)*28.
+        for (int idx = tid; idx < 128 * (HD / 4); idx += 128) {
+            int tl = idx / (HD / 4), jc = idx % (HD / 4);
             int tt = base + tl;
             if (tt < slice_end) {
-                int grp = j / 32, ein = j % 32;
-                const uint8_t* pk = kc_lo + (size_t)tt * k_row_bytes + (kvh / 32 + grp) * 26;
-                int bp = ein * 6;
-                uint32_t w = (uint32_t)pk[bp / 8] | ((uint32_t)pk[bp / 8 + 1] << 8) |
-                             ((uint32_t)pk[bp / 8 + 2] << 16) | ((uint32_t)pk[bp / 8 + 3] << 24);
-                int code = (int)((w >> (bp % 8)) & 63u) - 32;
-                tile[tl][j] = (uint8_t)(int8_t)code;
+                const uint8_t* pk = kc_lo + (size_t)tt * k_row_bytes + (kvh / 32 + jc / 8) * KSTRIDE + (jc % 8) * (4 * KBITS) / 8;
+                uint32_t w = (uint32_t)pk[0] | ((uint32_t)pk[1] << 8) |
+                             ((uint32_t)pk[2] << 16) | ((uint32_t)pk[3] << 24);
+                int sh = ((jc % 8) * (4 * KBITS)) % 8;
+                constexpr uint32_t KMASK = (KBITS == 7) ? 127u : 63u;
+                tile[tl][jc * 4 + 0] = (uint8_t)(int8_t)((int)((w >> sh) & KMASK) - KMID);
+                tile[tl][jc * 4 + 1] = (uint8_t)(int8_t)((int)((w >> (sh + KBITS)) & KMASK) - KMID);
+                tile[tl][jc * 4 + 2] = (uint8_t)(int8_t)((int)((w >> (sh + 2 * KBITS)) & KMASK) - KMID);
+                tile[tl][jc * 4 + 3] = (uint8_t)(int8_t)((int)((w >> (sh + 3 * KBITS)) & KMASK) - KMID);
             } else {
-                tile[tl][j] = 0;
+                tile[tl][jc * 4 + 0] = 0;
+                tile[tl][jc * 4 + 1] = 0;
+                tile[tl][jc * 4 + 2] = 0;
+                tile[tl][jc * 4 + 3] = 0;
             }
         }
         for (int idx = tid; idx < 128 * (HD / 32); idx += 128) {
             int tl = idx / (HD / 32), c = idx % (HD / 32);
             int tt = base + tl;
             if (tt < slice_end) {
-                const uint8_t* pk = kc_lo + (size_t)tt * k_row_bytes + (kvh / 32 + c) * 26 + 24;
+                const uint8_t* pk = kc_lo + (size_t)tt * k_row_bytes + (kvh / 32 + c) * KSTRIDE + KPACKB;
                 sct[tl][c] = __uint_as_float((uint32_t)(*(const unsigned short*)pk) << 16);
             } else {
                 sct[tl][c] = 0.0f;
@@ -4018,19 +4034,27 @@ __device__ __forceinline__ void attn_split_lo_impl(
         l += block_reduce_sum_128(p, red);
         m = newm;
         __syncthreads();
-        for (int idx = tid; idx < 128 * HD; idx += 128) {
-            int tl = idx / HD, j = idx % HD;
+        // Vectorized unpack (V5): 4 elems = 20 bits starting at bit
+        // (jc%8)*20 within the group; one word load covers them.
+        for (int idx = tid; idx < 128 * (HD / 4); idx += 128) {
+            int tl = idx / (HD / 4), jc = idx % (HD / 4);
             int tt = base + tl;
             if (tt < slice_end) {
-                int grp = j / 32, ein = j % 32;
-                const uint8_t* pk = vc_lo + (size_t)tt * v_row_bytes + (kvh / 32 + grp) * 22;
-                int bp = ein * 5;
-                uint32_t w = (uint32_t)pk[bp / 8] | ((uint32_t)pk[bp / 8 + 1] << 8) |
-                             ((uint32_t)pk[bp / 8 + 2] << 16) | ((uint32_t)pk[bp / 8 + 3] << 24);
-                int code = (int)((w >> (bp % 8)) & 31u) - 16;
-                tile[tl][j] = (uint8_t)(int8_t)code;
+                int c4 = jc % 8;
+                int bitpos = c4 * 20;
+                const uint8_t* pk = vc_lo + (size_t)tt * v_row_bytes + (kvh / 32 + jc / 8) * 22 + bitpos / 8;
+                uint32_t w = (uint32_t)pk[0] | ((uint32_t)pk[1] << 8) |
+                             ((uint32_t)pk[2] << 16) | ((uint32_t)pk[3] << 24);
+                int sh = bitpos % 8;
+                tile[tl][jc * 4 + 0] = (uint8_t)(int8_t)((int)((w >> sh) & 31u) - 16);
+                tile[tl][jc * 4 + 1] = (uint8_t)(int8_t)((int)((w >> (sh + 5)) & 31u) - 16);
+                tile[tl][jc * 4 + 2] = (uint8_t)(int8_t)((int)((w >> (sh + 10)) & 31u) - 16);
+                tile[tl][jc * 4 + 3] = (uint8_t)(int8_t)((int)((w >> (sh + 15)) & 31u) - 16);
             } else {
-                tile[tl][j] = 0;
+                tile[tl][jc * 4 + 0] = 0;
+                tile[tl][jc * 4 + 1] = 0;
+                tile[tl][jc * 4 + 2] = 0;
+                tile[tl][jc * 4 + 3] = 0;
             }
         }
         for (int idx = tid; idx < 128 * (HD / 32); idx += 128) {
@@ -4082,6 +4106,46 @@ extern "C" __global__ void attn_split_lo_kernel_q8_128(const float* __restrict__
                             part_l + (head * total_splits + slot_base + split));
 }
 
+// hd=64 variants (0.5B-class; same wrappers instantiated at <64>).
+extern "C" __global__ void attn_split_lo_kernel_q8_64(const float* __restrict__ q, const uint8_t* __restrict__ kc_lo,
+                                                      const uint8_t* __restrict__ vc_lo, float* __restrict__ part_acc,
+                                                      float* __restrict__ part_m, float* __restrict__ part_l,
+                                                      int range_start, int range_end, int splits, int total_splits,
+                                                      int slot_base, int hd, int group,
+                                                      int kv_dim, int k_row_bytes, int v_row_bytes,
+                                                      float scale, float softcap) {
+    int head = blockIdx.x / splits;
+    int split = blockIdx.x % splits;
+    int total = range_end - range_start;
+    int slice_len = (total + splits - 1) / splits;
+    int ss = range_start + split * slice_len;
+    int se = min(ss + slice_len, range_end);
+    attn_split_lo_impl<64>(q + head * hd, kc_lo, vc_lo, ss, se, (head / group) * hd, kv_dim,
+                           k_row_bytes, v_row_bytes, scale, softcap,
+                           part_acc + (size_t)(head * total_splits + slot_base + split) * hd,
+                           part_m + (head * total_splits + slot_base + split),
+                           part_l + (head * total_splits + slot_base + split));
+}
+
+extern "C" __global__ void attn_split_q8off_kernel_q8_64(const float* __restrict__ q, const int8_t* __restrict__ kc,
+                                                         const float* __restrict__ ks, const int8_t* __restrict__ vc,
+                                                         const float* __restrict__ vs, float* __restrict__ part_acc,
+                                                         float* __restrict__ part_m, float* __restrict__ part_l,
+                                                         int range_start, int range_end, int splits, int total_splits,
+                                                         int slot_base, int hd, int group,
+                                                         int kv_dim, float scale, float softcap) {
+    int head = blockIdx.x / splits;
+    int split = blockIdx.x % splits;
+    int total = range_end - range_start;
+    int slice_len = (total + splits - 1) / splits;
+    int ss = range_start + split * slice_len;
+    int se = min(ss + slice_len, range_end);
+    attn_split_impl<64>(q + head * hd, kc, ks, vc, vs, ss, se, (head / group) * hd, kv_dim, scale, softcap,
+                        part_acc + (size_t)(head * total_splits + slot_base + split) * hd,
+                        part_m + (head * total_splits + slot_base + split),
+                        part_l + (head * total_splits + slot_base + split));
+}
+
 // Hot-tier (Q8_0) wrapper with slot offset into a wider part layout.
 extern "C" __global__ void attn_split_q8off_kernel_q8_128(const float* __restrict__ q, const int8_t* __restrict__ kc,
                                                           const float* __restrict__ ks, const int8_t* __restrict__ vc,
@@ -4100,4 +4164,45 @@ extern "C" __global__ void attn_split_q8off_kernel_q8_128(const float* __restric
                          part_acc + (size_t)(head * total_splits + slot_base + split) * hd,
                          part_m + (head * total_splits + slot_base + split),
                          part_l + (head * total_splits + slot_base + split));
+}
+
+// K7 cold-tier variants (SQUEEZE_KV_KBITS=7; 30B/group vs K6 26B).
+extern "C" __global__ void attn_split_lo7_kernel_q8_128(const float* __restrict__ q, const uint8_t* __restrict__ kc_lo,
+                                                        const uint8_t* __restrict__ vc_lo, float* __restrict__ part_acc,
+                                                        float* __restrict__ part_m, float* __restrict__ part_l,
+                                                        int range_start, int range_end, int splits, int total_splits,
+                                                        int slot_base, int hd, int group,
+                                                        int kv_dim, int k_row_bytes, int v_row_bytes,
+                                                        float scale, float softcap) {
+    int head = blockIdx.x / splits;
+    int split = blockIdx.x % splits;
+    int total = range_end - range_start;
+    int slice_len = (total + splits - 1) / splits;
+    int ss = range_start + split * slice_len;
+    int se = min(ss + slice_len, range_end);
+    attn_split_lo_impl<128, 7>(q + head * hd, kc_lo, vc_lo, ss, se, (head / group) * hd, kv_dim,
+                               k_row_bytes, v_row_bytes, scale, softcap,
+                               part_acc + (size_t)(head * total_splits + slot_base + split) * hd,
+                               part_m + (head * total_splits + slot_base + split),
+                               part_l + (head * total_splits + slot_base + split));
+}
+
+extern "C" __global__ void attn_split_lo7_kernel_q8_64(const float* __restrict__ q, const uint8_t* __restrict__ kc_lo,
+                                                       const uint8_t* __restrict__ vc_lo, float* __restrict__ part_acc,
+                                                       float* __restrict__ part_m, float* __restrict__ part_l,
+                                                       int range_start, int range_end, int splits, int total_splits,
+                                                       int slot_base, int hd, int group,
+                                                       int kv_dim, int k_row_bytes, int v_row_bytes,
+                                                       float scale, float softcap) {
+    int head = blockIdx.x / splits;
+    int split = blockIdx.x % splits;
+    int total = range_end - range_start;
+    int slice_len = (total + splits - 1) / splits;
+    int ss = range_start + split * slice_len;
+    int se = min(ss + slice_len, range_end);
+    attn_split_lo_impl<64, 7>(q + head * hd, kc_lo, vc_lo, ss, se, (head / group) * hd, kv_dim,
+                              k_row_bytes, v_row_bytes, scale, softcap,
+                              part_acc + (size_t)(head * total_splits + slot_base + split) * hd,
+                              part_m + (head * total_splits + slot_base + split),
+                              part_l + (head * total_splits + slot_base + split));
 }
