@@ -1,5 +1,17 @@
 # squeeze — status & optimisation audit (2026-12-24)
 
+> **CURRENT STATE SNAPSHOT (2026-12-28, for post-compaction re-entry):**
+> Base engine functionally complete per the Base Completion Checklist below
+> (only user-side items + trigger-deferred items remain open). HEAD speeds:
+> 1.7B CUDA prefill ~1450 tok/s @541 (bf16act), decode ~81 short-ctx;
+> split-KV at long ctx on qwen2/qwen35/moe; MoE grouped prefill 405 tok/s;
+> Gemma4-E2B + Gemma3-4B-vision (CPU) supported. IN FLIGHT at snapshot time:
+> kv-window rebase lane (branch feat/kv-window, wksp ../wt-kvwindow) —
+> after it merges env-gated, its speed follow-up lane (parallel demote
+> pack) is the queued next step. Public repo = single-commit snapshots
+> (procedure in CODEMAP). GPU unlock live (toggle activates on next reboot;
+> suspend/resume test still owed by user).
+
 Answer to "is a custom engine just supporting many architectures, and have
 we built every optimisation?" **No on both.** Architecture support is one
 axis; performance comes from ~12 independent technique layers. This file
@@ -269,6 +281,7 @@ row updates above; this list is the single place to check "did we forget".
 - Continuous batching/PagedAttention (U2 phase 2): trigger = real multi-client use.
 - Training/fine-tuning: never (inference engine).
 - TurboQuant KV now (fork-only upstream; Q4_0 KV flag first when ≥32K contexts matter). Cross-layer KV sharing (MiniCache 2405.14366 / 2KB-Token 2612.40502) researched + measured 2026-12-28: SKIP — adjacent-layer KV cosine ≈0.00 on Qwen3-1.7B/Gemma3 (SLERP replay KL 1.3–1.7 nats), trained shared-codec needs training infeasible in 4GiB + batch-1 payoff ≤1.2×. Report: ../kv-crosslayer-research/REPORT.md. Windowed low-bit KV (kv-window lane) is the pursue path.
+- Windowed KV (K6/V5 cold + 2048 Q8 ring) prototype MEASURED 2026-12-28: quality ✓ (KL ~1e-7 class @8K/16K teacher-forced, 100% argmax, repetitive-text caveat), VRAM projected −31% @32K, speed ✗ 0.35× (sequential demote packer + unpack ALU + 56 launches/token). Env-gated default-off (`SQUEEZE_KV_WINDOW`). Adoption path queued: (1) rebase onto main (in flight), (2) parallel demote pack + demote-during-prefill streaming, (3) warp-specialized unpack, (4) ring-capped Q8 buffers for realized VRAM, (5) re-measure steady-state @16K/32K on non-repetitive text. Also found: single-shot 16K CLI prefill OOMs on 4GiB (chunked in-process fine) — pre-existing, unrelated.
 - AWQ/GPTQ format pivot; EAGLE tree speculation; early-exit/Jacobi for dense models; prompt compression; iGPU tier; PGO/BOLT until kernels freeze; SSD KV tiering until RAM pressure measures.
 
 **Hardware-gated**
