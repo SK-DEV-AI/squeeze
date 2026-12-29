@@ -36,7 +36,7 @@ Legend: ✅ applied+measured · 🟡 partial/env-only · ✗ measured null/rejec
 | FA2 prefill attention | ✅ | ✅ | ⬜ | ⬜ | ✅ hd256+512 (FA2-512 built) | ✅ | ✅ via text tower | ⬜ |
 | CUDA graphs decode | ✅ | ✅ | ✅ | ✅ Softmax/Sigmoid default-on | ✅ +1.5% | ✅ | ✅ via text tower | ⬜ |
 | Split-KV decode (≥4096 pos) | ✅ | 🟡 implemented in cuda_gemma.rs (hd128/256 @≥4096, graphs bypassed), unmeasured — disposition owed (measure vs direct @≥4096 or mark measured-null) | ✅ | ✅ | ✅ +hd512 built | ✅ | ⬜ | — |
-| Windowed low-bit KV (K6/K7 cold) | 🟡 env-gated, beats Q8-split (1.12× @8.7K / 1.07× @16K); VRAM unrealized (ring ⬜) | ⬜ (+V-outlier caution) | ⬜ | ⬜ | ⬜ | ⬜ | — | — |
+| Windowed low-bit KV (K6/K7 cold) | 🟡 env-gated: decode beats Q8-split, VRAM realized −26.1% @32K (fits); prefill 0.37× caveat | ⬜ (+V-outlier caution) | ⬜ | ⬜ | ⬜ | ⬜ | — | — |
 | SWA clamp (config-driven) | ✅ | ✅ | — | ✅ | ✅ per-layer-type | ✅ | ✅ via text tower | 🟡 code-present, unexercised (use_sliding_window=false) |
 
 ## Arch-specific (exist only where the architecture has the structure)
