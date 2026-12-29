@@ -23,8 +23,8 @@
 //!   as (proj + identity) with the 1/sqrt(2) folded into the proj-norm
 //!   weights. Per layer: gelu(inp_gate @ x) * ple_il, projected,
 //!   post-normed, residual-added. Then optional layer_output_scale.
-//! - FFN: GeGLU (erf GELU, ggml parity like gemma.rs), per-layer FFN
-//!   widths (shared-KV tail is double-wide).
+//! - FFN: GeGLU (ggml_gelu tanh-approx, HF `gelu_pytorch_tanh` — audit3
+//!   H1), per-layer FFN widths (shared-KV tail is double-wide).
 //! - Prompt path is batched layer-major like arch::gemma (matmat GEMM),
 //!   restricted to ops whose batched math is bitwise-identical to the
 //!   token loop (see do_matmat_or_rows); everything else falls back to
@@ -37,16 +37,10 @@ use super::qwen2::{do_add_bias, do_matmat, do_matvec, do_rmsnorm, kv_accum, kv_d
 
 type Res<T> = Result<T, String>;
 
-/// erf approximation (Abramowitz-Stegun 7.1.26) — same as arch::gemma.
-fn erf_approx(x: f32) -> f32 {
-    let s = if x < 0.0 { -1.0 } else { 1.0 };
-    let x = x.abs();
-    let t = 1.0 / (1.0 + 0.3275911 * x);
-    let y = 1.0 - (((((1.061405429 * t - 1.453152027) * t) + 1.421413741) * t - 0.284496736) * t + 0.254829592) * t * (-x * x).exp();
-    s * y
-}
-fn gelu_erf(x: f32) -> f32 {
-    0.5 * x * (1.0 + erf_approx(x * std::f32::consts::FRAC_1_SQRT_2))
+/// ggml_gelu_f32 (tanh approximation, ggml-cpu/vec.h:995) — the form
+/// llama gemma4.cpp uses for both FFN (LLM_FFN_GELU) and PLE (ggml_gelu).
+fn gelu_tanh(x: f32) -> f32 {
+    0.5 * x * (1.0 + (0.79788456 * x * (1.0 + 0.044715 * x * x)).tanh())
 }
 
 /// Batched GEMM when its arithmetic is bitwise-identical to per-token
@@ -177,6 +171,10 @@ pub struct Gemma4<'m> {
     rope_cos_full: Vec<f32>, rope_sin_full: Vec<f32>,
     ws: quant::Workspace,
     logits: Vec<f32>,
+    /// Effective SWA rope base: metadata `rope.freq_base_swa`, else the
+    /// llama.cpp hparams default 10000 (audit3 M2 — previously a missing
+    /// key left the SWA rope tables zero-filled = silent Q/K zeroing).
+    swa_rope_base: f64,
 }
 
 impl<'m> Gemma4<'m> {
@@ -188,6 +186,21 @@ impl<'m> Gemma4<'m> {
             return Err("gemma4: shared_kv_layers leaves < 2 KV-owning layers".into());
         }
         let (layers, globals) = crate::config::resolve_gemma4_layers(m, &cfg)?;
+        // PLE tensors are all-or-none per layer when per-layer embeddings
+        // are enabled: a partial set would silently skip the PLE residual
+        // in forward (audit3 M1). Globals completeness is checked in
+        // resolve_gemma4_layers; enforce the per-layer triple here.
+        if cfg.embd_per_layer > 0 {
+            for (li, l) in layers.iter().enumerate() {
+                let present = l.per_layer_inp_gate.is_some() as u8
+                    + l.per_layer_proj.is_some() as u8
+                    + l.per_layer_post_norm.is_some() as u8;
+                if present != 3 {
+                    return Err(format!(
+                        "gemma4 layer {li}: per-layer embedding tensors partial ({present}/3 present); all of inp_gate/proj/post_norm are required when embedding_length_per_layer_input > 0"));
+                }
+            }
+        }
         let idx = |name: &str| -> Res<usize> {
             m.tensors().iter().position(|t| t.name == name)
                 .ok_or_else(|| format!("missing tensor {name}"))
@@ -207,6 +220,9 @@ impl<'m> Gemma4<'m> {
         for li in 0..nl {
             if cfg.has_kv(li) {
                 let kv_dim = kv_heads * cfg.head_dim_for(li) as usize;
+                if kv_dim % 32 != 0 {
+                    return Err(format!("gemma4: kv_dim {kv_dim} for layer {li} not a multiple of 32 (Q8 KV scales are per-32-block; audit F3)"));
+                }
                 slot_of_layer.push(Some(slots.len()));
                 slots.push(KvSlot {
                     codes_k: vec![0; kv_cap * kv_dim],
@@ -256,6 +272,7 @@ impl<'m> Gemma4<'m> {
             None => Vec::new(),
         };
         let hd_swa = (0..nl).find(|&li| cfg.is_swa(li)).map(|li| cfg.head_dim_for(li) as usize).unwrap_or(max_hd);
+        let swa_rope_base = cfg.rope_freq_base_swa.unwrap_or(10_000.0);
         Ok(Gemma4 {
             m, cfg, layers, globals, tok_embd, vocab,
             output_norm: idx("output_norm.weight")?,
@@ -273,6 +290,7 @@ impl<'m> Gemma4<'m> {
             rope_cos_full: vec![0.0; rope_dim_full / 2], rope_sin_full: vec![0.0; rope_dim_full / 2],
             ws: quant::Workspace::new(),
             logits: vec![0.0; vocab],
+            swa_rope_base,
         })
     }
 
@@ -339,8 +357,8 @@ impl<'m> Gemma4<'m> {
         // rope tables for this position
         {
             let hd_swa = self.rope_cos_swa.len() * 2;
-            if hd_swa > 0 && cfg.rope_freq_base_swa.is_some() {
-                let (freqs_swa, attn_swa) = cfg.rope_freqs(cfg.rope_freq_base_swa.unwrap(), hd_swa);
+            if hd_swa > 0 {
+                let (freqs_swa, attn_swa) = cfg.rope_freqs(self.swa_rope_base, hd_swa);
                 for i in 0..hd_swa / 2 {
                     let ang = pos as f32 * freqs_swa[i];
                     self.rope_cos_swa[i] = ang.cos() * attn_swa;
@@ -449,7 +467,7 @@ impl<'m> Gemma4<'m> {
             do_matvec(self.m, l.ffn_gate, &self.h, &mut self.gate[..ff], &mut self.ws)?;
             do_matvec(self.m, l.ffn_up, &self.h, &mut self.up[..ff], &mut self.ws)?;
             for i in 0..ff {
-                self.mid[i] = gelu_erf(self.gate[i]) * self.up[i];
+                self.mid[i] = gelu_tanh(self.gate[i]) * self.up[i];
             }
             do_matvec(self.m, l.ffn_down, &self.mid[..ff], &mut self.tmp, &mut self.ws)?;
             do_rmsnorm(self.m, l.ffn_post_norm, eps, &self.tmp, &mut self.h, &mut self.norm_w)?;
@@ -459,7 +477,7 @@ impl<'m> Gemma4<'m> {
                 if let (Some(gti), Some(pti), Some(nti)) = (l.per_layer_inp_gate, l.per_layer_proj, l.per_layer_post_norm) {
                     do_matvec(self.m, gti, &self.x, &mut self.ple_gate, &mut self.ws)?;
                     for j in 0..ple_dim {
-                        self.ple_gate[j] = gelu_erf(self.ple_gate[j]) * self.ple_all[li * ple_dim + j];
+                        self.ple_gate[j] = gelu_tanh(self.ple_gate[j]) * self.ple_all[li * ple_dim + j];
                     }
                     do_matvec(self.m, pti, &self.ple_gate, &mut self.tmp, &mut self.ws)?;
                     do_rmsnorm(self.m, nti, eps, &self.tmp, &mut self.h, &mut self.norm_w)?;
@@ -560,8 +578,8 @@ impl<'m> Gemma4<'m> {
         // rope tables for all positions
         let mut cos_swa = vec![0.0f32; t_count * (hd_swa / 2)];
         let mut sin_swa = vec![0.0f32; t_count * (hd_swa / 2)];
-        if cfg.rope_freq_base_swa.is_some() {
-            let (freqs_swa, attn_swa) = cfg.rope_freqs(cfg.rope_freq_base_swa.unwrap(), hd_swa);
+        {
+            let (freqs_swa, attn_swa) = cfg.rope_freqs(self.swa_rope_base, hd_swa);
             for idx in 0..t_count {
                 let pos = start_pos + idx;
                 for i in 0..hd_swa / 2 {
@@ -719,7 +737,7 @@ impl<'m> Gemma4<'m> {
             do_matmat_or_rows(self.m, l.ffn_gate, &h, t_count, &mut g, &mut self.ws)?;
             do_matmat_or_rows(self.m, l.ffn_up, &h, t_count, &mut u, &mut self.ws)?;
             for i in 0..t_count * ff {
-                g[i] = gelu_erf(g[i]) * u[i];
+                g[i] = gelu_tanh(g[i]) * u[i];
             }
             do_matmat_or_rows(self.m, l.ffn_down, &g, t_count, &mut h, &mut self.ws)?;
             for t in 0..t_count {
@@ -735,7 +753,7 @@ impl<'m> Gemma4<'m> {
                         let gb = t * ple_dim;
                         let pb = t * nl * ple_dim + li * ple_dim;
                         for j in 0..ple_dim {
-                            ple_gate_buf[gb + j] = gelu_erf(ple_gate_buf[gb + j]) * ple_all[pb + j];
+                            ple_gate_buf[gb + j] = gelu_tanh(ple_gate_buf[gb + j]) * ple_all[pb + j];
                         }
                     }
                     do_matmat_or_rows(self.m, pti, &ple_gate_buf, t_count, &mut h, &mut self.ws)?;
@@ -823,6 +841,46 @@ mod tests {
         eprintln!("tiny prompt-vs-tokenloop argmax batched={} token={} maxdiff={maxdiff}",
             crate::sample::argmax(&lb), crate::sample::argmax(&lt));
         assert_eq!(crate::sample::argmax(&lb), crate::sample::argmax(&lt));
+    }
+
+    /// Byte-identical batched-vs-token-loop on the Q4_0/BF16 tiny fixture:
+    /// exercises do_matmat_or_rows' integer-tile branch (attn/ffn Q4_0,
+    /// cols<=8192) and matmat_seq_rows (BF16 PLE proj) — the paths the
+    /// f32 tiny fixture above never reaches (audit3 M4). Default suite.
+    #[test]
+    fn prompt_byte_identical_to_token_loop_tiny_q4() {
+        let path = "/home/sk/inference-research/test-fixtures/tiny-gemma4-q4.gguf";
+        assert!(std::path::Path::new(path).exists(),
+            "tiny gemma4-q4 fixture missing at {path} — regenerate: python3 /home/sk/inference-research/test-fixtures/mk_gemma4_tiny_q4.py");
+        let m = crate::gguf::Model::open(std::path::Path::new(path)).unwrap();
+        let ids = [1u32, 266, 315, 268, 277, 42, 7, 123];
+        let cfg = crate::config::ArchConfig::from_model(&m).unwrap();
+        let mut batched = Gemma4::new(&m, cfg, 64).unwrap();
+        let lb = batched.forward_prompt(&ids, 0).unwrap().to_vec();
+        let cfg = crate::config::ArchConfig::from_model(&m).unwrap();
+        let mut tok = Gemma4::new(&m, cfg, 64).unwrap();
+        let mut lt = Vec::new();
+        for (i, &id) in ids.iter().enumerate() {
+            lt = tok.forward_token(id, i).unwrap().to_vec();
+        }
+        let maxdiff = lb.iter().zip(&lt).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        eprintln!("tiny-q4 prompt-vs-tokenloop argmax batched={} token={} maxdiff={maxdiff}",
+            crate::sample::argmax(&lb), crate::sample::argmax(&lt));
+        assert_eq!(crate::sample::argmax(&lb), crate::sample::argmax(&lt));
+        assert_eq!(maxdiff, 0.0, "batched prefill not byte-identical to token loop (Q4_0/BF16 tiny)");
+        // all-logits path (spec verify shapes)
+        let cfg = crate::config::ArchConfig::from_model(&m).unwrap();
+        let mut batched = Gemma4::new(&m, cfg, 64).unwrap();
+        let ab = batched.forward_prompt_all(&ids, 0).unwrap();
+        let cfg = crate::config::ArchConfig::from_model(&m).unwrap();
+        let mut tok = Gemma4::new(&m, cfg, 64).unwrap();
+        let mut at = Vec::new();
+        for (i, &id) in ids.iter().enumerate() {
+            at.extend_from_slice(tok.forward_token(id, i).unwrap());
+        }
+        let maxdiff = ab.iter().zip(&at).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        eprintln!("tiny-q4 all-logits maxdiff={maxdiff}");
+        assert_eq!(maxdiff, 0.0, "all-logits batched prefill not byte-identical to token loop (Q4_0/BF16 tiny)");
     }
 
     /// E2B real-file bar: batched prefill is byte-identical to the token

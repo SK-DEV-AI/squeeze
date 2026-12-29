@@ -288,6 +288,9 @@ impl<'m> Qwen3Moe<'m> {
         let hd = cfg.head_dim() as usize;
         let q_dim = cfg.head_count as usize * hd;
         let kv_dim = (cfg.head_count_kv * cfg.head_dim()) as usize;
+        if kv_dim % 32 != 0 {
+            return Err(format!("qwen3moe: kv_dim {kv_dim} not a multiple of 32 (Q8 KV scales are per-32-block; audit F3)"));
+        }
         let nl = layers.len();
         let max_inter = ff_exp.max(shared_ff).max(dense_ff_max);
         Ok(Qwen3Moe {
