@@ -293,11 +293,11 @@ impl<'m> VisionTower<'m> {
                 }
             }
             let t_g = std::time::Instant::now();
-            do_matmat(self.m, lt[2], &h, n_tok, &mut q, &mut ws)?;
+            gemm_w(self.m, lt[2], &h, n_tok, &mut q)?;
             add_bias_rows(&mut q, &sm.qb, n_tok, embd);
-            do_matmat(self.m, lt[4], &h, n_tok, &mut k, &mut ws)?;
+            gemm_w(self.m, lt[4], &h, n_tok, &mut k)?;
             add_bias_rows(&mut k, &sm.kb, n_tok, embd);
-            do_matmat(self.m, lt[6], &h, n_tok, &mut v, &mut ws)?;
+            gemm_w(self.m, lt[6], &h, n_tok, &mut v)?;
             add_bias_rows(&mut v, &sm.vb, n_tok, embd);
             if prof { prof_gemm += t_g.elapsed().as_secs_f64(); }
             if li == 0 {
@@ -315,7 +315,7 @@ impl<'m> VisionTower<'m> {
             attn_all_heads(&q, &k, &v, &mut attn, n_tok, embd, self.n_head, hd, scale);
             if prof { prof_attn += t_attn.elapsed().as_secs_f64(); }
             let t_g = std::time::Instant::now();
-            do_matmat(self.m, lt[8], &attn, n_tok, &mut tmp, &mut ws)?;
+            gemm_w(self.m, lt[8], &attn, n_tok, &mut tmp)?;
             add_bias_rows(&mut tmp, &sm.ob, n_tok, embd);
             if prof { prof_gemm += t_g.elapsed().as_secs_f64(); }
             if li == 0 {
@@ -335,7 +335,7 @@ impl<'m> VisionTower<'m> {
                 }
             }
             let t_g = std::time::Instant::now();
-            do_matmat(self.m, lt[12], &h, n_tok, &mut gate, &mut ws)?;
+            gemm_w(self.m, lt[12], &h, n_tok, &mut gate)?;
             add_bias_rows(&mut gate, &sm.ub, n_tok, ff);
             if prof { prof_gemm += t_g.elapsed().as_secs_f64(); }
             let gelu_table = self.use_gelu && gelu_table_enabled();
@@ -349,7 +349,7 @@ impl<'m> VisionTower<'m> {
             }
             if prof { prof_gelu += t_gl.elapsed().as_secs_f64(); }
             let t_g = std::time::Instant::now();
-            do_matmat(self.m, lt[14], &gate, n_tok, &mut tmp, &mut ws)?;
+            gemm_w(self.m, lt[14], &gate, n_tok, &mut tmp)?;
             add_bias_rows(&mut tmp, &sm.db, n_tok, embd);
             if prof { prof_gemm += t_g.elapsed().as_secs_f64(); }
             if prof { prof_ffn += t_ffn.elapsed().as_secs_f64(); }
@@ -369,8 +369,11 @@ impl<'m> VisionTower<'m> {
         }
 
         if prof {
-            eprintln!("vision profile: vit-layers {:.3}s ({} layers; attn {:.3}s, ffn+ln2 {:.3}s, ln {:.3}s, gemm {:.3}s, gelu {:.3}s)",
-                t_vit.elapsed().as_secs_f64(), self.n_layer, prof_attn, prof_ffn, prof_ln, prof_gemm, prof_gelu);
+            eprintln!("vision profile: vit-layers {:.3}s ({} layers; attn {:.3}s [qk {:.3}s pv+sm {:.3}s], ffn+ln2 {:.3}s, ln {:.3}s, gemm {:.3}s, gelu {:.3}s)",
+                t_vit.elapsed().as_secs_f64(), self.n_layer, prof_attn,
+                ATTN_QK_NS.swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / 1e9,
+                ATTN_PV_NS.swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / 1e9,
+                prof_ffn, prof_ln, prof_gemm, prof_gelu);
         }
         let t_proj = std::time::Instant::now();
         layernorm_rows(&x, &mut h, &self.post_ln_w_v, &self.post_ln_b_v, self.eps, n_tok, embd);
@@ -463,6 +466,192 @@ fn f32_bytes(v: &[f32]) -> &[u8] {
     unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, v.len() * 4) }
 }
 
+/// F16-weight GEMM for the ViT linears (speed lane): Y[t][r] =
+/// sum_c X[t][c] * W16[r][c], f32 accumulate. quant::matmat's generic path
+/// measured ~50 GFLOP/s here (mul+add, no FMA contraction); this kernel
+/// dequantizes 32-row tiles with vcvtph2ps and FMAs with 2 accumulators,
+/// token-blocked for L2 reuse, rows split over scoped threads.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn gemm_f16_avx2(w16: &[u16], rows: usize, cols: usize, x: &[f32], t_count: usize,
+                       y: &mut [f32], row0: usize, row1: usize, tile: &mut [f32]) {
+    use std::arch::x86_64::*;
+    debug_assert!(tile.len() >= 32 * cols);
+    for r in (row0..row1).step_by(32) {
+        let nr = 32.min(row1 - r);
+        // dequantize tile rows [nr][cols]
+        for (ri, tr) in tile[..nr * cols].chunks_exact_mut(cols).enumerate() {
+            let src = &w16[(r + ri) * cols..(r + ri) * cols + cols];
+            let mut chunks = tr.chunks_exact_mut(8);
+            let mut schunks = src.chunks_exact(8);
+            for (dc, sc) in (&mut chunks).zip(&mut schunks) {
+                let h = _mm_loadu_si128(sc.as_ptr() as *const __m128i);
+                let f = _mm256_cvtph_ps(h);
+                _mm256_storeu_ps(dc.as_mut_ptr(), f);
+            }
+            for (dc, &sv) in chunks.into_iter().zip(schunks.remainder().iter()) {
+                dc[0] = quant::f16_to_f32(sv);
+            }
+            // remainder cols%8 handled scalarly below (cols are 1152/4304: divisible by 8)
+            debug_assert_eq!(cols % 8, 0);
+        }
+        // Token blocks of 32, processed in pairs sharing weight-row loads
+        // (load-port bound at 2 loads/FMA unpaired; pairing drops to 1.5).
+        unsafe fn hsum256(s: __m256) -> f32 {
+            use std::arch::x86_64::*;
+            let hi = _mm256_extractf128_ps(s, 1);
+            let lo = _mm256_castps256_ps128(s);
+            let s2 = _mm_add_ps(hi, lo);
+            let s3 = _mm_add_ps(s2, _mm_movehl_ps(s2, s2));
+            _mm_cvtss_f32(_mm_add_ss(s3, _mm_shuffle_ps(s3, s3, 1)))
+        }
+        let mut t0 = 0;
+        while t0 < t_count {
+            let tn = 32.min(t_count - t0);
+            let mut t = 0;
+            while t + 3 < tn {
+                let x0 = &x[(t0 + t) * cols..(t0 + t) * cols + cols];
+                let x1 = &x[(t0 + t + 1) * cols..(t0 + t + 1) * cols + cols];
+                let x2 = &x[(t0 + t + 2) * cols..(t0 + t + 2) * cols + cols];
+                let x3 = &x[(t0 + t + 3) * cols..(t0 + t + 3) * cols + cols];
+                for ri in 0..nr {
+                    let wrow = &tile[ri * cols..(ri + 1) * cols];
+                    let (mut a0, mut a1) = (_mm256_setzero_ps(), _mm256_setzero_ps());
+                    let (mut b0, mut b1) = (_mm256_setzero_ps(), _mm256_setzero_ps());
+                    let (mut c0, mut c1) = (_mm256_setzero_ps(), _mm256_setzero_ps());
+                    let (mut d0, mut d1) = (_mm256_setzero_ps(), _mm256_setzero_ps());
+                    let mut wi = wrow.chunks_exact(16);
+                    let mut x0i = x0.chunks_exact(16);
+                    let mut x1i = x1.chunks_exact(16);
+                    let mut x2i = x2.chunks_exact(16);
+                    let mut x3i = x3.chunks_exact(16);
+                    for (((wv, xv0), xv1), xv2) in (&mut wi).zip(&mut x0i).zip(&mut x1i).zip(&mut x2i) {
+                        let xv3 = x3i.next().unwrap();
+                        let wlo = _mm256_loadu_ps(wv.as_ptr());
+                        let whi = _mm256_loadu_ps(wv.as_ptr().add(8));
+                        a0 = _mm256_fmadd_ps(wlo, _mm256_loadu_ps(xv0.as_ptr()), a0);
+                        a1 = _mm256_fmadd_ps(whi, _mm256_loadu_ps(xv0.as_ptr().add(8)), a1);
+                        b0 = _mm256_fmadd_ps(wlo, _mm256_loadu_ps(xv1.as_ptr()), b0);
+                        b1 = _mm256_fmadd_ps(whi, _mm256_loadu_ps(xv1.as_ptr().add(8)), b1);
+                        c0 = _mm256_fmadd_ps(wlo, _mm256_loadu_ps(xv2.as_ptr()), c0);
+                        c1 = _mm256_fmadd_ps(whi, _mm256_loadu_ps(xv2.as_ptr().add(8)), c1);
+                        d0 = _mm256_fmadd_ps(wlo, _mm256_loadu_ps(xv3.as_ptr()), d0);
+                        d1 = _mm256_fmadd_ps(whi, _mm256_loadu_ps(xv3.as_ptr().add(8)), d1);
+                    }
+                    let mut acc0 = hsum256(_mm256_add_ps(a0, a1));
+                    let mut acc1 = hsum256(_mm256_add_ps(b0, b1));
+                    let mut acc2 = hsum256(_mm256_add_ps(c0, c1));
+                    let mut acc3 = hsum256(_mm256_add_ps(d0, d1));
+                    for (wv, xv) in wi.remainder().iter().zip(x0i.remainder().iter()) { acc0 += wv * xv; }
+                    for (wv, xv) in wi.remainder().iter().zip(x1i.remainder().iter()) { acc1 += wv * xv; }
+                    for (wv, xv) in wi.remainder().iter().zip(x2i.remainder().iter()) { acc2 += wv * xv; }
+                    for (wv, xv) in wi.remainder().iter().zip(x3i.remainder().iter()) { acc3 += wv * xv; }
+                    y[(t0 + t) * rows + r + ri] = acc0;
+                    y[(t0 + t + 1) * rows + r + ri] = acc1;
+                    y[(t0 + t + 2) * rows + r + ri] = acc2;
+                    y[(t0 + t + 3) * rows + r + ri] = acc3;
+                }
+                t += 4;
+            }
+            while t + 1 < tn {
+                let x0 = &x[(t0 + t) * cols..(t0 + t) * cols + cols];
+                let x1 = &x[(t0 + t + 1) * cols..(t0 + t + 1) * cols + cols];
+                for ri in 0..nr {
+                    let wrow = &tile[ri * cols..(ri + 1) * cols];
+                    let (mut a0, mut a1) = (_mm256_setzero_ps(), _mm256_setzero_ps());
+                    let (mut b0, mut b1) = (_mm256_setzero_ps(), _mm256_setzero_ps());
+                    let mut wi = wrow.chunks_exact(16);
+                    let mut x0i = x0.chunks_exact(16);
+                    let mut x1i = x1.chunks_exact(16);
+                    for ((wv, xv0), xv1) in (&mut wi).zip(&mut x0i).zip(&mut x1i) {
+                        let wlo = _mm256_loadu_ps(wv.as_ptr());
+                        let whi = _mm256_loadu_ps(wv.as_ptr().add(8));
+                        a0 = _mm256_fmadd_ps(wlo, _mm256_loadu_ps(xv0.as_ptr()), a0);
+                        a1 = _mm256_fmadd_ps(whi, _mm256_loadu_ps(xv0.as_ptr().add(8)), a1);
+                        b0 = _mm256_fmadd_ps(wlo, _mm256_loadu_ps(xv1.as_ptr()), b0);
+                        b1 = _mm256_fmadd_ps(whi, _mm256_loadu_ps(xv1.as_ptr().add(8)), b1);
+                    }
+                    let mut acc0 = hsum256(_mm256_add_ps(a0, a1));
+                    let mut acc1 = hsum256(_mm256_add_ps(b0, b1));
+                    for (wv, xv) in wi.remainder().iter().zip(x0i.remainder().iter()) {
+                        acc0 += wv * xv;
+                    }
+                    for (wv, xv) in wi.remainder().iter().zip(x1i.remainder().iter()) {
+                        acc1 += wv * xv;
+                    }
+                    y[(t0 + t) * rows + r + ri] = acc0;
+                    y[(t0 + t + 1) * rows + r + ri] = acc1;
+                }
+                t += 2;
+            }
+            if t < tn {
+                let xrow = &x[(t0 + t) * cols..(t0 + t) * cols + cols];
+                for ri in 0..nr {
+                    let wrow = &tile[ri * cols..(ri + 1) * cols];
+                    let mut a0 = _mm256_setzero_ps();
+                    let mut a1 = _mm256_setzero_ps();
+                    let mut wi = wrow.chunks_exact(16);
+                    let mut xi = xrow.chunks_exact(16);
+                    for (wv, xv) in (&mut wi).zip(&mut xi) {
+                        a0 = _mm256_fmadd_ps(_mm256_loadu_ps(wv.as_ptr()), _mm256_loadu_ps(xv.as_ptr()), a0);
+                        a1 = _mm256_fmadd_ps(_mm256_loadu_ps(wv.as_ptr().add(8)), _mm256_loadu_ps(xv.as_ptr().add(8)), a1);
+                    }
+                    let mut acc = hsum256(_mm256_add_ps(a0, a1));
+                    for (wv, xv) in wi.remainder().iter().zip(xi.remainder().iter()) {
+                        acc += wv * xv;
+                    }
+                    y[(t0 + t) * rows + r + ri] = acc;
+                }
+            }
+            t0 += 32;
+        }
+    }
+}
+
+/// GEMM dispatch: f16 weights -> AVX2 kernel when available, else
+/// quant::matmat (generic). Non-f16 weights always take the generic path.
+fn gemm_w(m: &Model, ti: usize, x: &[f32], t_count: usize, dst: &mut [f32]) -> Res<()> {
+    let t = &m.tensors()[ti];
+    if t.ty != 1 {
+        return do_matmat(m, ti, x, t_count, dst, &mut quant::Workspace::new());
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") {
+            let cols = t.dims[0] as usize;
+            let rows = t.dims[1] as usize;
+            if cols % 8 == 0 && x.len() == t_count * cols && dst.len() == t_count * rows {
+                let wbytes = m.tensor_bytes(t);
+                let w16: &[u16] = unsafe {
+                    std::slice::from_raw_parts(wbytes.as_ptr() as *const u16, wbytes.len() / 2)
+                };
+                let n_threads = crate::pool::prefill_threads().max(1);
+                let n_blocks = rows.div_ceil(32);
+                let next = std::sync::atomic::AtomicUsize::new(0);
+                let y_ptr = dst.as_mut_ptr() as usize;
+                std::thread::scope(|scope| {
+                    for _ in 0..n_threads.min(n_blocks) {
+                        let next = &next;
+                        scope.spawn(move || {
+                            let mut tile = vec![0.0f32; 32 * cols];
+                            loop {
+                                let b = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                if b >= n_blocks { break; }
+                                let r0 = b * 32;
+                                let r1 = (r0 + 32).min(rows);
+                                let y = unsafe { std::slice::from_raw_parts_mut(y_ptr as *mut f32, t_count * rows) };
+                                unsafe { gemm_f16_avx2(w16, rows, cols, x, t_count, y, r0, r1, &mut tile) };
+                            }
+                        });
+                    }
+                });
+                return Ok(());
+            }
+        }
+    }
+    do_matmat(m, ti, x, t_count, dst, &mut quant::Workspace::new())
+}
+
 /// 8-lane partial sums (deterministic; FP addition is not reassociated by
 /// the compiler, so explicit partials are also the fast sequential form).
 fn sum8(row: &[f32]) -> f32 {
@@ -525,11 +714,101 @@ fn dot8(a: &[f32], b: &[f32]) -> f32 {
     s
 }
 
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn dot_avx2(a: &[f32], b: &[f32]) -> f32 {
+    use std::arch::x86_64::*;
+    let mut s0 = _mm256_setzero_ps();
+    let mut s1 = _mm256_setzero_ps();
+    let (mut ac, mut bc) = (a.chunks_exact(16), b.chunks_exact(16));
+    for (x, y) in (&mut ac).zip(&mut bc) {
+        s0 = _mm256_fmadd_ps(_mm256_loadu_ps(x.as_ptr()), _mm256_loadu_ps(y.as_ptr()), s0);
+        s1 = _mm256_fmadd_ps(_mm256_loadu_ps(x.as_ptr().add(8)), _mm256_loadu_ps(y.as_ptr().add(8)), s1);
+    }
+    let s = _mm256_add_ps(s0, s1);
+    let hi = _mm256_extractf128_ps(s, 1);
+    let lo = _mm256_castps256_ps128(s);
+    let s2 = _mm_add_ps(hi, lo);
+    let s3 = _mm_add_ps(s2, _mm_movehl_ps(s2, s2));
+    let mut acc = _mm_cvtss_f32(_mm_add_ss(s3, _mm_shuffle_ps(s3, s3, 1)));
+    for (x, y) in ac.remainder().iter().zip(bc.remainder().iter()) { acc += x * y; }
+    acc
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn pv_avx2(acc: &mut [f32], vrow: &[f32], p: f32) {
+    use std::arch::x86_64::*;
+    let pv = _mm256_set1_ps(p);
+    let mut ac = acc.chunks_exact_mut(8);
+    let mut vc = vrow.chunks_exact(8);
+    for (a, v) in (&mut ac).zip(&mut vc) {
+        let cur = _mm256_loadu_ps(a.as_ptr());
+        let nxt = _mm256_fmadd_ps(pv, _mm256_loadu_ps(v.as_ptr()), cur);
+        _mm256_storeu_ps(a.as_mut_ptr(), nxt);
+    }
+    for (a, &v) in ac.into_iter().zip(vc.remainder().iter()) { a[0] += p * v; }
+}
+
+/// PV with register-resident accumulator for hd=72 (9 ymm chunks).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn pv72_avx2(acc: &mut [f32], vv: &[f32], s0: usize, embd: usize, off: usize,
+                   probs: &[f32]) {
+    use std::arch::x86_64::*;
+    let mut a0 = _mm256_loadu_ps(acc.as_ptr());
+    let mut a1 = _mm256_loadu_ps(acc.as_ptr().add(8));
+    let mut a2 = _mm256_loadu_ps(acc.as_ptr().add(16));
+    let mut a3 = _mm256_loadu_ps(acc.as_ptr().add(24));
+    let mut a4 = _mm256_loadu_ps(acc.as_ptr().add(32));
+    let mut a5 = _mm256_loadu_ps(acc.as_ptr().add(40));
+    let mut a6 = _mm256_loadu_ps(acc.as_ptr().add(48));
+    let mut a7 = _mm256_loadu_ps(acc.as_ptr().add(56));
+    let mut a8 = _mm256_loadu_ps(acc.as_ptr().add(64));
+    for (si, &p) in probs.iter().enumerate() {
+        let vrow = vv.as_ptr().add((s0 + si) * embd + off);
+        let pb = _mm256_set1_ps(p);
+        a0 = _mm256_fmadd_ps(pb, _mm256_loadu_ps(vrow), a0);
+        a1 = _mm256_fmadd_ps(pb, _mm256_loadu_ps(vrow.add(8)), a1);
+        a2 = _mm256_fmadd_ps(pb, _mm256_loadu_ps(vrow.add(16)), a2);
+        a3 = _mm256_fmadd_ps(pb, _mm256_loadu_ps(vrow.add(24)), a3);
+        a4 = _mm256_fmadd_ps(pb, _mm256_loadu_ps(vrow.add(32)), a4);
+        a5 = _mm256_fmadd_ps(pb, _mm256_loadu_ps(vrow.add(40)), a5);
+        a6 = _mm256_fmadd_ps(pb, _mm256_loadu_ps(vrow.add(48)), a6);
+        a7 = _mm256_fmadd_ps(pb, _mm256_loadu_ps(vrow.add(56)), a7);
+        a8 = _mm256_fmadd_ps(pb, _mm256_loadu_ps(vrow.add(64)), a8);
+    }
+    _mm256_storeu_ps(acc.as_mut_ptr(), a0);
+    _mm256_storeu_ps(acc.as_mut_ptr().add(8), a1);
+    _mm256_storeu_ps(acc.as_mut_ptr().add(16), a2);
+    _mm256_storeu_ps(acc.as_mut_ptr().add(24), a3);
+    _mm256_storeu_ps(acc.as_mut_ptr().add(32), a4);
+    _mm256_storeu_ps(acc.as_mut_ptr().add(40), a5);
+    _mm256_storeu_ps(acc.as_mut_ptr().add(48), a6);
+    _mm256_storeu_ps(acc.as_mut_ptr().add(56), a7);
+    _mm256_storeu_ps(acc.as_mut_ptr().add(64), a8);
+}
+
 /// Bidirectional MHSA for all heads: blocked online softmax over query
 /// blocks of 64, jobs = (head, qblock) pulled from an atomic counter by
 /// scoped threads. `attn` rows are written disjointly per job (raw pointer,
 /// same pattern as quant::matmat pool jobs).
 fn attn_all_heads(q: &[f32], k: &[f32], v: &[f32], attn: &mut [f32],
+                  n_tok: usize, embd: usize, n_head: usize, hd: usize, scale: f32) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") {
+            attn_all_heads_impl::<true>(q, k, v, attn, n_tok, embd, n_head, hd, scale);
+            return;
+        }
+    }
+    attn_all_heads_impl::<false>(q, k, v, attn, n_tok, embd, n_head, hd, scale);
+}
+
+static ATTN_QK_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static ATTN_PV_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn attn_all_heads_impl<const AVX2: bool>(q: &[f32], k: &[f32], v: &[f32], attn: &mut [f32],
                   n_tok: usize, embd: usize, n_head: usize, hd: usize, scale: f32) {
     const QB: usize = 64;
     const SB: usize = 512;
@@ -544,6 +823,7 @@ fn attn_all_heads(q: &[f32], k: &[f32], v: &[f32], attn: &mut [f32],
             scope.spawn(move || {
                 let mut scores = vec![0.0f32; QB * SB];
                 let mut acc = vec![0.0f32; QB * hd];
+                let mut qt = vec![0.0f32; hd * QB];
                 let mut m = [0.0f32; QB];
                 let mut l = [0.0f32; QB];
                 loop {
@@ -559,15 +839,92 @@ fn attn_all_heads(q: &[f32], k: &[f32], v: &[f32], attn: &mut [f32],
                     let kk = &k[(0)..n_tok * embd];
                     let vv = &v[(0)..n_tok * embd];
                     let qq = &q[(0)..n_tok * embd];
+                    let prof = std::env::var_os("SQUEEZE_VISION_PROFILE").is_some();
+                    let mut t_qk_anchor = std::time::Instant::now();
+                    if AVX2 {
+                        // Pack Q^T [hd][qb] once per job: QK then vectorizes
+                        // over queries (no per-dot horizontal reduction).
+                        for qi in 0..qb_len {
+                            let qrow = &qq[(q0 + qi) * embd + off..(q0 + qi) * embd + off + hd];
+                            for d in 0..hd { qt[d * QB + qi] = qrow[d]; }
+                        }
+                    }
                     let mut s0 = 0;
                     while s0 < n_tok {
                         let sb_len = SB.min(n_tok - s0);
-                        for si in 0..sb_len {
-                            let krow = &kk[(s0 + si) * embd + off..(s0 + si) * embd + off + hd];
-                            for qi in 0..qb_len {
-                                let qrow = &qq[(q0 + qi) * embd + off..(q0 + qi) * embd + off + hd];
-                                scores[qi * SB + si] = dot8(qrow, krow) * scale;
+                        let t0 = std::time::Instant::now();
+                        if AVX2 {
+                            #[cfg(target_arch = "x86_64")]
+                            unsafe {
+                                use std::arch::x86_64::*;
+                                let scalev = _mm256_set1_ps(scale);
+                                // 4 keys at a time share each QT load.
+                                let mut si = 0;
+                                while si + 4 <= sb_len {
+                                    let k0 = (s0 + si) * embd + off;
+                                    let k1 = (s0 + si + 1) * embd + off;
+                                    let k2 = (s0 + si + 2) * embd + off;
+                                    let k3 = (s0 + si + 3) * embd + off;
+                                    let mut qi = 0;
+                                    while qi + 8 <= qb_len {
+                                        let (mut a0, mut a1) = (_mm256_setzero_ps(), _mm256_setzero_ps());
+                                        let (mut a2, mut a3) = (_mm256_setzero_ps(), _mm256_setzero_ps());
+                                        for d in 0..hd {
+                                            let qv = _mm256_loadu_ps(qt[d * QB + qi..].as_ptr());
+                                            a0 = _mm256_fmadd_ps(_mm256_set1_ps(kk[k0 + d]), qv, a0);
+                                            a1 = _mm256_fmadd_ps(_mm256_set1_ps(kk[k1 + d]), qv, a1);
+                                            a2 = _mm256_fmadd_ps(_mm256_set1_ps(kk[k2 + d]), qv, a2);
+                                            a3 = _mm256_fmadd_ps(_mm256_set1_ps(kk[k3 + d]), qv, a3);
+                                        }
+                                        let (mut t0, mut t1) = ([0.0f32; 8], [0.0f32; 8]);
+                                        let (mut t2, mut t3) = ([0.0f32; 8], [0.0f32; 8]);
+                                        _mm256_storeu_ps(t0.as_mut_ptr(), _mm256_mul_ps(a0, scalev));
+                                        _mm256_storeu_ps(t1.as_mut_ptr(), _mm256_mul_ps(a1, scalev));
+                                        _mm256_storeu_ps(t2.as_mut_ptr(), _mm256_mul_ps(a2, scalev));
+                                        _mm256_storeu_ps(t3.as_mut_ptr(), _mm256_mul_ps(a3, scalev));
+                                        for j in 0..8 {
+                                            scores[(qi + j) * SB + si] = t0[j];
+                                            scores[(qi + j) * SB + si + 1] = t1[j];
+                                            scores[(qi + j) * SB + si + 2] = t2[j];
+                                            scores[(qi + j) * SB + si + 3] = t3[j];
+                                        }
+                                        qi += 8;
+                                    }
+                                    while qi < qb_len {
+                                        let qrow = &qq[(q0 + qi) * embd + off..(q0 + qi) * embd + off + hd];
+                                        for (j, kkoff) in [k0, k1, k2, k3].iter().enumerate() {
+                                            let krow = &kk[*kkoff..*kkoff + hd];
+                                            scores[qi * SB + si + j] = dot_avx2(qrow, krow) * scale;
+                                        }
+                                        qi += 1;
+                                    }
+                                    si += 4;
+                                }
+                                while si < sb_len {
+                                    let krow = &kk[(s0 + si) * embd + off..(s0 + si) * embd + off + hd];
+                                    let mut qi = 0;
+                                    while qi < qb_len {
+                                        let qrow = &qq[(q0 + qi) * embd + off..(q0 + qi) * embd + off + hd];
+                                        scores[qi * SB + si] = dot_avx2(qrow, krow) * scale;
+                                        qi += 1;
+                                    }
+                                    si += 1;
+                                }
                             }
+                            #[cfg(not(target_arch = "x86_64"))]
+                            { unreachable!() }
+                        } else {
+                            for si in 0..sb_len {
+                                let krow = &kk[(s0 + si) * embd + off..(s0 + si) * embd + off + hd];
+                                for qi in 0..qb_len {
+                                    let qrow = &qq[(q0 + qi) * embd + off..(q0 + qi) * embd + off + hd];
+                                    scores[qi * SB + si] = dot8(qrow, krow) * scale;
+                                }
+                            }
+                        }
+                        if prof {
+                            ATTN_QK_NS.fetch_add(t0.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+                            t_qk_anchor = std::time::Instant::now();
                         }
                         for qi in 0..qb_len {
                             let m_old = m[qi];
@@ -587,14 +944,32 @@ fn attn_all_heads(q: &[f32], k: &[f32], v: &[f32], attn: &mut [f32],
                             for sv in srow.iter_mut() { *sv -= m_new; }
                             exp_slice(srow);
                             let mut lsum = l[qi];
-                            for si in 0..sb_len {
-                                let p = srow[si];
-                                lsum += p;
-                                let vrow = &vv[(s0 + si) * embd + off..(s0 + si) * embd + off + hd];
-                                for d in 0..hd { arow[d] += p * vrow[d]; }
+                            if AVX2 && hd == 72 {
+                                // Register-resident accumulator (9 ymm for
+                                // hd=72): V streamed once, no acc reloads.
+                                #[cfg(target_arch = "x86_64")]
+                                unsafe { pv72_avx2(arow, vv, s0, embd, off, srow); }
+                                #[cfg(not(target_arch = "x86_64"))]
+                                { for si in 0..sb_len { let p = srow[si]; let vrow = &vv[(s0 + si) * embd + off..(s0 + si) * embd + off + hd]; for d in 0..hd { arow[d] += p * vrow[d]; } } }
+                                lsum = l[qi] + sum8(srow);
+                            } else {
+                                for si in 0..sb_len {
+                                    let p = srow[si];
+                                    lsum += p;
+                                    let vrow = &vv[(s0 + si) * embd + off..(s0 + si) * embd + off + hd];
+                                    if AVX2 {
+                                        #[cfg(target_arch = "x86_64")]
+                                        unsafe { pv_avx2(arow, vrow, p) }
+                                        #[cfg(not(target_arch = "x86_64"))]
+                                        { for d in 0..hd { arow[d] += p * vrow[d]; } }
+                                    } else {
+                                        for d in 0..hd { arow[d] += p * vrow[d]; }
+                                    }
+                                }
                             }
                             l[qi] = lsum;
                         }
+                        if prof { ATTN_PV_NS.fetch_add(t_qk_anchor.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed); }
                         s0 += SB;
                     }
                     for qi in 0..qb_len {

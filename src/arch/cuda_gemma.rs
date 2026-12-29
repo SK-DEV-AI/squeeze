@@ -420,15 +420,31 @@ impl CudaGemma {
 
     /// Batched prefill over all prompt tokens; returns last-token logits.
     pub fn forward_prompt_cuda(&mut self, ids: &[u32], start_pos: usize) -> Res<Vec<f32>> {
-        self.forward_prompt_cuda_inner(ids, start_pos, false)
+        self.forward_prompt_cuda_inner(ids, start_pos, false, &[])
     }
     pub fn forward_prompt_cuda_all(&mut self, ids: &[u32], start_pos: usize) -> Res<Vec<f32>> {
-        self.forward_prompt_cuda_inner(ids, start_pos, true)
+        self.forward_prompt_cuda_inner(ids, start_pos, true, &[])
     }
-    fn forward_prompt_cuda_inner(&mut self, ids: &[u32], start_pos: usize, all_logits: bool) -> Res<Vec<f32>> {
+    /// Multimodal prefill (vision hardening): override rows replace token
+    /// embeddings verbatim (no sqrt(embd) scale), mirroring the CPU Gemma
+    /// path and llama.cpp's build_inp_embd bypass. Implemented as extra
+    /// copy_rows_dequant launches over the scaled embedding buffer — no
+    /// new kernel needed (ty=0 f32 rows from an uploaded override table).
+    pub fn forward_prompt_cuda_embd(&mut self, ids: &[u32], start_pos: usize,
+                                    overrides: &[(usize, &[f32])]) -> Res<Vec<f32>> {
+        self.forward_prompt_cuda_inner(ids, start_pos, false, overrides)
+    }
+    fn forward_prompt_cuda_inner(&mut self, ids: &[u32], start_pos: usize, all_logits: bool,
+                                 embd_overrides: &[(usize, &[f32])]) -> Res<Vec<f32>> {
         let t_count = ids.len();
         if t_count == 0 { return Err("empty prompt".into()); }
         if start_pos + t_count > self.kv_cap { return Err("kv cap exceeded".into()); }
+        for w in embd_overrides.windows(2) {
+            if w[0].0 >= w[1].0 { return Err("image embedding overrides not strictly increasing".into()); }
+        }
+        if let Some(&(last, _)) = embd_overrides.last() {
+            if last >= t_count { return Err("image embedding override index out of prompt".into()); }
+        }
         let embd = self.cfg.embedding_length as usize;
         let ff = self.cfg.feed_forward_length as usize;
         let hd = self.cfg.head_dim() as usize;
@@ -474,6 +490,36 @@ impl CudaGemma {
             let total_i = total as i32;
             crate::launch!(self.common, "mul_scalar_kernel", (grid, 1, 1), BLOCK, 0,
                     [&mut xbuf, &emb_scale, &total_i]);
+        }
+        // Multimodal overrides: overwrite span rows with projector rows
+        // (unscaled). Runs of consecutive positions upload as one table.
+        if !embd_overrides.is_empty() {
+            let mut runs: Vec<(usize, usize)> = Vec::new(); // (start, end_exclusive)
+            for &(pos, row) in embd_overrides {
+                if row.len() != embd {
+                    return Err(format!("image embedding row {pos}: {} dims, want {embd}", row.len()));
+                }
+                match runs.last_mut() {
+                    Some(last) if last.1 == pos => last.1 = pos + 1,
+                    _ => runs.push((pos, pos + 1)),
+                }
+            }
+            for (a, b) in runs {
+                let mut rows: Vec<f32> = Vec::with_capacity((b - a) * embd);
+                for &(pos, row) in embd_overrides.iter().filter(|&&(p, _)| p >= a && p < b) {
+                    rows.extend_from_slice(row);
+                }
+                let rows_dev = self.common.stream.clone_htod(&rows[..]).map_err(|e| e.to_string())?;
+                let idx: Vec<i32> = (0..(b - a) as i32).collect();
+                let idx_dev = self.common.stream.clone_htod(&idx[..]).map_err(|e| e.to_string())?;
+                let ty0 = 0i32;
+                let rb = (embd * 4) as i32;
+                let (t_i, cols_i) = ((b - a) as i32, embd as i32);
+                let grid = ((((b - a) * embd) as u32) + BLOCK - 1) / BLOCK;
+                let mut dst = xbuf.slice_mut(a * embd..b * embd);
+                crate::launch!(self.common, "copy_rows_dequant_kernel", (grid, 1, 1), BLOCK, 0,
+                        [&rows_dev, &idx_dev, &mut dst, &ty0, &rb, &t_i, &cols_i]);
+            }
         }
         for li in 0..self.layers.len() {
             let l = self.layers[li];
