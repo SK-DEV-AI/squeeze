@@ -149,6 +149,11 @@ impl Decoder for crate::arch::cuda_gemma4::CudaGemma4 {
 
 impl Decoder for crate::arch::cuda_gemma::CudaGemma {
     fn vocab(&self) -> usize { self.vocab() }
+    fn supports_image_embd(&self) -> bool { true }
+    fn forward_prompt_embd(&mut self, ids: &[u32], start_pos: usize,
+                           overrides: &[(usize, &[f32])]) -> Result<Vec<f32>, String> {
+        self.forward_prompt_cuda_embd(ids, start_pos, overrides)
+    }
     fn forward_prompt(&mut self, ids: &[u32], start_pos: usize) -> Result<Vec<f32>, String> {
         self.forward_prompt_cuda(ids, start_pos)
     }
