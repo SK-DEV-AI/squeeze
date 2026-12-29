@@ -3896,33 +3896,25 @@ extern "C" __global__ void attn_batched_kernel_q8g(const float* __restrict__ q, 
 // Demote: Q8_0 row (i8 codes + f32 scales) -> packed row, per group.
 // Grid: x = groups per row, y = flat rows (layer * kv_cap + pos), block 32.
 
+// Warp-parallel pack of one 32-elem group from Q8 codes+scale into
+// packed codes + bf16 scale. Absmax via shuffle reduce (order-free,
+// deterministic); every thread derives the identical bf16-rounded
+// scale (RN-even on low 16 bits; codes use the rounded scale so
+// readback is exact w.r.t. the stored scale); threads 0..PACKB
+// extract disjoint packed bytes from shared codes.
 template <int BITS>
-__device__ __forceinline__ void kv_demote_impl(const int8_t* __restrict__ codes, const float* __restrict__ scales8,
-                               uint8_t* __restrict__ packed,
-                               int kv_dim, int kv_cap, int pos0, int row_bytes_lo) {
+__device__ __forceinline__ void kv_pack_group(const int8_t* codes_g, const float* scales_g, uint8_t* dst) {
     const int MID = 1 << (BITS - 1);
     const int QMAX = MID - 1;
     const int PACKB = 32 * BITS / 8;
-    int g = blockIdx.x;
-    int row = pos0 + blockIdx.y; // flat row index into [nl][kv_cap] layout
     int t = threadIdx.x;
-    __shared__ float vals[32];
     __shared__ uint32_t scodes[32];
-    float v = (float)codes[(size_t)row * kv_dim + g * 32 + t] *
-              scales8[(size_t)row * (kv_dim / 32) + g];
-    vals[t] = v;
-    // Warp-parallel pack (speed lane): absmax via shuffle reduce
-    // (deterministic: max is order-free), every thread derives the
-    // same bf16-rounded scale and codes; then threads 0..PACKB each
-    // extract one packed byte from shared codes (disjoint writes).
+    float v = (float)codes_g[t] * scales_g[0];
     float amax = fabsf(v);
     #pragma unroll
     for (int off = 16; off > 0; off >>= 1) amax = fmaxf(amax, __shfl_down_sync(0xffffffffu, amax, off));
     amax = __shfl_sync(0xffffffffu, amax, 0);
     float sraw = (amax > 0.0f) ? amax / (float)QMAX : 1.0f;
-    // Scale stored as bf16 (file is header-free: no __half intrinsics).
-    // Round-to-nearest-even on the low 16 bits; codes below use the
-    // bf16-rounded scale, so readback is exact w.r.t. stored scale.
     uint32_t sbits = (uint32_t)__float_as_uint(sraw);
     uint32_t rbias = 0x7fffu + ((sbits >> 16) & 1u);
     unsigned short hbits = (unsigned short)((sbits + rbias) >> 16);
@@ -3931,7 +3923,6 @@ __device__ __forceinline__ void kv_demote_impl(const int8_t* __restrict__ codes,
     c = max(-MID, min(QMAX, c));
     scodes[t] = (uint32_t)(c + MID);
     __syncthreads();
-    uint8_t* dst = packed + (size_t)row * row_bytes_lo + g * (PACKB + 2);
     if (t < PACKB) {
         uint32_t w = 0;
         for (int j = 0; j < 32; ++j) {
@@ -3941,18 +3932,85 @@ __device__ __forceinline__ void kv_demote_impl(const int8_t* __restrict__ codes,
         dst[t] = (uint8_t)(w & 0xffu);
     }
     if (t == 0) *(unsigned short*)(dst + PACKB) = hbits;
+    __syncthreads();
 }
-extern "C" __global__ void kv_demote_k6_kernel(const int8_t* codes, const float* scales8, uint8_t* packed,
-                                               int kv_dim, int kv_cap, int pos0, int row_bytes_lo) {
-    kv_demote_impl<6>(codes, scales8, packed, kv_dim, kv_cap, pos0, row_bytes_lo);
+
+// Decode-time demote from the ring Q8 tier: grid x=groups, y=rows;
+// source row = absolute position, read from ring slot row%ring_cap
+// of the layer slice; dest = packed layer slice at absolute row.
+template <int BITS>
+__device__ __forceinline__ void kv_demote_ring_impl(const int8_t* codes_ring, const float* scales_ring, uint8_t* packed,
+                                    int kv_dim, int ring_cap, int pos0, int row_bytes_lo) {
+    int row = pos0 + blockIdx.y;
+    int slot = row % ring_cap;
+    kv_pack_group<BITS>(codes_ring + (size_t)slot * kv_dim + blockIdx.x * 32,
+                        scales_ring + (size_t)slot * (kv_dim / 32) + blockIdx.x,
+                        packed + (size_t)row * row_bytes_lo + blockIdx.x * (32 * BITS / 8 + 2));
 }
-extern "C" __global__ void kv_demote_v5_kernel(const int8_t* codes, const float* scales8, uint8_t* packed,
-                                               int kv_dim, int kv_cap, int pos0, int row_bytes_lo) {
-    kv_demote_impl<5>(codes, scales8, packed, kv_dim, kv_cap, pos0, row_bytes_lo);
+extern "C" __global__ void kv_demote_ring_k6_kernel(const int8_t* codes, const float* scales8, uint8_t* packed,
+                                                    int kv_dim, int ring_cap, int pos0, int row_bytes_lo) {
+    kv_demote_ring_impl<6>(codes, scales8, packed, kv_dim, ring_cap, pos0, row_bytes_lo);
 }
-extern "C" __global__ void kv_demote_k7_kernel(const int8_t* codes, const float* scales8, uint8_t* packed,
-                                               int kv_dim, int kv_cap, int pos0, int row_bytes_lo) {
-    kv_demote_impl<7>(codes, scales8, packed, kv_dim, kv_cap, pos0, row_bytes_lo);
+extern "C" __global__ void kv_demote_ring_k7_kernel(const int8_t* codes, const float* scales8, uint8_t* packed,
+                                                    int kv_dim, int ring_cap, int pos0, int row_bytes_lo) {
+    kv_demote_ring_impl<7>(codes, scales8, packed, kv_dim, ring_cap, pos0, row_bytes_lo);
+}
+extern "C" __global__ void kv_demote_ring_v5_kernel(const int8_t* codes, const float* scales8, uint8_t* packed,
+                                                    int kv_dim, int ring_cap, int pos0, int row_bytes_lo) {
+    kv_demote_ring_impl<5>(codes, scales8, packed, kv_dim, ring_cap, pos0, row_bytes_lo);
+}
+
+// Fused prefill store+demote (ring capacity == window): per position
+// in block-sequential order, demote row apos-ring BEFORE storing row
+// apos into the same slot (ring slot reuse is safe by construction).
+// Host launches in <= ring-position chunks on one stream so demote
+// reads always see rows stored by earlier chunks/launches.
+// Grid: x = groups, y = 128-position blocks, block 32. Store math is
+// identical to quantize_q8_batched_kernel.
+template <int DBITS>
+__device__ __forceinline__ void kv_store_ring_impl(const float* __restrict__ src, int8_t* __restrict__ codes_ring,
+                                   float* __restrict__ scales_ring, uint8_t* __restrict__ packed,
+                                   int t_count, int kv_dim, int ring, int start_pos, int row_bytes_lo) {
+    int g = blockIdx.x;
+    int t = threadIdx.x;
+    int p0 = blockIdx.y * 128;
+    int p1 = min(p0 + 128, t_count);
+    for (int p = p0; p < p1; ++p) {
+        int apos = start_pos + p;
+        if (apos >= ring) {
+            int dpos = apos - ring;
+            int dslot = dpos % ring;
+            kv_pack_group<DBITS>(codes_ring + (size_t)dslot * kv_dim + g * 32,
+                                 scales_ring + (size_t)dslot * (kv_dim / 32) + g,
+                                 packed + (size_t)dpos * row_bytes_lo + g * (32 * DBITS / 8 + 2));
+        }
+        float v = src[(size_t)p * kv_dim + g * 32 + t];
+        float amax = fabsf(v);
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) amax = fmaxf(amax, __shfl_down_sync(0xffffffffu, amax, off));
+        amax = __shfl_sync(0xffffffffu, amax, 0);
+        float scale = amax / 127.0f;
+        int slot = apos % ring;
+        if (t == 0) scales_ring[(size_t)slot * (kv_dim / 32) + g] = scale;
+        int q = 0;
+        if (scale > 0.0f) {
+            q = (int)lrintf(v / scale);
+            q = max(-127, min(127, q));
+        }
+        codes_ring[(size_t)slot * kv_dim + g * 32 + t] = (int8_t)q;
+    }
+}
+extern "C" __global__ void kv_store_ring_k6_kernel(const float* src, int8_t* codes, float* scales, uint8_t* packed,
+                                                   int t_count, int kv_dim, int ring, int start_pos, int row_bytes_lo) {
+    kv_store_ring_impl<6>(src, codes, scales, packed, t_count, kv_dim, ring, start_pos, row_bytes_lo);
+}
+extern "C" __global__ void kv_store_ring_k7_kernel(const float* src, int8_t* codes, float* scales, uint8_t* packed,
+                                                   int t_count, int kv_dim, int ring, int start_pos, int row_bytes_lo) {
+    kv_store_ring_impl<7>(src, codes, scales, packed, t_count, kv_dim, ring, start_pos, row_bytes_lo);
+}
+extern "C" __global__ void kv_store_ring_v5_kernel(const float* src, int8_t* codes, float* scales, uint8_t* packed,
+                                                   int t_count, int kv_dim, int ring, int start_pos, int row_bytes_lo) {
+    kv_store_ring_impl<5>(src, codes, scales, packed, t_count, kv_dim, ring, start_pos, row_bytes_lo);
 }
 
 // Low-bit split partials: attn_split_impl copy with tile loads unpacking
@@ -4205,4 +4263,172 @@ extern "C" __global__ void attn_split_lo7_kernel_q8_64(const float* __restrict__
                               part_acc + (size_t)(head * total_splits + slot_base + split) * hd,
                               part_m + (head * total_splits + slot_base + split),
                               part_l + (head * total_splits + slot_base + split));
+}
+
+// Batched (prefill) windowed attention: direct-style online softmax
+// per query (mirrors attn_batched_kernel_q8 geometry: grid
+// (heads, t_count), block 128). Positions < cold_end(q)=max(start0,
+// q+1-window) read packed low-bit tier; newer positions read the Q8
+// ring at slot tt%ring_cap. Used by the chunk-major windowed prompt
+// path for chunks whose queries reach into the cold tier.
+template <int HD, int KBITS>
+__device__ __forceinline__ void attn_batched_window_impl(const float* __restrict__ q, const uint8_t* __restrict__ kc_lo,
+                                         const uint8_t* __restrict__ vc_lo,
+                                         const int8_t* __restrict__ kc_ring, const float* __restrict__ ks_ring,
+                                         const int8_t* __restrict__ vc_ring, const float* __restrict__ vs_ring,
+                                         float* __restrict__ out,
+                                         int pos0, int group, int kv_dim, int ring_cap, int window,
+                                         int k_row_bytes, int v_row_bytes, float scale, int qstride,
+                                         int swa_window, float softcap) {
+    const int KSTRIDE = 32 * KBITS / 8 + 2;
+    const int KPACKB = 32 * KBITS / 8;
+    const int KMID = 1 << (KBITS - 1);
+    __shared__ float scores[128];
+    __shared__ float red[4];
+    int head = blockIdx.x;
+    int ttoken = blockIdx.y;
+    int pos = pos0 + ttoken;
+    int kvh = (head / group) * HD;
+    int tid = threadIdx.x;
+    int nps = kv_dim / 32;
+    const float* qh = q + (size_t)ttoken * qstride + head * HD;
+    float m = -1e30f, l = 0.0f;
+    float acc0 = 0.0f, acc1 = 0.0f;
+    int j0 = tid, j1 = tid + 128;
+    int start0 = (swa_window > 0 && pos - swa_window + 1 > 0) ? pos - swa_window + 1 : 0;
+    int cold_end = max(start0, pos + 1 - window);
+    for (int base = start0; base <= pos; base += 128) {
+        int tt = base + tid;
+        if (tt <= pos) {
+            float s = 0.0f;
+            if (tt < cold_end) {
+                const uint8_t* krow = kc_lo + (size_t)tt * k_row_bytes + (kvh / 32) * KSTRIDE;
+                #pragma unroll 8
+                for (int c = 0; c < HD / 32; ++c) {
+                    const uint8_t* pk = krow + c * KSTRIDE;
+                    float sc = __uint_as_float((uint32_t)(*(const unsigned short*)(pk + KPACKB)) << 16);
+                    #pragma unroll
+                    for (int jj = 0; jj < 32; jj += 4) {
+                        int bp = jj * KBITS;
+                        uint32_t w = (uint32_t)pk[bp / 8] | ((uint32_t)pk[bp / 8 + 1] << 8) |
+                                     ((uint32_t)pk[bp / 8 + 2] << 16) | ((uint32_t)pk[bp / 8 + 3] << 24);
+                        int sh = bp % 8;
+                        s += qh[c * 32 + jj + 0] * (float)((int)((w >> sh) & ((1u << KBITS) - 1u)) - KMID) * sc;
+                        s += qh[c * 32 + jj + 1] * (float)((int)((w >> (sh + KBITS)) & ((1u << KBITS) - 1u)) - KMID) * sc;
+                        s += qh[c * 32 + jj + 2] * (float)((int)((w >> (sh + 2 * KBITS)) & ((1u << KBITS) - 1u)) - KMID) * sc;
+                        s += qh[c * 32 + jj + 3] * (float)((int)((w >> (sh + 3 * KBITS)) & ((1u << KBITS) - 1u)) - KMID) * sc;
+                    }
+                }
+            } else {
+                int slot = tt % ring_cap;
+                const int8_t* krow = kc_ring + (size_t)slot * kv_dim + kvh;
+                const float* ksc = ks_ring + (size_t)slot * nps + kvh / 32;
+                #pragma unroll 8
+                for (int c = 0; c < HD / 32; ++c) {
+                    float sc = ksc[c];
+                    const int8_t* kr = krow + c * 32;
+                    const float* qr = qh + c * 32;
+                    #pragma unroll
+                    for (int j = 0; j < 32; ++j) s += qr[j] * (float)kr[j] * sc;
+                }
+            }
+            { float ss = s * scale; scores[tid] = (softcap > 0.0f) ? softcap * tanhf(ss / softcap) : ss; }
+        } else {
+            scores[tid] = -1e30f;
+        }
+        float tmax = block_reduce_max_128(scores[tid], red);
+        float newm = fmaxf(m, tmax);
+        float alpha = (m <= -1e29f) ? 0.0f : expf(m - newm);
+        acc0 *= alpha; acc1 *= alpha; l *= alpha;
+        float p = (tt <= pos) ? expf(scores[tid] - newm) : 0.0f;
+        scores[tid] = p;
+        l += block_reduce_sum_128(p, red);
+        m = newm;
+        __syncthreads();
+        for (int tti = 0; tti < 128; ++tti) {
+            int tt2 = base + tti;
+            if (tt2 > pos) break;
+            float pp = scores[tti];
+            if (pp == 0.0f) continue;
+            if (tt2 < cold_end) {
+                const uint8_t* vrow = vc_lo + (size_t)tt2 * v_row_bytes + (kvh / 32) * 22;
+                if (j0 < HD) {
+                    int ei0 = j0 % 32, bp0 = ei0 * 5;
+                    const uint8_t* pk0 = vrow + (j0 / 32) * 22;
+                    uint32_t w0 = (uint32_t)pk0[bp0 / 8] | ((uint32_t)pk0[bp0 / 8 + 1] << 8) |
+                                  ((uint32_t)pk0[bp0 / 8 + 2] << 16) | ((uint32_t)pk0[bp0 / 8 + 3] << 24);
+                    float sc0 = __uint_as_float((uint32_t)(*(const unsigned short*)(pk0 + 20)) << 16);
+                    acc0 += pp * (float)((int)((w0 >> (bp0 % 8)) & 31u) - 16) * sc0;
+                }
+                if (j1 < HD) {
+                    int ei1 = j1 % 32, bp1 = ei1 * 5;
+                    const uint8_t* pk1 = vrow + (j1 / 32) * 22;
+                    uint32_t w1 = (uint32_t)pk1[bp1 / 8] | ((uint32_t)pk1[bp1 / 8 + 1] << 8) |
+                                  ((uint32_t)pk1[bp1 / 8 + 2] << 16) | ((uint32_t)pk1[bp1 / 8 + 3] << 24);
+                    float sc1 = __uint_as_float((uint32_t)(*(const unsigned short*)(pk1 + 20)) << 16);
+                    acc1 += pp * (float)((int)((w1 >> (bp1 % 8)) & 31u) - 16) * sc1;
+                }
+            } else {
+                int slot = tt2 % ring_cap;
+                const int8_t* vrow = vc_ring + (size_t)slot * kv_dim + kvh;
+                const float* vsc = vs_ring + (size_t)slot * nps + kvh / 32;
+                if (j0 < HD) acc0 += pp * (float)vrow[j0] * vsc[j0 / 32];
+                if (j1 < HD) acc1 += pp * (float)vrow[j1] * vsc[j1 / 32];
+            }
+        }
+        __syncthreads();
+    }
+    float inv = (l > 0.0f) ? 1.0f / l : 0.0f;
+    float* orow = out + (size_t)ttoken * qstride + head * HD;
+    if (j0 < HD) orow[j0] = acc0 * inv;
+    if (j1 < HD) orow[j1] = acc1 * inv;
+}
+
+extern "C" __global__ void attn_batched_window_kernel_q8_128(const float* __restrict__ q, const uint8_t* __restrict__ kc_lo,
+                                                             const uint8_t* __restrict__ vc_lo,
+                                                             const int8_t* __restrict__ kc_ring, const float* __restrict__ ks_ring,
+                                                             const int8_t* __restrict__ vc_ring, const float* __restrict__ vs_ring,
+                                                             float* __restrict__ out,
+                                                             int pos0, int group, int kv_dim, int ring_cap, int window,
+                                                             int k_row_bytes, int v_row_bytes, float scale, int qstride,
+                                                             int swa_window, float softcap) {
+    attn_batched_window_impl<128, 6>(q, kc_lo, vc_lo, kc_ring, ks_ring, vc_ring, vs_ring, out,
+                                     pos0, group, kv_dim, ring_cap, window, k_row_bytes, v_row_bytes, scale, qstride,
+                                     swa_window, softcap);
+}
+extern "C" __global__ void attn_batched_window_kernel_q8_64(const float* __restrict__ q, const uint8_t* __restrict__ kc_lo,
+                                                            const uint8_t* __restrict__ vc_lo,
+                                                            const int8_t* __restrict__ kc_ring, const float* __restrict__ ks_ring,
+                                                            const int8_t* __restrict__ vc_ring, const float* __restrict__ vs_ring,
+                                                            float* __restrict__ out,
+                                                            int pos0, int group, int kv_dim, int ring_cap, int window,
+                                                            int k_row_bytes, int v_row_bytes, float scale, int qstride,
+                                                            int swa_window, float softcap) {
+    attn_batched_window_impl<64, 6>(q, kc_lo, vc_lo, kc_ring, ks_ring, vc_ring, vs_ring, out,
+                                    pos0, group, kv_dim, ring_cap, window, k_row_bytes, v_row_bytes, scale, qstride,
+                                    swa_window, softcap);
+}
+extern "C" __global__ void attn_batched_window_kernel_q8_128k7(const float* __restrict__ q, const uint8_t* __restrict__ kc_lo,
+                                                               const uint8_t* __restrict__ vc_lo,
+                                                               const int8_t* __restrict__ kc_ring, const float* __restrict__ ks_ring,
+                                                               const int8_t* __restrict__ vc_ring, const float* __restrict__ vs_ring,
+                                                               float* __restrict__ out,
+                                                               int pos0, int group, int kv_dim, int ring_cap, int window,
+                                                               int k_row_bytes, int v_row_bytes, float scale, int qstride,
+                                                               int swa_window, float softcap) {
+    attn_batched_window_impl<128, 7>(q, kc_lo, vc_lo, kc_ring, ks_ring, vc_ring, vs_ring, out,
+                                     pos0, group, kv_dim, ring_cap, window, k_row_bytes, v_row_bytes, scale, qstride,
+                                     swa_window, softcap);
+}
+extern "C" __global__ void attn_batched_window_kernel_q8_64k7(const float* __restrict__ q, const uint8_t* __restrict__ kc_lo,
+                                                              const uint8_t* __restrict__ vc_lo,
+                                                              const int8_t* __restrict__ kc_ring, const float* __restrict__ ks_ring,
+                                                              const int8_t* __restrict__ vc_ring, const float* __restrict__ vs_ring,
+                                                              float* __restrict__ out,
+                                                              int pos0, int group, int kv_dim, int ring_cap, int window,
+                                                              int k_row_bytes, int v_row_bytes, float scale, int qstride,
+                                                              int swa_window, float softcap) {
+    attn_batched_window_impl<64, 7>(q, kc_lo, vc_lo, kc_ring, ks_ring, vc_ring, vs_ring, out,
+                                    pos0, group, kv_dim, ring_cap, window, k_row_bytes, v_row_bytes, scale, qstride,
+                                    swa_window, softcap);
 }

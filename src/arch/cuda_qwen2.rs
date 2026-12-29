@@ -47,6 +47,12 @@ pub struct CudaQwen2 {
     kv_window: usize,
     kv_kbits: usize, // cold K bits: 6 (default) or 7 (SQUEEZE_KV_KBITS=7)
     kv_demoted: usize,
+    // Ring allocation row count for the Q8_0 buffers: kv_window when
+    // the window is active (slot = pos % kv_rows), else kv_cap.
+    kv_rows: usize,
+    // Highest position ever written (rewind guard for ring mode:
+    // positions < kv_max_pos may have been overwritten in the ring).
+    kv_max_pos: usize,
     // CUDA-graph decode state. dev_state[0]=token_id, dev_state[1]=pos, updated
     // per replay (one 8-byte async htod on the decode stream, before launch).
     // Bucket policy: a single graph covers the whole [0, kv_cap) pos range —
@@ -83,8 +89,10 @@ impl CudaQwen2 {
             "gemv_kernel", "copy_dequant_kernel", "rmsnorm_kernel", "add_bias_kernel",
             "add_inplace_kernel", "silu_mul_kernel", "copy_f32_kernel", "rope_kernel",
             "attn_kernel_q8", "attn_batched_kernel_q8", "attn_fa2_kernel_q8_128", "attn_fa2_kernel_q8_256", "attn_split_kernel_q8_128", "attn_split_kernel_q8_256", "attn_split_combine_kernel", "attn_kernel_q8s128", "quantize_q8_batched_kernel", "quantize_q8_kernel", "gemv_int8_kernel", "gemv_q6k_int8_kernel",
-            "kv_demote_k6_kernel", "kv_demote_v5_kernel", "attn_split_lo_kernel_q8_128", "attn_split_q8off_kernel_q8_128", "attn_split_lo_kernel_q8_64", "attn_split_q8off_kernel_q8_64",
-            "kv_demote_k7_kernel", "attn_split_lo7_kernel_q8_128", "attn_split_lo7_kernel_q8_64",
+            "kv_demote_ring_k6_kernel", "kv_demote_ring_v5_kernel", "attn_split_lo_kernel_q8_128", "attn_split_q8off_kernel_q8_128", "attn_split_lo_kernel_q8_64", "attn_split_q8off_kernel_q8_64",
+            "kv_demote_ring_k7_kernel", "attn_split_lo7_kernel_q8_128", "attn_split_lo7_kernel_q8_64",
+            "kv_store_ring_k6_kernel", "kv_store_ring_k7_kernel", "kv_store_ring_v5_kernel",
+            "attn_batched_window_kernel_q8_128", "attn_batched_window_kernel_q8_64", "attn_batched_window_kernel_q8_128k7", "attn_batched_window_kernel_q8_64k7",
             "rmsnorm_batched_kernel", "rmsnorm_batched_bf16_kernel", "silu_mul_bf16_kernel", "attn_fa2_bf16_kernel_q8_128", "attn_fa2_bf16_kernel_q8_256", "attn_fa2_qb32_kernel_q8_128", "attn_fa2_qb48_kernel_q8_128", "attn_fa2_qb32_bf16_kernel_q8_128", "attn_fa2_qb48_bf16_kernel_q8_128", "gemm_tiled_kernel", "gemm_mma_kernel", "gemm_mma_128x64", "gemm_mma_64x128", "gemm_mma_128x128", "f32_to_bf16_kernel", "gemm_mma_bf16x_64x128", "gemm_mma_bf16x_64x128swz8", "gemm_mma_bf16x_64x128swz16", "gemm_mma_bf16x_64x128persist", "repack_q4k_kernel", "gemm_mma_bf16x_64x128rpk", "gemm_mma_bf16x_64x256", "gemm_mma_bf16x_64x256w2", "gemm_mma_bf16x_64x128k64", "add_bias_batched_kernel", "qknorm_kernel", "gemv_q4k_int8_kernel",
             "rope_batched_kernel", "copy_rows_dequant_kernel",
             "copy_dequant_token_graph_kernel", "rope_kernel_graph",
@@ -165,11 +173,21 @@ impl CudaQwen2 {
             Some(7) => 7,
             _ => 6,
         };
+        // Ring mode requires the split-KV machinery; SQUEEZE_NO_SPLITKV
+        // or a hybrid layer-range construct disables it (loud error for
+        // the range case below — ring buffers would be misindexed).
+        let kv_window = if std::env::var_os("SQUEEZE_NO_SPLITKV").is_some() { 0 } else { kv_window };
+        let kv_ring_on = kv_window > 0 && (hd_n == 128 || hd_n == 64) && kv_cap > kv_window;
+        if kv_ring_on && !(layer_range.start == 0 && layer_range.end == nl) {
+            return Err("kv-window: ring KV requires the full GPU layer range (not with SQUEEZE_GPU_LAYERS hybrid split)".into());
+        }
+        let kv_rows = if kv_ring_on { kv_window } else { kv_cap };
         let k_group_bytes = if kv_kbits == 7 { 30 } else { 26 };
-        let (kv_k_lo, kv_v_lo) = if kv_window > 0 && (hd_n == 128 || hd_n == 64) {
+        let kv_cold_rows = kv_cap.saturating_sub(kv_window);
+        let (kv_k_lo, kv_v_lo) = if kv_ring_on {
             let g = kv_dim / 32;
-            (Some(alloc_stream.alloc_zeros::<u8>(nl * kv_cap * g * k_group_bytes + 64).map_err(|e| e.to_string())?),
-             Some(alloc_stream.alloc_zeros::<u8>(nl * kv_cap * g * 22 + 64).map_err(|e| e.to_string())?))
+            (Some(alloc_stream.alloc_zeros::<u8>(nl * kv_cold_rows * g * k_group_bytes + 64).map_err(|e| e.to_string())?),
+             Some(alloc_stream.alloc_zeros::<u8>(nl * kv_cold_rows * g * 22 + 64).map_err(|e| e.to_string())?))
         } else { (None, None) };
         Ok(CudaQwen2 {
             cfg, layers, tok_embd, vocab,
@@ -180,21 +198,22 @@ impl CudaQwen2 {
             q: alloc(n_heads * hd_n)?, k: alloc(kv_dim)?, v: alloc(kv_dim)?, attn: alloc(n_heads * hd_n)?,
             gate: alloc(ff)?, up: alloc(ff)?, mid: alloc(ff)?,
             logits: alloc(vocab)?,
-            kv_k_codes: alloc_stream.alloc_zeros::<i8>(nl * kv_cap * kv_dim).map_err(|e| e.to_string())?,
-            kv_k_scales: alloc(nl * kv_cap * (kv_dim / 32))?,
-            kv_v_codes: alloc_stream.alloc_zeros::<i8>(nl * kv_cap * kv_dim).map_err(|e| e.to_string())?,
-            kv_v_scales: alloc(nl * kv_cap * (kv_dim / 32))?,
+            kv_k_codes: alloc_stream.alloc_zeros::<i8>(nl * kv_rows * kv_dim).map_err(|e| e.to_string())?,
+            kv_k_scales: alloc(nl * kv_rows * (kv_dim / 32))?,
+            kv_v_codes: alloc_stream.alloc_zeros::<i8>(nl * kv_rows * kv_dim).map_err(|e| e.to_string())?,
+            kv_v_scales: alloc(nl * kv_rows * (kv_dim / 32))?,
             part_acc: alloc(n_heads * 16 * hd_n)?,
             part_m: alloc(n_heads * 16)?,
             part_l: alloc(n_heads * 16)?,
-            kv_k_lo, kv_v_lo, kv_window, kv_kbits, kv_demoted: 0,
+            kv_k_lo, kv_v_lo, kv_window, kv_kbits, kv_demoted: 0, kv_rows, kv_max_pos: 0,
             dev_state: alloc_stream.alloc_zeros::<i32>(2).map_err(|e| e.to_string())?,
             repacked,
             graph: GraphHandle(None),
             graph_stage: 0,
             // Escape hatch SQUEEZE_NO_GRAPHS=1; debug dtoh paths (SQUEEZE_DEBUG_LOGITS)
             // are host syncs and must never run inside capture, so they bypass graphs.
-            graphs_enabled: crate::arch::cuda_common::graphs_enabled_from_env(),
+            // Ring mode is eager-only (graph kernels address KV linearly).
+            graphs_enabled: crate::arch::cuda_common::graphs_enabled_from_env() && kv_window == 0,
         })
     }
 
@@ -295,24 +314,31 @@ impl CudaQwen2 {
     /// rows → same packed bytes), so re-demotion after an error or a
     /// session restart is harmless.
     fn kv_demote_layer(&mut self, li: usize, from: usize, to: usize) -> Res<()> {
-        let (Some(klo), Some(vlo)) = (&self.kv_k_lo, &self.kv_v_lo) else { return Ok(()); };
+        let (Some(klo_full), Some(vlo_full)) = (&self.kv_k_lo, &self.kv_v_lo) else { return Ok(()); };
         if from >= to { return Ok(()); }
         let kv_dim = (self.cfg.head_count_kv * self.cfg.head_dim()) as usize;
         let groups = (kv_dim / 32) as u32;
-        let (kvd_i, cap_i) = (kv_dim as i32, self.kv_cap as i32);
-        let pos0_i = (li * self.kv_cap + from) as i32;
+        let ring = self.kv_window;
+        let cold_rows = self.kv_cap - ring;
+        let (kvd_i, ring_i) = (kv_dim as i32, ring as i32);
         let k_row = (kv_dim / 32 * if self.kv_kbits == 7 { 30 } else { 26 }) as i32;
         let v_row = (kv_dim / 32 * 22) as i32;
-        let k_kernel = if self.kv_kbits == 7 { "kv_demote_k7_kernel" } else { "kv_demote_k6_kernel" };
+        let k_kernel = if self.kv_kbits == 7 { "kv_demote_ring_k7_kernel" } else { "kv_demote_ring_k6_kernel" };
+        let klo = klo_full.slice(li * cold_rows * (k_row as usize)..(li + 1) * cold_rows * (k_row as usize));
+        let vlo = vlo_full.slice(li * cold_rows * (v_row as usize)..(li + 1) * cold_rows * (v_row as usize));
+        let kc = self.kv_k_codes.slice(li * ring * kv_dim..(li + 1) * ring * kv_dim);
+        let ks = self.kv_k_scales.slice(li * ring * (kv_dim / 32)..(li + 1) * ring * (kv_dim / 32));
+        let vc = self.kv_v_codes.slice(li * ring * kv_dim..(li + 1) * ring * kv_dim);
+        let vs = self.kv_v_scales.slice(li * ring * (kv_dim / 32)..(li + 1) * ring * (kv_dim / 32));
         // Chunk bulk demotes: gridDim.y is capped at 65535 rows/launch.
         let mut done = 0usize;
         while done < to - from {
             let rows = ((to - from - done) as u32).min(32768);
-            let p0 = pos0_i + done as i32;
+            let p0 = (from + done) as i32;
             crate::launch!(self.common, k_kernel, (groups, rows, 1), 32, 0,
-                    [&self.kv_k_codes, &self.kv_k_scales, klo, &kvd_i, &cap_i, &p0, &k_row]);
-            crate::launch!(self.common, "kv_demote_v5_kernel", (groups, rows, 1), 32, 0,
-                    [&self.kv_v_codes, &self.kv_v_scales, vlo, &kvd_i, &cap_i, &p0, &v_row]);
+                    [&kc, &ks, &klo, &kvd_i, &ring_i, &p0, &k_row]);
+            crate::launch!(self.common, "kv_demote_ring_v5_kernel", (groups, rows, 1), 32, 0,
+                    [&vc, &vs, &vlo, &kvd_i, &ring_i, &p0, &v_row]);
             done += rows as usize;
         }
         Ok(())
@@ -386,9 +412,16 @@ impl CudaQwen2 {
         // split-eligible, full layer range only — hybrid suffix and
         // graph capture stay on the plain paths).
         let kvwin_active = self.kv_window > 0 && self.kv_k_lo.is_some() && !graph_mode
-            && pos >= 4096 && (hd == 128 || hd == 64) && range.start == 0 && range.end == self.layers.len()
+            && (hd == 128 || hd == 64) && range.start == 0 && range.end == self.layers.len()
             && std::env::var_os("SQUEEZE_NO_SPLITKV").is_none();
         let win_target = (pos + 1).saturating_sub(self.kv_window);
+        // Ring guard: positions are written monotonically; a rewind
+        // (server prefix truncation below the high-water mark) would
+        // read overwritten ring slots — fail loud instead of corrupt.
+        if self.kv_k_lo.is_some() && pos < self.kv_max_pos {
+            return Err("kv-window: position rewind unsupported with ring KV (would read overwritten slots); restart the session without SQUEEZE_KV_WINDOW".into());
+        }
+        if pos + 1 > self.kv_max_pos { self.kv_max_pos = pos + 1; }
         // embedding (skipped for split suffix: hidden state preset by caller)
         if embed {
             let ty = self.common.ty_of(self.tok_embd) as i32;
@@ -458,6 +491,13 @@ impl CudaQwen2 {
                             [&mut self.k, &kh_i, &hd_i, &pos_i, freqs_dev, &attn_f]);
                 }
             }
+            // Windowed-KV: demote rows leaving the hot window BEFORE
+            // this token's store overwrites their ring slots (slot of
+            // row pos-window is reused by row pos). Watermark advances
+            // after the layer loop.
+            if kvwin_active && win_target > self.kv_demoted {
+                self.kv_demote_layer(li, self.kv_demoted, win_target)?;
+            }
             // kv store (Q8_0 quantize)
             {
                 let ni = kv_dim as i32;
@@ -473,8 +513,9 @@ impl CudaQwen2 {
                     crate::launch!(self.common, "quantize_q8_kv_graph_kernel", (nps, 1, 1), 32, 0,
                             [&self.v, &self.kv_v_codes, &self.kv_v_scales, &co, &so, &pos_view, &ni]);
                 } else {
-                    let off = (li * self.kv_cap + pos) * kv_dim;
-                    let soff = (li * self.kv_cap + pos) * (kv_dim / 32);
+                    let slot = if self.kv_k_lo.is_some() { pos % self.kv_window } else { pos };
+                    let off = (li * self.kv_rows + slot) * kv_dim;
+                    let soff = (li * self.kv_rows + slot) * (kv_dim / 32);
                     let mut kd = self.kv_k_codes.slice_mut(off..off + kv_dim);
                     let mut ks = self.kv_k_scales.slice_mut(soff..soff + kv_dim / 32);
                     crate::launch!(self.common, "quantize_q8_kernel", (nps, 1, 1), 32, 0, [&self.k, &mut kd, &mut ks, &ni]);
@@ -483,22 +524,21 @@ impl CudaQwen2 {
                     crate::launch!(self.common, "quantize_q8_kernel", (nps, 1, 1), 32, 0, [&self.v, &mut vd, &mut vs, &ni]);
                 }
             }
-            // Windowed-KV: demote rows leaving the hot window for this
-            // layer before attention reads the cold tier (watermark
-            // advances after the layer loop).
-            if kvwin_active && win_target > self.kv_demoted {
-                self.kv_demote_layer(li, self.kv_demoted, win_target)?;
-            }
             // attention: grid (heads), KV pointers sliced to this layer
             {
                 let (pos_i, hd_i, kvd_i, cap_i) = (pos as i32, hd as i32, kv_dim as i32, self.kv_cap as i32);
                 let scale = (hd as f32).sqrt().recip();
-                let loff = li * self.kv_cap * kv_dim;
-                let soff = li * self.kv_cap * (kv_dim / 32);
-                let kk = self.kv_k_codes.slice(loff..loff + self.kv_cap * kv_dim);
-                let ks = self.kv_k_scales.slice(soff..soff + self.kv_cap * (kv_dim / 32));
-                let vv = self.kv_v_codes.slice(loff..loff + self.kv_cap * kv_dim);
-                let vs = self.kv_v_scales.slice(soff..soff + self.kv_cap * (kv_dim / 32));
+                // Window branch reads ring segments directly (below) and
+                // never uses these views; slice with the ring stride so
+                // the ranges stay in-bounds against ring-sized buffers.
+                // kv_rows == kv_cap whenever the window is off.
+                let rows_i = if kvwin_active { self.kv_rows } else { self.kv_cap };
+                let loff = li * rows_i * kv_dim;
+                let soff = li * rows_i * (kv_dim / 32);
+                let kk = self.kv_k_codes.slice(loff..loff + rows_i * kv_dim);
+                let ks = self.kv_k_scales.slice(soff..soff + rows_i * (kv_dim / 32));
+                let vv = self.kv_v_codes.slice(loff..loff + rows_i * kv_dim);
+                let vs = self.kv_v_scales.slice(soff..soff + rows_i * (kv_dim / 32));
                 let swin = self.cfg.layer_window(li).map(|w| w as i32).unwrap_or(0);
                 let softcap0 = 0.0f32;
                 let use_split = !graph_mode && pos >= 4096 && (hd == 128 || hd == 256)
@@ -507,42 +547,76 @@ impl CudaQwen2 {
                     Some(w) => (pos + 1).saturating_sub(w as usize),
                     None => 0,
                 } as i32;
-                // Windowed-KV prototype branch (env-gated, hd=128 only):
-                // demote rows leaving the hot window, then two-pass
-                // split attention — cold packed tier + hot Q8_0 window —
-                // into disjoint part slots, one combine over the union.
+                // Windowed-KV branch (env-gated, hd=128/64): cold packed
+                // tier [start0, cold_end) + hot Q8 ring segments (the hot
+                // range wraps the ring at most once) into disjoint part
+                // slots, one combine over the union. Demotion already ran
+                // in the store section above (before this token's store).
                 let cold_end = win_target as i32;
-                if kvwin_active && cold_end > start0 {
-                    let cold_len = (cold_end - start0) as usize;
-                    let hot_len = (pos as i32 - cold_end + 1) as usize;
-                    // ~1024-position slices everywhere (matches Q8-split
-                    // parallelism): at 16K this lifts the cold pass from
-                    // 5 to 14 blocks/head group — measured 1665->1254 us
-                    // in the standalone harness (occupancy-bound at 5).
-                    let hot_splits = ((hot_len + 511) / 512).clamp(1, 4) as i32;
-                    let cold_splits = (((cold_len + 1023) / 1024).clamp(1, 16) as i32).min(16 - hot_splits);
+                if kvwin_active {
+                    let ring = self.kv_window;
+                    let cold_len = cold_end.saturating_sub(start0).max(0) as usize;
+                    let hot_start = cold_end.max(start0);
+                    let hot_len = (pos as i32 - hot_start + 1).max(0) as usize;
+                    let seg_splits = |len: usize| -> i32 { if len == 0 { 0 } else { (((len + 511) / 512).clamp(1, 4)) as i32 } };
+                    let s0 = (hot_start.max(0) as usize) % ring;
+                    let seg1_len = hot_len.min(ring - s0);
+                    let seg2_len = hot_len - seg1_len;
+                    let hs1 = seg_splits(seg1_len);
+                    let hs2 = seg_splits(seg2_len);
+                    let hot_splits = hs1 + hs2;
+                    // ~1024-position cold slices (matches Q8-split
+                    // parallelism; occupancy-bound below that).
+                    let cold_splits = if cold_len == 0 { 0 } else {
+                        ((((cold_len + 1023) / 1024).clamp(1, 16)) as i32).min(16 - hot_splits).max(1)
+                    };
                     let total_splits = cold_splits + hot_splits;
                     let (k_row, v_row) = ((kv_dim / 32 * if self.kv_kbits == 7 { 30 } else { 26 }) as i32, (kv_dim / 32 * 22) as i32);
-                    let klo_full = self.kv_k_lo.as_ref().unwrap();
-                    let vlo_full = self.kv_v_lo.as_ref().unwrap();
-                    let klo = klo_full.slice(li * self.kv_cap * (k_row as usize)..(li + 1) * self.kv_cap * (k_row as usize));
-                    let vlo = vlo_full.slice(li * self.kv_cap * (v_row as usize)..(li + 1) * self.kv_cap * (v_row as usize));
-                    let lo_name = match (hd, self.kv_kbits) {
-                        (128, 7) => "attn_split_lo7_kernel_q8_128",
-                        (128, _) => "attn_split_lo_kernel_q8_128",
-                        (_, 7) => "attn_split_lo7_kernel_q8_64",
-                        _ => "attn_split_lo_kernel_q8_64",
-                    };
+                    let mut slot_base = 0i32;
+                    if cold_len > 0 {
+                        let cold_rows = self.kv_cap - ring;
+                        let klo_full = self.kv_k_lo.as_ref().unwrap();
+                        let vlo_full = self.kv_v_lo.as_ref().unwrap();
+                        let klo = klo_full.slice(li * cold_rows * (k_row as usize)..(li + 1) * cold_rows * (k_row as usize));
+                        let vlo = vlo_full.slice(li * cold_rows * (v_row as usize)..(li + 1) * cold_rows * (v_row as usize));
+                        let lo_name = match (hd, self.kv_kbits) {
+                            (128, 7) => "attn_split_lo7_kernel_q8_128",
+                            (128, _) => "attn_split_lo_kernel_q8_128",
+                            (_, 7) => "attn_split_lo7_kernel_q8_64",
+                            _ => "attn_split_lo_kernel_q8_64",
+                        };
+                        crate::launch!(self.common, lo_name, (heads as u32 * cold_splits as u32, 1, 1), 128, 0,
+                                [&self.q, &klo, &vlo, &mut self.part_acc, &mut self.part_m, &mut self.part_l,
+                                 &start0, &cold_end, &cold_splits, &total_splits, &slot_base, &hd_i, &group, &kvd_i,
+                                 &k_row, &v_row, &scale, &softcap0]);
+                        slot_base += cold_splits;
+                    }
                     let q8off_name = if hd == 128 { "attn_split_q8off_kernel_q8_128" } else { "attn_split_q8off_kernel_q8_64" };
-                    crate::launch!(self.common, lo_name, (heads as u32 * cold_splits as u32, 1, 1), 128, 0,
-                            [&self.q, &klo, &vlo, &mut self.part_acc, &mut self.part_m, &mut self.part_l,
-                             &start0, &cold_end, &cold_splits, &total_splits, &0i32, &hd_i, &group, &kvd_i,
-                             &k_row, &v_row, &scale, &softcap0]);
-                    let pos1_i = pos_i + 1; // range_end is exclusive
-                    crate::launch!(self.common, q8off_name, (heads as u32 * hot_splits as u32, 1, 1), 128, 0,
-                            [&self.q, &kk, &ks, &vv, &vs, &mut self.part_acc, &mut self.part_m, &mut self.part_l,
-                             &cold_end, &pos1_i, &hot_splits, &total_splits, &cold_splits, &hd_i, &group, &kvd_i,
-                             &scale, &softcap0]);
+                    if seg1_len > 0 {
+                        let kc1 = self.kv_k_codes.slice(li * ring * kv_dim + s0 * kv_dim..(li + 1) * ring * kv_dim);
+                        let ks1 = self.kv_k_scales.slice(li * ring * (kv_dim / 32) + s0 * (kv_dim / 32)..(li + 1) * ring * (kv_dim / 32));
+                        let vc1 = self.kv_v_codes.slice(li * ring * kv_dim + s0 * kv_dim..(li + 1) * ring * kv_dim);
+                        let vs1 = self.kv_v_scales.slice(li * ring * (kv_dim / 32) + s0 * (kv_dim / 32)..(li + 1) * ring * (kv_dim / 32));
+                        let r0 = 0i32;
+                        let r1 = seg1_len as i32;
+                        crate::launch!(self.common, q8off_name, (heads as u32 * hs1 as u32, 1, 1), 128, 0,
+                                [&self.q, &kc1, &ks1, &vc1, &vs1, &mut self.part_acc, &mut self.part_m, &mut self.part_l,
+                                 &r0, &r1, &hs1, &total_splits, &slot_base, &hd_i, &group, &kvd_i,
+                                 &scale, &softcap0]);
+                        slot_base += hs1;
+                    }
+                    if seg2_len > 0 {
+                        let kc2 = self.kv_k_codes.slice(li * ring * kv_dim..li * ring * kv_dim + seg2_len * kv_dim);
+                        let ks2 = self.kv_k_scales.slice(li * ring * (kv_dim / 32)..li * ring * (kv_dim / 32) + seg2_len * (kv_dim / 32));
+                        let vc2 = self.kv_v_codes.slice(li * ring * kv_dim..li * ring * kv_dim + seg2_len * kv_dim);
+                        let vs2 = self.kv_v_scales.slice(li * ring * (kv_dim / 32)..li * ring * (kv_dim / 32) + seg2_len * (kv_dim / 32));
+                        let r0 = 0i32;
+                        let r1 = seg2_len as i32;
+                        crate::launch!(self.common, q8off_name, (heads as u32 * hs2 as u32, 1, 1), 128, 0,
+                                [&self.q, &kc2, &ks2, &vc2, &vs2, &mut self.part_acc, &mut self.part_m, &mut self.part_l,
+                                 &r0, &r1, &hs2, &total_splits, &slot_base, &hd_i, &group, &kvd_i,
+                                 &scale, &softcap0]);
+                    }
                     crate::launch!(self.common, "attn_split_combine_kernel", (heads as u32, 1, 1), 128, 0,
                             [&self.part_acc, &self.part_m, &self.part_l, &mut self.attn, &hd_i, &total_splits]);
                 } else if use_split {
@@ -610,8 +684,285 @@ impl CudaQwen2 {
                                      range: std::ops::Range<usize>, x_in: Option<&[f32]>) -> Res<(Vec<f32>, Vec<f32>)> {
         self.forward_prompt_cuda_inner(ids, start_pos, all_logits, range, x_in)
     }
+    /// Windowed-KV prompt path (ring mode): chunk-major prefill
+    /// (<=1024-token chunks on one stream) with fused ring
+    /// store+demote per layer-chunk and batched windowed attention
+    /// once queries reach past the window. Chunks ending within the
+    /// window use the existing FA2/direct batched kernels (ring
+    /// slots are linear there). Numerics per chunk match the plain
+    /// prompt path up to batched-kernel chunking effects.
+    fn forward_prompt_window_inner(&mut self, ids: &[u32], start_pos: usize, all_logits: bool) -> Res<(Vec<f32>, Vec<f32>)> {
+        let t_count = ids.len();
+        if t_count == 0 { return Err("empty prompt".into()); }
+        if start_pos + t_count > self.kv_cap { return Err("kv cap exceeded".into()); }
+        if start_pos < self.kv_max_pos {
+            return Err("kv-window: prompt rewind unsupported with ring KV (would read overwritten slots); restart the session without SQUEEZE_KV_WINDOW".into());
+        }
+        let embd = self.cfg.embedding_length as usize;
+        let ff = self.cfg.feed_forward_length as usize;
+        let hd = self.cfg.head_dim() as usize;
+        let kv_dim = (self.cfg.head_count_kv * self.cfg.head_dim()) as usize;
+        let heads = self.cfg.head_count as usize;
+        let kv_heads = self.cfg.head_count_kv as usize;
+        let group = (heads / kv_heads.max(1)) as i32;
+        let eps = self.cfg.norm_rms_eps as f32;
+        let ring = self.kv_window;
+        // Compute chunk <= ring so fused store+demote launches stay
+        // stream-ordered safe (see kv_store_ring_impl contract).
+        let chunk_max = ring.min(1024).max(1);
+        let alloc = |n: usize| self.common.stream.alloc_zeros::<f32>(n).map_err(|e| e.to_string());
+        let mut xbuf = alloc(chunk_max * embd)?;
+        let mut hbuf = alloc(chunk_max * embd)?;
+        let mut qbuf = alloc(chunk_max * embd)?;
+        let mut kbuf = alloc(chunk_max * kv_dim)?;
+        let vbuf = alloc(chunk_max * kv_dim)?;
+        let mut abuf = alloc(chunk_max * embd)?;
+        let gbuf = alloc(chunk_max * ff)?;
+        let ubuf = alloc(chunk_max * ff)?;
+        let mut mbuf = alloc(chunk_max * ff)?;
+        let bf16act = bf16act_enabled();
+        let alloc16 = |n: usize| self.common.stream.alloc_zeros::<u16>(n).map_err(|e| e.to_string());
+        let mut hbf16 = if bf16act { alloc16(chunk_max * embd)? } else { alloc16(0)? };
+        let mut abf16 = if bf16act { alloc16(chunk_max * embd)? } else { alloc16(0)? };
+        let mut mbf16 = if bf16act { alloc16(chunk_max * ff)? } else { alloc16(0)? };
+        let fa2_ok = (hd == 128 || hd == 256) && std::env::var_os("SQUEEZE_NO_FA2").is_none();
+        let fa2_bf16 = bf16act && fa2_ok;
+        let (k_row, v_row) = ((kv_dim / 32 * if self.kv_kbits == 7 { 30 } else { 26 }) as i32, (kv_dim / 32 * 22) as i32);
+        let store_k = if self.kv_kbits == 7 { "kv_store_ring_k7_kernel" } else { "kv_store_ring_k6_kernel" };
+        let cold_rows = self.kv_cap - ring;
+        let mut all_out: Vec<f32> = Vec::new();
+        let mut last_logits: Vec<f32> = Vec::new();
+        let mut cpos = start_pos;
+        while cpos < start_pos + t_count {
+            let ct = chunk_max.min(start_pos + t_count - cpos);
+            // embedding rows for this chunk
+            {
+                let ty = self.common.ty_of(self.tok_embd) as i32;
+                let rb = self.common.row_bytes(self.tok_embd, embd) as i32;
+                let ids_i32: Vec<i32> = ids[cpos - start_pos..cpos - start_pos + ct].iter().map(|&i| i as i32).collect();
+                let ids_dev = self.common.stream.clone_htod(&ids_i32[..]).map_err(|e| e.to_string())?;
+                let total = (ct * embd) as u32;
+                let grid = (total + BLOCK - 1) / BLOCK;
+                let (t_i, cols_i) = (ct as i32, embd as i32);
+                crate::launch!(self.common, "copy_rows_dequant_kernel", (grid, 1, 1), BLOCK, 0,
+                        [&self.common.tensors_dev[self.tok_embd], &ids_dev, &mut xbuf, &ty, &rb, &t_i, &cols_i]);
+            }
+            for li in 0..self.layers.len() {
+                let l = self.layers[li];
+                let use_swa_rope = self.cfg.rope_freq_base_swa.is_some() && self.cfg.is_swa(li);
+                let attn_f = if use_swa_rope { self.attn_swa } else { self.attn_main };
+                {
+                    let ty = self.common.ty_of(l.attn_norm) as i32;
+                    let ni = embd as i32;
+                    let stride = embd as i32;
+                    if bf16act {
+                        crate::launch!(self.common, "rmsnorm_batched_bf16_kernel", (ct as u32, 1, 1), BLOCK, 0,
+                                [&xbuf, &self.common.tensors_dev[l.attn_norm], &ty, &mut hbf16, &ni, &eps, &stride]);
+                    } else {
+                        crate::launch!(self.common, "rmsnorm_batched_kernel", (ct as u32, 1, 1), BLOCK, 0,
+                                [&xbuf, &self.common.tensors_dev[l.attn_norm], &ty, &mut hbuf, &ni, &eps, &stride]);
+                    }
+                }
+                if bf16act {
+                    self.gemm_bf16_maybe_swz(l.attn_q, &hbf16, &qbuf, embd, embd, ct)?;
+                    self.gemm_bf16_maybe_swz(l.attn_k, &hbf16, &kbuf, kv_dim, embd, ct)?;
+                    self.gemm_bf16_maybe_swz(l.attn_v, &hbf16, &vbuf, kv_dim, embd, ct)?;
+                } else {
+                    self.common.gemm_batched(l.attn_q, &hbuf, &qbuf, embd, embd, ct)?;
+                    self.common.gemm_batched(l.attn_k, &hbuf, &kbuf, kv_dim, embd, ct)?;
+                    self.common.gemm_batched(l.attn_v, &hbuf, &vbuf, kv_dim, embd, ct)?;
+                }
+                self.common.bias_batched(l.attn_q_b, &qbuf, embd, ct)?;
+                self.common.bias_batched(l.attn_k_b, &kbuf, kv_dim, ct)?;
+                self.common.bias_batched(l.attn_v_b, &vbuf, kv_dim, ct)?;
+                self.common.qknorm(l.attn_q_norm, &qbuf, heads, hd, embd, ct)?;
+                self.common.qknorm(l.attn_k_norm, &kbuf, kv_heads, hd, kv_dim, ct)?;
+                {
+                    let (h_i, hd_i, pos_i, stride_q) = (heads as i32, hd as i32, cpos as i32, embd as i32);
+                    let pairs = (ct * heads * hd / 2) as u32;
+                    let pairs_i = pairs as i32;
+                    crate::launch!(self.common, "rope_batched_kernel", ((pairs + BLOCK - 1) / BLOCK, 1, 1), BLOCK, 0,
+                            [&mut qbuf, &h_i, &hd_i, &pos_i, if use_swa_rope { self.freqs_swa_dev.as_ref().unwrap() } else { &self.freqs_main_dev }, &attn_f, &stride_q, &pairs_i]);
+                    let (kh_i, stride_k) = (kv_heads as i32, kv_dim as i32);
+                    let pairs_k = (ct * kv_heads * hd / 2) as u32;
+                    let pairs_k_i = pairs_k as i32;
+                    crate::launch!(self.common, "rope_batched_kernel", ((pairs_k + BLOCK - 1) / BLOCK, 1, 1), BLOCK, 0,
+                            [&mut kbuf, &kh_i, &hd_i, &pos_i, if use_swa_rope { self.freqs_swa_dev.as_ref().unwrap() } else { &self.freqs_main_dev }, &attn_f, &stride_k, &pairs_k_i]);
+                }
+                // fused ring store+demote (chunk <= ring positions per
+                // launch is guaranteed by chunk_max <= ring? chunk_max is
+                // 1024 and ring >= 2048 by env clamp... ring can be 512:
+                // then chunk 1024 > ring — demote-before-store within the
+                // fused kernel is still block-sequential-safe per the
+                // kernel's own ordering argument; host chunking only
+                // needs stream order between launches, which holds.)
+                {
+                    let (t_i, kvd_i, ring_i, spos_i) = (ct as i32, kv_dim as i32, ring as i32, cpos as i32);
+                    let grid = ((kv_dim / 32) as u32, (((ct + 127) / 128)) as u32, 1);
+                    let mut kc = self.kv_k_codes.slice_mut(li * ring * kv_dim..(li + 1) * ring * kv_dim);
+                    let mut ks = self.kv_k_scales.slice_mut(li * ring * (kv_dim / 32)..(li + 1) * ring * (kv_dim / 32));
+                    let mut vc = self.kv_v_codes.slice_mut(li * ring * kv_dim..(li + 1) * ring * kv_dim);
+                    let mut vs = self.kv_v_scales.slice_mut(li * ring * (kv_dim / 32)..(li + 1) * ring * (kv_dim / 32));
+                    let mut klo = self.kv_k_lo.as_mut().unwrap().slice_mut(li * cold_rows * (k_row as usize)..(li + 1) * cold_rows * (k_row as usize));
+                    let mut vlo = self.kv_v_lo.as_mut().unwrap().slice_mut(li * cold_rows * (v_row as usize)..(li + 1) * cold_rows * (v_row as usize));
+                    crate::launch!(self.common, store_k, grid, 32, 0,
+                            [&kbuf, &mut kc, &mut ks, &mut klo, &t_i, &kvd_i, &ring_i, &spos_i, &k_row]);
+                    crate::launch!(self.common, "kv_store_ring_v5_kernel", grid, 32, 0,
+                            [&vbuf, &mut vc, &mut vs, &mut vlo, &t_i, &kvd_i, &ring_i, &spos_i, &v_row]);
+                }
+                // attention for this chunk's queries
+                let chunk_end = cpos + ct;
+                let mut used_fa2_bf16 = false;
+                {
+                    let loff = li * ring * kv_dim;
+                    let soff = li * ring * (kv_dim / 32);
+                    let kk = self.kv_k_codes.slice(loff..loff + ring * kv_dim);
+                    let ks = self.kv_k_scales.slice(soff..soff + ring * (kv_dim / 32));
+                    let vv = self.kv_v_codes.slice(loff..loff + ring * kv_dim);
+                    let vs = self.kv_v_scales.slice(soff..soff + ring * (kv_dim / 32));
+                    let (pos_i, hd_i, kvd_i, cap_i, embd_i) =
+                        (cpos as i32, hd as i32, kv_dim as i32, self.kv_cap as i32, embd as i32);
+                    let scale = (hd as f32).sqrt().recip();
+                    let swin = self.cfg.layer_window(li).map(|w| w as i32).unwrap_or(0);
+                    let softcap0 = 0.0f32;
+                    if chunk_end <= ring {
+                        if fa2_ok {
+                            let t_i = ct as i32;
+                            let qb: u32 = if hd == 128 {
+                                match std::env::var("SQUEEZE_FA2_QB").ok().as_deref() {
+                                    Some("32") => 32,
+                                    Some("48") => 48,
+                                    _ => 16,
+                                }
+                            } else { 16 };
+                            let grid_y = ((ct as u32) + qb - 1) / qb;
+                            if fa2_bf16 {
+                                used_fa2_bf16 = true;
+                                let fa2name = if hd == 128 {
+                                    match qb {
+                                        32 => "attn_fa2_qb32_bf16_kernel_q8_128",
+                                        48 => "attn_fa2_qb48_bf16_kernel_q8_128",
+                                        _ => "attn_fa2_bf16_kernel_q8_128",
+                                    }
+                                } else { "attn_fa2_bf16_kernel_q8_256" };
+                                crate::launch!(self.common, fa2name, (heads as u32, grid_y, 1), 128, 0,
+                                        [&qbuf, &kk, &ks, &vv, &vs, &mut abf16, &pos_i, &t_i, &group, &kvd_i, &scale, &softcap0, &swin, &embd_i]);
+                            } else {
+                                let fa2name = if hd == 128 {
+                                    match qb {
+                                        32 => "attn_fa2_qb32_kernel_q8_128",
+                                        48 => "attn_fa2_qb48_kernel_q8_128",
+                                        _ => "attn_fa2_kernel_q8_128",
+                                    }
+                                } else { "attn_fa2_kernel_q8_256" };
+                                crate::launch!(self.common, fa2name, (heads as u32, grid_y, 1), 128, 0,
+                                        [&qbuf, &kk, &ks, &vv, &vs, &mut abuf, &pos_i, &t_i, &group, &kvd_i, &scale, &softcap0, &swin, &embd_i]);
+                            }
+                        } else {
+                            crate::launch!(self.common, "attn_batched_kernel_q8", (heads as u32, ct as u32, 1), 128, 0,
+                                    [&qbuf, &kk, &ks, &vv, &vs, &mut abuf, &pos_i, &hd_i, &group, &kvd_i, &cap_i, &scale, &embd_i, &swin, &softcap0]);
+                        }
+                    } else {
+                        let wname = match (hd, self.kv_kbits) {
+                            (128, 7) => "attn_batched_window_kernel_q8_128k7",
+                            (128, _) => "attn_batched_window_kernel_q8_128",
+                            (_, 7) => "attn_batched_window_kernel_q8_64k7",
+                            _ => "attn_batched_window_kernel_q8_64",
+                        };
+                        let klo = self.kv_k_lo.as_ref().unwrap().slice(li * cold_rows * (k_row as usize)..(li + 1) * cold_rows * (k_row as usize));
+                        let vlo = self.kv_v_lo.as_ref().unwrap().slice(li * cold_rows * (v_row as usize)..(li + 1) * cold_rows * (v_row as usize));
+                        let (ring_i, win_i) = (ring as i32, ring as i32);
+                        crate::launch!(self.common, wname, (heads as u32, ct as u32, 1), 128, 0,
+                                [&qbuf, &klo, &vlo, &kk, &ks, &vv, &vs, &mut abuf,
+                                 &pos_i, &group, &kvd_i, &ring_i, &win_i, &k_row, &v_row, &scale, &embd_i, &swin, &softcap0]);
+                    }
+                }
+                if used_fa2_bf16 {
+                    self.gemm_bf16_maybe_swz(l.attn_out, &abf16, &hbuf, embd, embd, ct)?;
+                } else {
+                    self.common.gemm_batched(l.attn_out, &abuf, &hbuf, embd, embd, ct)?;
+                }
+                self.common.add_inplace(&xbuf, &hbuf, ct * embd)?;
+                {
+                    let ty = self.common.ty_of(l.ffn_norm) as i32;
+                    let ni = embd as i32;
+                    let stride = embd as i32;
+                    if bf16act {
+                        crate::launch!(self.common, "rmsnorm_batched_bf16_kernel", (ct as u32, 1, 1), BLOCK, 0,
+                                [&xbuf, &self.common.tensors_dev[l.ffn_norm], &ty, &mut hbf16, &ni, &eps, &stride]);
+                    } else {
+                        crate::launch!(self.common, "rmsnorm_batched_kernel", (ct as u32, 1, 1), BLOCK, 0,
+                                [&xbuf, &self.common.tensors_dev[l.ffn_norm], &ty, &mut hbuf, &ni, &eps, &stride]);
+                    }
+                }
+                if bf16act {
+                    self.gemm_bf16_maybe_swz(l.ffn_gate, &hbf16, &gbuf, ff, embd, ct)?;
+                    self.gemm_bf16_maybe_swz(l.ffn_up, &hbf16, &ubuf, ff, embd, ct)?;
+                } else {
+                    self.common.gemm_batched(l.ffn_gate, &hbuf, &gbuf, ff, embd, ct)?;
+                    self.common.gemm_batched(l.ffn_up, &hbuf, &ubuf, ff, embd, ct)?;
+                }
+                {
+                    let ni = (ct * ff) as i32;
+                    if bf16act {
+                        let grid = ((((ct * ff) / 2) as u32) + BLOCK - 1) / BLOCK;
+                        crate::launch!(self.common, "silu_mul_bf16_kernel", (grid, 1, 1), BLOCK, 0,
+                                [&gbuf, &ubuf, &mut mbf16, &ni]);
+                    } else {
+                        let grid = (((ct * ff) as u32) + BLOCK - 1) / BLOCK;
+                        crate::launch!(self.common, "silu_mul_kernel", (grid, 1, 1), BLOCK, 0,
+                                [&gbuf, &ubuf, &mut mbuf, &ni]);
+                    }
+                }
+                if bf16act {
+                    self.gemm_bf16_maybe_swz(l.ffn_down, &mbf16, &hbuf, embd, ff, ct)?;
+                } else {
+                    self.common.gemm_batched(l.ffn_down, &mbuf, &hbuf, embd, ff, ct)?;
+                }
+                self.common.add_inplace(&xbuf, &hbuf, ct * embd)?;
+            }
+            // chunk head
+            {
+                let ty = self.common.ty_of(self.output_norm) as i32;
+                let ni = embd as i32;
+                let stride = embd as i32;
+                crate::launch!(self.common, "rmsnorm_batched_kernel", (ct as u32, 1, 1), BLOCK, 0,
+                        [&xbuf, &self.common.tensors_dev[self.output_norm], &ty, &mut hbuf, &ni, &eps, &stride]);
+            }
+            if all_logits {
+                let all = self.common.stream.alloc_zeros::<f32>(ct * self.vocab)
+                    .map_err(|e| e.to_string())?;
+                self.common.gemm_batched(self.output, &hbuf, &all, self.vocab, embd, ct)?;
+                self.common.bias_batched(self.output_bias, &all, self.vocab, ct)?;
+                all_out.extend(self.common.stream.clone_dtoh(&all).map_err(|e| e.to_string())?);
+            } else if cpos + ct == start_pos + t_count {
+                let last = (ct - 1) * embd;
+                let src = hbuf.slice(last..last + embd);
+                let ni = embd as i32;
+                let grid = ((embd as u32) + BLOCK - 1) / BLOCK;
+                crate::launch!(self.common, "copy_f32_kernel", (grid, 1, 1), BLOCK, 0, [&src, &mut self.h, &ni]);
+                self.common.gemv(self.output, &self.h, &self.logits, self.vocab, embd)?;
+                self.common.bias(self.output_bias, &self.logits, self.vocab)?;
+                last_logits = self.common.stream.clone_dtoh(&self.logits).map_err(|e| e.to_string())?;
+            }
+            cpos += ct;
+        }
+        let end_pos = start_pos + t_count;
+        let wm = end_pos.saturating_sub(ring);
+        if wm > self.kv_demoted { self.kv_demoted = wm; }
+        if end_pos > self.kv_max_pos { self.kv_max_pos = end_pos; }
+        if all_logits {
+            Ok((all_out, Vec::new()))
+        } else {
+            Ok((last_logits, Vec::new()))
+        }
+    }
+
     fn forward_prompt_cuda_inner(&mut self, ids: &[u32], start_pos: usize, all_logits: bool,
                                  range: std::ops::Range<usize>, x_in: Option<&[f32]>) -> Res<(Vec<f32>, Vec<f32>)> {
+        if self.kv_k_lo.is_some() && range.start == 0 && range.end == self.layers.len() && x_in.is_none() {
+            return self.forward_prompt_window_inner(ids, start_pos, all_logits);
+        }
         let t_count = ids.len();
         if t_count == 0 { return Err("empty prompt".into()); }
         if start_pos + t_count > self.kv_cap { return Err("kv cap exceeded".into()); }
