@@ -82,6 +82,54 @@ pub fn load_fns(module: &Arc<CudaModule>, names: &[&'static str]) -> Res<HashMap
     Ok(fns)
 }
 
+/// Whether `upload_tensors` uploads tensor `name` for this layer range
+/// (globals: embedding iff the range starts at 0, head tensors iff it ends
+/// at `nl`). Shared by the upload loop and the type validation below so
+/// the two can never disagree about which tensors reach the GPU.
+fn tensor_needed(name: &str, layer_range: &Range<usize>, nl: usize) -> bool {
+    match name.strip_prefix("blk.") {
+        Some(rest) => {
+            let li: usize = rest.split('.').next().and_then(|s| s.parse().ok()).unwrap_or(usize::MAX);
+            layer_range.contains(&li)
+        }
+        None => {
+            if name == "token_embd.weight" { layer_range.start == 0 } else { layer_range.end == nl }
+        }
+    }
+}
+
+/// Fail loudly if any tensor this CUDA instance would upload has a ggml
+/// type with no CUDA dequant path (`gguf::type_support(ty).cuda == false`).
+/// Without this gate, such tensors upload fine and then silently
+/// dequantise to 0.0: `dequant_elem`'s default arm in cuda_kernels.cu
+/// returns 0.0f (kept there purely as unreachable defense-in-depth — with
+/// this validation in front of every upload, no unsupported type can reach
+/// a kernel). The CPU path already errors loudly on the same types
+/// (`quant::dequant_row` → ERR); this makes CUDA construction symmetric
+/// instead of silently wrong. The error lists every offending type with a
+/// count and an example tensor name.
+pub fn validate_cuda_tensor_types(m: &Model, layer_range: &Range<usize>, nl: usize) -> Res<()> {
+    use std::collections::BTreeMap;
+    let mut bad: BTreeMap<u32, (usize, String)> = BTreeMap::new();
+    for t in m.tensors() {
+        if crate::gguf::type_support(t.ty).cuda { continue; }
+        if !tensor_needed(&t.name, layer_range, nl) { continue; }
+        let e = bad.entry(t.ty).or_insert_with(|| (0, t.name.clone()));
+        e.0 += 1;
+    }
+    if bad.is_empty() { return Ok(()); }
+    let list: Vec<String> = bad.iter().map(|(ty, (n, ex))| {
+        let name = crate::gguf::type_name(*ty).unwrap_or("?");
+        format!("{name} (ty {ty}) ×{n} (e.g. {ex})")
+    }).collect();
+    Err(format!(
+        "CUDA upload refused: {} tensor type(s) have no CUDA dequant path \
+         (dequant_elem would silently yield 0.0): {}. Supported types are \
+         the gguf::type_support set (inspect shows the per-type table); \
+         run on CPU or reconvert with a supported quant.",
+        bad.len(), list.join(", ")))
+}
+
 /// Upload weights for layers in `layer_range` (+ globals as needed by the
 /// range: embedding when it starts at 0, head tensors when it ends at `nl`).
 /// `0..nl` uploads everything. Non-uploaded slots are zero-length slices so
@@ -89,19 +137,10 @@ pub fn load_fns(module: &Arc<CudaModule>, names: &[&'static str]) -> Res<HashMap
 pub fn upload_tensors(stream: &Arc<CudaStream>, m: &Model, layer_range: &Range<usize>, nl: usize)
     -> Res<Vec<CudaSlice<u8>>>
 {
-    let upload_head = layer_range.end == nl;
-    let need_embed = layer_range.start == 0;
+    validate_cuda_tensor_types(m, layer_range, nl)?;
     let mut tensors_dev = Vec::with_capacity(m.tensors().len());
     for t in m.tensors() {
-        let needed = match t.name.strip_prefix("blk.") {
-            Some(rest) => {
-                let li: usize = rest.split('.').next().and_then(|s| s.parse().ok()).unwrap_or(usize::MAX);
-                layer_range.contains(&li)
-            }
-            None => {
-                if t.name == "token_embd.weight" { need_embed } else { upload_head }
-            }
-        };
+        let needed = tensor_needed(&t.name, layer_range, nl);
         if needed {
             tensors_dev.push(stream.clone_htod(m.tensor_bytes(t)).map_err(|e| e.to_string())?);
         } else {
@@ -433,5 +472,67 @@ impl CudaCommon {
         let grid = ((n as u32) + BLOCK - 1) / BLOCK;
         crate::launch!(self, "add_inplace_kernel", (grid, 1, 1), BLOCK, 0, [x, y, &ni]);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Minimal GGUF v3 with one supported (f32) tensor and one MXFP4
+    /// (ty 39, unsupported everywhere) tensor in layer 5 — enough for
+    /// Model::open + inspect's type table, no GPU involved.
+    fn synthetic_mxfp4_model() -> Model {
+        fn w_str(b: &mut Vec<u8>, s: &str) {
+            b.extend_from_slice(&(s.len() as u64).to_le_bytes());
+            b.extend_from_slice(s.as_bytes());
+        }
+        let mut b: Vec<u8> = Vec::new();
+        b.extend_from_slice(b"GGUF");
+        b.extend_from_slice(&3u32.to_le_bytes()); // version 3
+        b.extend_from_slice(&2u64.to_le_bytes()); // tensor_count
+        b.extend_from_slice(&0u64.to_le_bytes()); // kv_count
+        // token_embd.weight: f32 [4], rel offset 32.
+        w_str(&mut b, "token_embd.weight");
+        b.extend_from_slice(&1u32.to_le_bytes());
+        b.extend_from_slice(&4u64.to_le_bytes());
+        b.extend_from_slice(&0u32.to_le_bytes()); // ty f32
+        b.extend_from_slice(&32u64.to_le_bytes());
+        // blk.5.ffn_gate.weight: mxfp4 (39) [32,1] = 1 block * 17 B, rel 0.
+        w_str(&mut b, "blk.5.ffn_gate.weight");
+        b.extend_from_slice(&2u32.to_le_bytes());
+        b.extend_from_slice(&32u64.to_le_bytes());
+        b.extend_from_slice(&1u64.to_le_bytes());
+        b.extend_from_slice(&39u32.to_le_bytes()); // ty mxfp4
+        b.extend_from_slice(&0u64.to_le_bytes());
+        while b.len() % 32 != 0 { b.push(0); } // data_start (alignment 32)
+        b.extend_from_slice(&[0u8; 17]); // mxfp4 block payload (contents irrelevant)
+        while b.len() % 32 != 0 { b.push(0); }
+        b.extend_from_slice(&[0u8; 16]); // f32 payload at rel 32
+        let path = std::env::temp_dir().join(format!("squeeze-mxfp4-test-{}.gguf", std::process::id()));
+        std::fs::write(&path, &b).unwrap();
+        let m = Model::open(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+        m
+    }
+
+    #[test]
+    fn cuda_upload_rejects_unsupported_tensor_types() {
+        let m = synthetic_mxfp4_model();
+        // Parser + inspect table still report the file/type correctly.
+        assert_eq!(crate::gguf::type_support(39).label(), "UNSUPPORTED");
+        assert!(m.tensors().iter().any(|t| t.name == "blk.5.ffn_gate.weight" && t.ty == 39));
+        // Full-range CUDA upload must fail loudly, naming the type.
+        let e = validate_cuda_tensor_types(&m, &(0..6), 6).unwrap_err();
+        assert!(e.contains("mxfp4") && e.contains("39") && e.contains("blk.5.ffn_gate.weight"), "{e}");
+        // A range that does not upload the MXFP4 tensor passes (hybrid
+        // suffix instances only validate what they would upload).
+        assert!(validate_cuda_tensor_types(&m, &(0..1), 6).is_ok());
+        // Supported real fixture passes validation (no GPU needed).
+        let ok = Model::open(std::path::Path::new(
+            "/home/sk/inference-research/test-fixtures/tiny-gemma3.gguf")).unwrap();
+        let nl = ok.tensors().iter().filter_map(|t| t.name.strip_prefix("blk."))
+            .filter_map(|r| r.split('.').next()?.parse::<usize>().ok()).max().unwrap_or(0) + 1;
+        assert!(validate_cuda_tensor_types(&ok, &(0..nl), nl).is_ok());
     }
 }
