@@ -4276,6 +4276,7 @@ __device__ __forceinline__ void attn_batched_window_impl(const float* __restrict
                                          const uint8_t* __restrict__ vc_lo,
                                          const int8_t* __restrict__ kc_ring, const float* __restrict__ ks_ring,
                                          const int8_t* __restrict__ vc_ring, const float* __restrict__ vs_ring,
+                                         const float* __restrict__ kc_src, const float* __restrict__ vc_src,
                                          float* __restrict__ out,
                                          int pos0, int group, int kv_dim, int ring_cap, int window,
                                          int k_row_bytes, int v_row_bytes, float scale, int qstride,
@@ -4319,7 +4320,7 @@ __device__ __forceinline__ void attn_batched_window_impl(const float* __restrict
                         s += qh[c * 32 + jj + 3] * (float)((int)((w >> (sh + 3 * KBITS)) & ((1u << KBITS) - 1u)) - KMID) * sc;
                     }
                 }
-            } else {
+            } else if (tt < pos0) {
                 int slot = tt % ring_cap;
                 const int8_t* krow = kc_ring + (size_t)slot * kv_dim + kvh;
                 const float* ksc = ks_ring + (size_t)slot * nps + kvh / 32;
@@ -4331,6 +4332,12 @@ __device__ __forceinline__ void attn_batched_window_impl(const float* __restrict
                     #pragma unroll
                     for (int j = 0; j < 32; ++j) s += qr[j] * (float)kr[j] * sc;
                 }
+            } else {
+                // Current-chunk rows: read f32 chunk buffers (ring store
+                // runs after attention; slots for older hot rows intact).
+                const float* krow = kc_src + (size_t)(tt - pos0) * kv_dim + kvh;
+                #pragma unroll 8
+                for (int j = 0; j < HD; ++j) s += qh[j] * krow[j];
             }
             { float ss = s * scale; scores[tid] = (softcap > 0.0f) ? softcap * tanhf(ss / softcap) : ss; }
         } else {
@@ -4368,12 +4375,16 @@ __device__ __forceinline__ void attn_batched_window_impl(const float* __restrict
                     float sc1 = __uint_as_float((uint32_t)(*(const unsigned short*)(pk1 + 20)) << 16);
                     acc1 += pp * (float)((int)((w1 >> (bp1 % 8)) & 31u) - 16) * sc1;
                 }
-            } else {
+            } else if (tt2 < pos0) {
                 int slot = tt2 % ring_cap;
                 const int8_t* vrow = vc_ring + (size_t)slot * kv_dim + kvh;
                 const float* vsc = vs_ring + (size_t)slot * nps + kvh / 32;
                 if (j0 < HD) acc0 += pp * (float)vrow[j0] * vsc[j0 / 32];
                 if (j1 < HD) acc1 += pp * (float)vrow[j1] * vsc[j1 / 32];
+            } else {
+                const float* vrow = vc_src + (size_t)(tt2 - pos0) * kv_dim + kvh;
+                if (j0 < HD) acc0 += pp * vrow[j0];
+                if (j1 < HD) acc1 += pp * vrow[j1];
             }
         }
         __syncthreads();
@@ -4388,11 +4399,12 @@ extern "C" __global__ void attn_batched_window_kernel_q8_128(const float* __rest
                                                              const uint8_t* __restrict__ vc_lo,
                                                              const int8_t* __restrict__ kc_ring, const float* __restrict__ ks_ring,
                                                              const int8_t* __restrict__ vc_ring, const float* __restrict__ vs_ring,
+                                                             const float* __restrict__ kc_src, const float* __restrict__ vc_src,
                                                              float* __restrict__ out,
                                                              int pos0, int group, int kv_dim, int ring_cap, int window,
                                                              int k_row_bytes, int v_row_bytes, float scale, int qstride,
                                                              int swa_window, float softcap) {
-    attn_batched_window_impl<128, 6>(q, kc_lo, vc_lo, kc_ring, ks_ring, vc_ring, vs_ring, out,
+    attn_batched_window_impl<128, 6>(q, kc_lo, vc_lo, kc_ring, ks_ring, vc_ring, vs_ring, kc_src, vc_src, out,
                                      pos0, group, kv_dim, ring_cap, window, k_row_bytes, v_row_bytes, scale, qstride,
                                      swa_window, softcap);
 }
@@ -4400,11 +4412,12 @@ extern "C" __global__ void attn_batched_window_kernel_q8_64(const float* __restr
                                                             const uint8_t* __restrict__ vc_lo,
                                                             const int8_t* __restrict__ kc_ring, const float* __restrict__ ks_ring,
                                                             const int8_t* __restrict__ vc_ring, const float* __restrict__ vs_ring,
+                                                            const float* __restrict__ kc_src, const float* __restrict__ vc_src,
                                                             float* __restrict__ out,
                                                             int pos0, int group, int kv_dim, int ring_cap, int window,
                                                             int k_row_bytes, int v_row_bytes, float scale, int qstride,
                                                             int swa_window, float softcap) {
-    attn_batched_window_impl<64, 6>(q, kc_lo, vc_lo, kc_ring, ks_ring, vc_ring, vs_ring, out,
+    attn_batched_window_impl<64, 6>(q, kc_lo, vc_lo, kc_ring, ks_ring, vc_ring, vs_ring, kc_src, vc_src, out,
                                     pos0, group, kv_dim, ring_cap, window, k_row_bytes, v_row_bytes, scale, qstride,
                                     swa_window, softcap);
 }
@@ -4412,11 +4425,12 @@ extern "C" __global__ void attn_batched_window_kernel_q8_128k7(const float* __re
                                                                const uint8_t* __restrict__ vc_lo,
                                                                const int8_t* __restrict__ kc_ring, const float* __restrict__ ks_ring,
                                                                const int8_t* __restrict__ vc_ring, const float* __restrict__ vs_ring,
+                                                               const float* __restrict__ kc_src, const float* __restrict__ vc_src,
                                                                float* __restrict__ out,
                                                                int pos0, int group, int kv_dim, int ring_cap, int window,
                                                                int k_row_bytes, int v_row_bytes, float scale, int qstride,
                                                                int swa_window, float softcap) {
-    attn_batched_window_impl<128, 7>(q, kc_lo, vc_lo, kc_ring, ks_ring, vc_ring, vs_ring, out,
+    attn_batched_window_impl<128, 7>(q, kc_lo, vc_lo, kc_ring, ks_ring, vc_ring, vs_ring, kc_src, vc_src, out,
                                      pos0, group, kv_dim, ring_cap, window, k_row_bytes, v_row_bytes, scale, qstride,
                                      swa_window, softcap);
 }
@@ -4424,11 +4438,12 @@ extern "C" __global__ void attn_batched_window_kernel_q8_64k7(const float* __res
                                                               const uint8_t* __restrict__ vc_lo,
                                                               const int8_t* __restrict__ kc_ring, const float* __restrict__ ks_ring,
                                                               const int8_t* __restrict__ vc_ring, const float* __restrict__ vs_ring,
+                                                              const float* __restrict__ kc_src, const float* __restrict__ vc_src,
                                                               float* __restrict__ out,
                                                               int pos0, int group, int kv_dim, int ring_cap, int window,
                                                               int k_row_bytes, int v_row_bytes, float scale, int qstride,
                                                               int swa_window, float softcap) {
-    attn_batched_window_impl<64, 7>(q, kc_lo, vc_lo, kc_ring, ks_ring, vc_ring, vs_ring, out,
+    attn_batched_window_impl<64, 7>(q, kc_lo, vc_lo, kc_ring, ks_ring, vc_ring, vs_ring, kc_src, vc_src, out,
                                     pos0, group, kv_dim, ring_cap, window, k_row_bytes, v_row_bytes, scale, qstride,
                                     swa_window, softcap);
 }
