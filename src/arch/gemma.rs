@@ -11,8 +11,9 @@
 //!   (gemma2: 46 layers, gemma3: 62 layers) where llama.cpp uses
 //!   1/sqrt(embedding/heads) — mirrors HF query_pre_attn_scalar there.
 //! - Optional attn/final logit softcapping: sc * tanh(x / sc).
-//! - FFN: GeGLU with erf GELU (ggml_gelu parity; HF tanh approx differs
-//!   by ~1e-3 relative — documented choice).
+//! - FFN: GeGLU with ggml_gelu (tanh approximation; HF
+//!   `hidden_activation="gelu_pytorch_tanh"` and llama.cpp `LLM_FFN_GELU`
+//!   agree on this form — audit3 H1: erf here was a misreading, fixed).
 
 use crate::config::{ArchConfig, LayerTensors};
 use crate::gguf::Model;
@@ -43,16 +44,10 @@ pub struct Gemma<'m> {
 
 type Res<T> = Result<T, String>;
 
-/// erf approximation (Abramowitz-Stegun 7.1.26, |eps| < 1.5e-7) — std has no erf.
-fn erf_approx(x: f32) -> f32 {
-    let s = if x < 0.0 { -1.0 } else { 1.0 };
-    let x = x.abs();
-    let t = 1.0 / (1.0 + 0.3275911 * x);
-    let y = 1.0 - (((((1.061405429 * t - 1.453152027) * t) + 1.421413741) * t - 0.284496736) * t + 0.254829592) * t * (-x * x).exp();
-    s * y
-}
-fn gelu_erf(x: f32) -> f32 {
-    0.5 * x * (1.0 + erf_approx(x * std::f32::consts::FRAC_1_SQRT_2))
+/// ggml_gelu_f32 (tanh approximation, ggml-cpu/vec.h:995): the form both
+/// primaries use for Gemma FFN (HF gelu_pytorch_tanh ≡ llama LLM_FFN_GELU).
+fn gelu_tanh(x: f32) -> f32 {
+    0.5 * x * (1.0 + (0.79788456 * x * (1.0 + 0.044715 * x * x)).tanh())
 }
 
 impl<'m> Gemma<'m> {
@@ -78,6 +73,9 @@ impl<'m> Gemma<'m> {
         let embd = cfg.embedding_length as usize;
         let ff = cfg.feed_forward_length as usize;
         let kv_dim = (cfg.head_count_kv * cfg.head_dim()) as usize;
+        if kv_dim % 32 != 0 {
+            return Err(format!("gemma: kv_dim {kv_dim} not a multiple of 32 (Q8 KV scales are per-32-block; audit F3)"));
+        }
         let nl = cfg.block_count as usize;
         let rope_half = (cfg.head_dim() / 2) as usize;
         // llama.cpp rule (gemma2.cpp/gemma3.cpp load_arch_hparams): 27B shapes
@@ -257,7 +255,7 @@ impl<'m> Gemma<'m> {
             do_matvec(self.m, l.ffn_gate, &self.h, &mut self.gate, &mut self.ws)?;
             do_matvec(self.m, l.ffn_up, &self.h, &mut self.up, &mut self.ws)?;
             for i in 0..ff {
-                self.mid[i] = gelu_erf(self.gate[i]) * self.up[i];
+                self.mid[i] = gelu_tanh(self.gate[i]) * self.up[i];
             }
             do_matvec(self.m, l.ffn_down, &self.mid, &mut self.tmp, &mut self.ws)?;
             do_rmsnorm(self.m, l.ffn_post_norm.unwrap(), eps, &self.tmp, &mut self.h, &mut self.norm_w)?;
@@ -457,7 +455,7 @@ impl<'m> Gemma<'m> {
             do_matmat(self.m, l.ffn_up, &h, t_count, &mut u, &mut self.ws)?;
             for i in 0..t_count * ff {
                 let gv = g[i];
-                g[i] = gelu_erf(gv) * u[i];
+                g[i] = gelu_tanh(gv) * u[i];
             }
             do_matmat(self.m, l.ffn_down, &g, t_count, &mut h, &mut self.ws)?;
             for t in 0..t_count {
@@ -515,12 +513,23 @@ impl<'m> Gemma<'m> {
 mod tests {
     use super::*;
     #[test]
-    fn gelu_erf_spot() {
-        assert!(gelu_erf(0.0).abs() < 1e-7);
-        // gelu(1) = 0.841344746...; gelu(-1) = -0.158655254...
-        assert!((gelu_erf(1.0) - 0.8413447).abs() < 1e-5, "{}", gelu_erf(1.0));
-        assert!((gelu_erf(-1.0) + 0.15865525).abs() < 1e-5, "{}", gelu_erf(-1.0));
-        assert!((gelu_erf(3.0) - 2.9959503).abs() < 1e-4, "{}", gelu_erf(3.0));
+    fn gelu_tanh_spot_and_sweep() {
+        assert!(gelu_tanh(0.0).abs() < 1e-7);
+        // tanh-approx gelu values (ggml_gelu_f32 reference, computed in f64):
+        // gelu_tanh(1) ~= 0.8413447 (matches erf to ~1e-3); the sweep below
+        // pins OUR formula to the ggml constants, not to erf.
+        assert!((gelu_tanh(1.0) - 0.8413447).abs() < 2e-3, "{}", gelu_tanh(1.0));
+        assert!((gelu_tanh(-1.0) + 0.15865525).abs() < 2e-3, "{}", gelu_tanh(-1.0));
+        // Dense sweep vs independent f64 evaluation of the ggml formula:
+        // same formula, f32 rounding class only (~1e-6 abs).
+        let mut maxdiff = 0.0f32;
+        for i in -800..=800 {
+            let x = i as f64 * 0.01;
+            let expect = (0.5 * x * (1.0 + (0.7978845608028654 * x * (1.0 + 0.044715 * x * x)).tanh())) as f32;
+            let got = gelu_tanh(x as f32);
+            maxdiff = maxdiff.max((got - expect).abs());
+        }
+        assert!(maxdiff < 2e-6, "gelu_tanh sweep maxdiff {maxdiff}");
     }
 }
 

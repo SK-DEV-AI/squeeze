@@ -243,7 +243,7 @@ extern "C" __global__ void gelu_mul_kernel(const float* __restrict__ g, const fl
                                            float* __restrict__ out, int n) {
     for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x) {
         float gv = g[i];
-        out[i] = (0.5f * gv * (1.0f + erff(gv * 0.7071067811865476f))) * u[i];
+        out[i] = (0.5f * gv * (1.0f + tanhf(0.79788456f * gv * (1.0f + 0.044715f * gv * gv)))) * u[i];
     }
 }
 extern "C" __global__ void mul_scalar_kernel(float* __restrict__ x, float s, int n) {
@@ -2896,8 +2896,8 @@ extern "C" __global__ void gelu_mul_bf16_kernel(const float* __restrict__ g, con
     for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n / 2; i += gridDim.x * blockDim.x) {
         int j = 2 * i;
         float g0 = g[j], g1 = g[j + 1];
-        float v0 = (0.5f * g0 * (1.0f + erff(g0 * 0.7071067811865476f))) * u[j];
-        float v1 = (0.5f * g1 * (1.0f + erff(g1 * 0.7071067811865476f))) * u[j + 1];
+        float v0 = (0.5f * g0 * (1.0f + tanhf(0.79788456f * g0 * (1.0f + 0.044715f * g0 * g0)))) * u[j];
+        float v1 = (0.5f * g1 * (1.0f + tanhf(0.79788456f * g1 * (1.0f + 0.044715f * g1 * g1)))) * u[j + 1];
         o2[i] = pack_bf16_pair(v0, v1);
     }
 }
@@ -3643,7 +3643,7 @@ extern "C" __global__ void gemv_q4k_int8_kernel_graph(const uint8_t* __restrict_
 extern "C" __global__ void gelu_kernel(const float* __restrict__ g, float* __restrict__ out, int n) {
     for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x) {
         float gv = g[i];
-        out[i] = 0.5f * gv * (1.0f + erff(gv * 0.7071067811865476f));
+        out[i] = 0.5f * gv * (1.0f + tanhf(0.79788456f * gv * (1.0f + 0.044715f * gv * gv)));
     }
 }
 

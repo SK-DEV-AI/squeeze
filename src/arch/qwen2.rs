@@ -83,6 +83,9 @@ impl<'m> Qwen2<'m> {
         let embd = cfg.embedding_length as usize;
         let ff = cfg.feed_forward_length as usize;
         let kv_dim = (cfg.head_count_kv * cfg.head_dim()) as usize;
+        if kv_dim % 32 != 0 {
+            return Err(format!("qwen2: kv_dim {kv_dim} not a multiple of 32 (Q8 KV scales are per-32-block; audit F3)"));
+        }
         // q_dim may differ from embd when key_length is explicit (hd != embd/heads).
         let q_dim = (cfg.head_count * cfg.head_dim()) as usize;
         let nl = cfg.block_count as usize;

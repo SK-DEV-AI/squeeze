@@ -632,6 +632,9 @@ impl<'m> Qwen35<'m> {
     /// KV/pending); KV rows are logically truncated (overwritten by replay
     /// from position 0).
     pub fn reset_state(&mut self) {
+        // A snapshot taken before this reset describes the old state;
+        // drop it so restore_state cannot resurrect it (audit F3-4).
+        self.state_snap = None;
         for v in self.gdn_state.iter_mut() { *v = 0.0; }
         for v in self.conv_hist.iter_mut() { *v = 0.0; }
         for v in self.mtp_kv_k_codes.iter_mut() { *v = 0; }
@@ -798,7 +801,23 @@ impl<'m> Qwen35<'m> {
     }
 
     /// One decode step. Returns borrowed logits (valid until next call).
+    /// On any mid-forward error the recurrent state is reset (audit F3-4):
+    /// layers fold sequentially in place, so an Err after partial folding
+    /// would otherwise leave state_pos behind mutated state, and a retry
+    /// at the same pos would double-fold early layers. Reset (zero state,
+    /// state_pos=0) forces the caller's resume-or-reset logic to replay
+    /// from scratch instead of trusting a torn state.
     pub fn forward_token(&mut self, token_id: u32, pos: usize) -> Res<&[f32]> {
+        match self.forward_token_inner(token_id, pos) {
+            Ok(()) => Ok(&self.logits),
+            Err(e) => {
+                self.reset_state();
+                Err(e)
+            }
+        }
+    }
+
+    fn forward_token_inner(&mut self, token_id: u32, pos: usize) -> Res<()> {
         if pos >= self.kv_cap { return Err("kv cache capacity exceeded".into()); }
         if token_id as usize >= self.vocab { return Err("token id out of vocab".into()); }
         if pos != self.state_pos {
@@ -989,7 +1008,7 @@ impl<'m> Qwen35<'m> {
             self.pending_valid = true;
         }
         self.state_pos += 1;
-        Ok(&self.logits)
+        Ok(())
     }
 
     fn forward_prompt_inner(&mut self, ids: &[u32], start_pos: usize, all_logits: bool) -> Res<Vec<f32>> {
@@ -1335,15 +1354,32 @@ impl<'m> Qwen35<'m> {
     }
 
     pub fn forward_prompt(&mut self, ids: &[u32], start_pos: usize) -> Res<&[f32]> {
-        self.logits = self.forward_prompt_inner(ids, start_pos, false)?;
-        Ok(&self.logits)
+        // Reset-on-error (audit F3-4, same rationale as forward_token):
+        // completed blocks have already advanced state_pos and folded
+        // GDN state; a torn state must never be resumed silently.
+        match self.forward_prompt_inner(ids, start_pos, false) {
+            Ok(lg) => {
+                self.logits = lg;
+                Ok(&self.logits)
+            }
+            Err(e) => {
+                self.reset_state();
+                Err(e)
+            }
+        }
     }
 
     /// Logits for every input position ([T][vocab]). Advances state like any
     /// forward (incl. MTP catch-up); the server's MTP verify path snapshots
     /// before calling this and restores+replays on partial acceptance.
     pub fn forward_prompt_all(&mut self, ids: &[u32], start_pos: usize) -> Res<Vec<f32>> {
-        self.forward_prompt_inner(ids, start_pos, true)
+        match self.forward_prompt_inner(ids, start_pos, true) {
+            Ok(v) => Ok(v),
+            Err(e) => {
+                self.reset_state();
+                Err(e)
+            }
+        }
     }
 }
 
@@ -1414,7 +1450,6 @@ mod tests {
         ], 1e-5);
     }
 
-    #[test]
     #[test]
     fn gdn_avx_paths_match_scalar() {
         // dk=dv=128 exercises the AVX paths; reference = scalar loops written

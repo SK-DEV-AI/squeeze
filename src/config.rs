@@ -878,14 +878,17 @@ impl ArchConfig {
              m.i32_array(&format!("{arch}.rope.dimension_sections")),
              get("full_attention_interval"), None)
         };
+        let head_count = req("attention.head_count")?;
         Ok(ArchConfig {
             arch: arch.clone(),
             context_length,
             embedding_length: req("embedding_length")?,
             block_count,
             feed_forward_length: get("feed_forward_length").unwrap_or(0),
-            head_count: req("attention.head_count")?,
-            head_count_kv: get("attention.head_count_kv").unwrap_or(0),
+            head_count,
+            // Missing key defaults to MHA (llama.cpp loader behavior)
+            // instead of 0, which zero-sized every KV buffer (audit F3).
+            head_count_kv: get("attention.head_count_kv").unwrap_or(head_count),
             rope_freq_base: rope,
             norm_rms_eps: eps,
             attn_bias: m.tensor("blk.0.attn_q.bias").is_some(),
