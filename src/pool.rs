@@ -148,10 +148,6 @@ pub fn pool() -> &'static Pool {
 
 /// Legacy fixed thread count (= decode limit), kept for callers that
 /// want the pre-phase-split behaviour of `SQUEEZE_THREADS`.
-pub fn thread_count() -> usize {
-    decode_threads()
-}
-
 fn env_threads(key: &str) -> Option<usize> {
     std::env::var(key).ok().and_then(|v| v.parse().ok())
 }

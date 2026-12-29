@@ -941,12 +941,6 @@ impl ArchConfig {
         self.head_dim()
     }
     /// Rope width for one layer (Gemma4: SWA layers use dimension_count_swa).
-    pub fn rope_dim_for(&self, layer: usize) -> u64 {
-        if self.is_swa(layer) {
-            if let Some(rd) = self.rope_dim_count_swa { return rd; }
-        }
-        self.rope_dim_count.unwrap_or_else(|| self.head_dim_for(layer))
-    }
     /// FFN intermediate size for one layer (Gemma4 per-layer array).
     pub fn ff_for(&self, layer: usize) -> u64 {
         self.ff_lengths.get(layer).copied().filter(|&v| v > 0).unwrap_or(self.feed_forward_length)
@@ -1024,12 +1018,6 @@ impl ArchConfig {
                 (out, 1.0)
             }
         }
-    }
-    pub fn rope_base_for(&self, layer: usize) -> f64 {
-        if self.is_swa(layer) {
-            if let Some(b) = self.rope_freq_base_swa { return b; }
-        }
-        self.rope_freq_base
     }
 }
 
