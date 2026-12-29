@@ -58,46 +58,27 @@ fn gelu_erf(x: f32) -> f32 {
 /// (AVX dot vs sequential chunk accumulation), so those stay row-wise.
 /// (On a scalar-ISA build both generic paths differ anyway; this engine
 /// targets the AVX2/VNNI box — see CODEMAP charter.)
-// TEMPORARY CPU prof (removed before commit)
-pub static G4P_MATMAT_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-pub static G4P_ROWS_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-pub static G4P_ROWS_N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
 fn do_matmat_or_rows(m: &Model, ti: usize, x: &[f32], t_count: usize, dst: &mut [f32], ws: &mut quant::Workspace) -> Res<()> {
     let t = &m.tensors()[ti];
     let cols = t.dims[0] as usize;
     let rows = if t.n_dims > 1 { t.dims[1] as usize } else { 1 };
-    let t0 = std::time::Instant::now();
-    let r = if matches!(t.ty, 8 | 6 | 2) && cols % 32 == 0 && cols <= 8192 {
+    if matches!(t.ty, 8 | 6 | 2) && cols % 32 == 0 && cols <= 8192 {
         do_matmat(m, ti, x, t_count, dst, ws)
-    } else {
-        G4P_ROWS_N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    } else if (t.ty == 2 && cols % 32 == 0) || t.ty == 30 {
         // Dequantize-once kernel for the two generic-path shapes gemma4
         // files actually carry (Q4_0 cols>8192 tail ffn_down, BF16 PLE
         // proj): same values and same global sequential accumulation
         // order as matvec_scalar's generic path -> bitwise identical,
         // but each weight row is dequantized once for all tokens.
         // Other fallback types keep literal per-token matvec.
-        if ((t.ty == 2 && cols % 32 == 0) || t.ty == 30)
-            && std::env::var_os("SQUEEZE_G4_ROWLOOP").is_none() {
-            matmat_seq_rows(m, ti, x, t_count, dst)
-        } else {
-            let mut rr = Ok(());
-            for tok in 0..t_count {
-                rr = do_matvec(m, ti, &x[tok * cols..(tok + 1) * cols],
-                          &mut dst[tok * rows..(tok + 1) * rows], ws);
-                if rr.is_err() { break; }
-            }
-            rr
-        }
-    };
-    let ns = t0.elapsed().as_nanos() as u64;
-    if matches!(t.ty, 8 | 6 | 2) && cols % 32 == 0 && cols <= 8192 {
-        G4P_MATMAT_NS.fetch_add(ns, std::sync::atomic::Ordering::Relaxed);
+        matmat_seq_rows(m, ti, x, t_count, dst)
     } else {
-        G4P_ROWS_NS.fetch_add(ns, std::sync::atomic::Ordering::Relaxed);
+        for tok in 0..t_count {
+            do_matvec(m, ti, &x[tok * cols..(tok + 1) * cols],
+                      &mut dst[tok * rows..(tok + 1) * rows], ws)?;
+        }
+        Ok(())
     }
-    r
 }
 
 /// Bitwise-identical batched GEMM for generic-path tensors (Q4_0 with
@@ -514,17 +495,6 @@ impl<'m> Gemma4<'m> {
     /// K/V compute+store and attend over the source slot, whose rows for
     /// every prompt position were written by the earlier source layer.
     fn forward_prompt_inner(&mut self, ids: &[u32], start_pos: usize, all_logits: bool) -> Res<Vec<f32>> {
-        // TEMPORARY A/B escape (removed before commit): token-loop prefill.
-        if std::env::var_os("SQUEEZE_G4_TOKENLOOP").is_some() {
-            if ids.is_empty() { return Err("empty prompt".into()); }
-            let mut out: Vec<f32> = Vec::new();
-            for (i, &id) in ids.iter().enumerate() {
-                let logits = self.forward_token(id, start_pos + i)?.to_vec();
-                if all_logits { out.extend_from_slice(&logits); }
-                else if i + 1 == ids.len() { out = logits; }
-            }
-            return Ok(out);
-        }
         if ids.is_empty() { return Err("empty prompt".into()); }
         let t_count = ids.len();
         if start_pos + t_count > self.kv_cap { return Err("kv cache capacity exceeded".into()); }
@@ -800,12 +770,6 @@ impl<'m> Gemma4<'m> {
                     }
                 }
             }
-            if std::env::var_os("SQUEEZE_G4_CPUPROF").is_some() {
-                eprintln!("CPUPROF matmat={:.2}s rows={:.2}s rows_calls={}",
-                    G4P_MATMAT_NS.load(std::sync::atomic::Ordering::Relaxed) as f64 / 1e9,
-                    G4P_ROWS_NS.load(std::sync::atomic::Ordering::Relaxed) as f64 / 1e9,
-                    G4P_ROWS_N.load(std::sync::atomic::Ordering::Relaxed));
-            }
             return Ok(all);
         }
         let last = (t_count - 1) * embd;
@@ -818,12 +782,6 @@ impl<'m> Gemma4<'m> {
                 let sc = sc as f32;
                 for l in logits.iter_mut() { *l = sc * (*l / sc).tanh(); }
             }
-        }
-        if std::env::var_os("SQUEEZE_G4_CPUPROF").is_some() {
-            eprintln!("CPUPROF matmat={:.2}s rows={:.2}s rows_calls={}",
-                G4P_MATMAT_NS.load(std::sync::atomic::Ordering::Relaxed) as f64 / 1e9,
-                G4P_ROWS_NS.load(std::sync::atomic::Ordering::Relaxed) as f64 / 1e9,
-                G4P_ROWS_N.load(std::sync::atomic::Ordering::Relaxed));
         }
         Ok(logits)
     }

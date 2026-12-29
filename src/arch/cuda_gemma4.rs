@@ -3,8 +3,10 @@
 //! one host sync per token (logits dtoh) — same stream discipline as CUDA
 //! gemma3. Per-layer-type head dims (SWA 256 / full 512) and shared-KV
 //! layers (slots only for KV-owning layers) follow config.rs resolution.
-//! hd=512 full layers use the direct attn kernels (generic hd loops);
-//! FA2/staged/split templates exist only for hd<=256 and serve SWA layers.
+//! hd=512 full layers: FA2 prefill (attn_fa2_*_q8_512, 64-row tiles) and
+//! split-KV decode (attn_split_kernel_q8_512) since the 2026-12-28
+//! follow-ups; direct generic kernels remain the fallback/non-graph path.
+//! hd<=256 SWA layers use the existing FA2/split templates.
 
 use crate::arch::cuda_common::{bf16act_enabled, CudaCommon, GraphHandle, Res, BLOCK};
 use crate::config::{ArchConfig, Gemma4Globals, Gemma4LayerTensors};
@@ -531,9 +533,6 @@ impl CudaGemma4 {
         let ple_dim = cfg.embd_per_layer as usize;
         let eps = cfg.norm_rms_eps as f32;
         let alloc = |n: usize| self.common.stream.alloc_zeros::<f32>(n).map_err(|e| e.to_string());
-        let prof = std::env::var_os("SQUEEZE_G4_PROFILE").is_some();
-        let mut tprof = std::time::Instant::now();
-        macro_rules! prof_mark { ($name:expr) => { if prof { self.common.stream.synchronize().ok(); eprintln!("PROF {}: {:.3}s", $name, tprof.elapsed().as_secs_f64()); tprof = std::time::Instant::now(); } } }
         let mut xbuf = alloc(t_count * embd)?;
         let mut hbuf = alloc(t_count * embd)?;
         let mut qbuf = alloc(t_count * max_qdim)?;
@@ -569,7 +568,6 @@ impl CudaGemma4 {
             crate::launch!(self.common, "mul_scalar_kernel", (grid, 1, 1), BLOCK, 0,
                     [&mut xbuf, &emb_scale, &total_i]);
         }
-        prof_mark!("embed+alloc");
         // PLE assembly (prefill): proj over scaled embeddings, segment
         // RMSNorm, raw rows, then proj += raw*scale.
         if ple_dim > 0 {
@@ -606,7 +604,6 @@ impl CudaGemma4 {
                     [&mut ple_raw_buf, &raw_scale, &total_i]);
             self.common.add_inplace(&ple_proj_buf, &ple_raw_buf, t_count * nl * ple_dim)?;
         }
-        prof_mark!("ple-assembly");
         for li in 0..nl {
             let l = self.layers[li];
             let hd = cfg.head_dim_for(li) as usize;
@@ -824,7 +821,6 @@ impl CudaGemma4 {
                 crate::launch!(self.common, "mul_scalar_kernel", (grid, 1, 1), BLOCK, 0,
                         [&mut xbuf, &sc, &ni]);
             }
-            prof_mark!(format!("layer{li} hd{hd} swa{is_swa}"));
         }
         {
             let ty = self.common.ty_of(self.output_norm) as i32;
@@ -904,67 +900,4 @@ mod tests {
         assert_eq!(ac, ag, "prompt argmax cpu {ac} gpu {ag}");
     }
 
-    /// TEMPORARY long-pos profile (chunked prefill; removed before commit):
-    /// prefill tok/s at ~2K/8K, decode tok/s after 2K vs 8K prefill,
-    /// split-KV vs direct value+timing at pos>=4096.
-    #[test]
-    #[ignore = "temporary profile: run with --ignored"]
-    fn longpos_profile_tmp() {
-        let path = "/home/sk/inference-research/models/gemma-4-E2B-it-Q4_0.gguf";
-        let m = crate::gguf::Model::open(std::path::Path::new(path)).unwrap();
-        let mut tok = crate::tokenizer::Tokenizer::from_model(&m).unwrap();
-        let text = "The quick brown fox jumps over the lazy dog. ".repeat(900);
-        let ids = tok.encode(&text, true);
-        eprintln!("profile ids={}", ids.len());
-        let prefill_to = |m: &crate::gguf::Model, target: usize| -> CudaGemma4 {
-            let cfg = crate::config::ArchConfig::from_model(m).unwrap();
-            let mut gpu = CudaGemma4::new(m, cfg, 16384).unwrap();
-            let t0 = std::time::Instant::now();
-            let mut pos = 0usize;
-            while pos < target {
-                let end = (pos + 512).min(target);
-                gpu.forward_prompt_cuda(&ids[pos..end], pos).unwrap();
-                pos = end;
-            }
-            let pre_s = t0.elapsed().as_secs_f64();
-            eprintln!("PROFILE prefill target={target} {pre_s:.3}s ({:.1} tok/s)", target as f64 / pre_s);
-            gpu
-        };
-        // value check @4096: split (default) vs direct (SQUEEZE_NO_SPLITKV)
-        let forced = [106u32, 664, 3823, 8864, 37423, 38167, 1024, 506];
-        let mut runs: Vec<(Vec<u32>, Vec<Vec<f32>>)> = Vec::new();
-        for mode in ["split", "direct"] {
-            if mode == "direct" { unsafe { std::env::set_var("SQUEEZE_NO_SPLITKV", "1"); } }
-            let mut gpu = prefill_to(&m, 4096);
-            let mut am = Vec::new();
-            let mut lgs = Vec::new();
-            for (i, &fid) in forced.iter().enumerate() {
-                let lg = gpu.forward_token(fid, 4096 + i).unwrap();
-                am.push(crate::sample::argmax(&lg));
-                lgs.push(lg);
-            }
-            eprintln!("PROFILE value mode={mode} argmax={am:?}");
-            runs.push((am, lgs));
-        }
-        unsafe { std::env::remove_var("SQUEEZE_NO_SPLITKV"); }
-        let md = runs[0].1.iter().zip(&runs[1].1)
-            .map(|(a, b)| a.iter().zip(b).map(|(x, y)| (x - y).abs()).fold(0.0f32, f32::max))
-            .fold(0.0f32, f32::max);
-        eprintln!("PROFILE value split-vs-direct @4096 argmax_eq={} maxdiff={md}",
-            runs[0].0 == runs[1].0);
-        // timing @8192 both modes (fresh instances; decode 32 greedy)
-        for mode in ["split", "direct"] {
-            if mode == "direct" { unsafe { std::env::set_var("SQUEEZE_NO_SPLITKV", "1"); } }
-            let mut gpu = prefill_to(&m, 8192);
-            let mut next = 106u32;
-            let t1 = std::time::Instant::now();
-            for i in 0..32 {
-                let lg = gpu.forward_token(next, 8192 + i).unwrap();
-                next = crate::sample::argmax(&lg);
-            }
-            let dec_s = t1.elapsed().as_secs_f64();
-            eprintln!("PROFILE decode32 @8192 mode={mode}: {dec_s:.3}s ({:.2} tok/s)", 32.0 / dec_s);
-            unsafe { std::env::remove_var("SQUEEZE_NO_SPLITKV"); }
-        }
-    }
 }
