@@ -55,6 +55,16 @@ and per-lane reports under `../` (private). Numbers are from this box
   (bitwise tiles), grouped MoE prefill (bitwise vs per-token), split-KV
   (partials reassociate — greedy-identical on all tests; see gotcha 15
   for the combine-kernel bug this discipline eventually caught).
+- **Reassociation exceptions that ARE default (added 2026-12-29, audit3
+  M3 — measured, greedy-identical, no kernel-vs-kernel value test yet):**
+  FA2 query-blocked prefill attention (tile-order online-softmax rescale +
+  warp-shard score dots vs direct batched; default since the FA2 lane —
+  STATUS row 14 speeds; gemma4 FA2-512 extends the same class) and GDN
+  scan2 warp-sharded scan (strided per-lane partials + segmented shuffle
+  reduction vs scan1's serial order; default-on via `scan2_enabled`,
+  greedy-identical on the qwen3.5-0.8B real file — STATUS row 17).
+  Value-level tests for both are owed (audit3 T3); neither may be cited
+  as bitwise.
 
 ## Alternative languages evaluated (2026-12-28, full report: ../lang-research/REPORT.md)
 

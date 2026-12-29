@@ -474,6 +474,17 @@ pub fn gdn_geometry(cfg: &ArchConfig) -> Result<GdnGeom, String> {
     if dv != dk {
         return Err(format!("qwen35: dk ({dk}) != dv ({dv}); v1 supports dk == dv only"));
     }
+    // Kernel geometry bounds (audit3 M2): q35_conv_kernel stages taps/history
+    // in fixed stack arrays (taps[8]/hs[7] in cuda_kernels.cu) and
+    // q35_scan_kernel covers one dv row per thread at block=128 (scan2
+    // templates exist only for dk 16/128). Beyond these the kernels would
+    // silently overflow/drop work, so reject loudly at config time.
+    if g.d_conv > 8 {
+        return Err(format!("qwen35: conv kernel size {} exceeds bound 8 (q35_conv_kernel tap/history arrays)", g.d_conv));
+    }
+    if dv > 128 {
+        return Err(format!("qwen35: head_v_dim {dv} exceeds bound 128 (q35_scan_kernel block=128 dv-row coverage)"));
+    }
     let (key_dim, value_dim) = (hk * dk, hv * dv);
     Ok(GdnGeom {
         hk, hv, dk, dv, key_dim, value_dim,
@@ -1061,6 +1072,21 @@ mod tests {
         assert!((f[0] - 1.0).abs() < 1e-6 && (f[1] - 0.86596432).abs() < 1e-6, "{f:?}");
     }
     use super::*;
+    #[test]
+    fn gdn_geometry_kernel_bounds() {
+        // In-bounds geometry passes (qwen3.5-class: d_conv=4, dk=dv=128).
+        let mut cfg = cfg_with(RopeScaling::None);
+        cfg.gdn = Some(GdnCfg { d_conv: 4, d_state: 128, n_group: 4, dt_rank: 16, d_inner: 16 * 128 });
+        assert!(gdn_geometry(&cfg).is_ok());
+        // d_conv > 8 exceeds the q35_conv_kernel tap/history arrays.
+        cfg.gdn.as_mut().unwrap().d_conv = 16;
+        let e = gdn_geometry(&cfg).unwrap_err();
+        assert!(e.contains("bound 8") && e.contains("16"), "{e}");
+        // dv (= dk) > 128 exceeds q35_scan_kernel's block=128 row coverage.
+        cfg.gdn = Some(GdnCfg { d_conv: 4, d_state: 256, n_group: 4, dt_rank: 16, d_inner: 16 * 256 });
+        let e = gdn_geometry(&cfg).unwrap_err();
+        assert!(e.contains("bound 128") && e.contains("256"), "{e}");
+    }
     #[test]
     fn swa_pattern_resolution() {
         use LayerKind::{Full, Sliding};
