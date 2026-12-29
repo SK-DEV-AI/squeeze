@@ -24,8 +24,10 @@
 > (dp4a GEMV, BF16 tensor-core MMA prefill, fused bf16 activation staging,
 > FlashAttention-style prefill, split-KV long-context decode, CUDA graphs),
 > GGUF-first with a HuggingFace safetensors converter, multi-model OpenAI
-> server. Supported today: Qwen2/Qwen3, Llama, Gemma2/Gemma3, Qwen3.5
-> hybrid GDN, Qwen3-MoE (CPU+CUDA). See `STATUS.md` for the technique audit,
+> server. Supported today: Qwen2/Qwen3, Llama, Gemma2/Gemma3, Gemma4
+> (text-only), Qwen3.5 hybrid GDN, Qwen3-MoE (CPU+CUDA); Gemma3-4B vision
+> (CPU encode + CUDA embedding hook); Qwen3 embedding/reranker (CPU
+> `/v1/embeddings` + `/v1/rerank`). See `STATUS.md` for the technique audit,
 > measured numbers, and the debt ledger; `CODEMAP.md` for the architecture.
 
 **Re-entry after compaction: read `CODEMAP.md` first** (file map, invariants,
@@ -33,7 +35,7 @@ gotcha ledger, exact commands), then `STATUS.md`, then this milestone log.
 
 Target: i5-12450H (AVX2/FMA/AVX-VNNI, no AVX-512/AMX) + RTX 2050 Laptop
 (GA107 SM86, 4 GiB, 55 W) + DDR4 (8 GiB single-channel now, 16 GiB dual-channel
-after upgrade). Rust only, CUDA via cudarc later. Research log and standing
+after upgrade). Rust only, CUDA via cudarc (AOT cubin, NVRTC fallback). Research log and standing
 constraints: `../REPORT.md` (speed + lowest memory everywhere; assume
 knowledge stale — research before using any API/format/kernel).
 
@@ -112,8 +114,8 @@ Bug caught by parity testing: matvec chunk byte-offset must scale by
 | Prefill is token-by-token matvec; batched GEMM prefill | With AVX2 (chunked prefill reuses kernels) |
 | KV cache f32; int8 KV (TurboQuant/q8_0 KV) | DONE: Q8_0 KV CPU (M13) + GPU (M20). TurboQuant KV remains (fork-only upstream) |
 | Chat template (jinja subset), sampling (temp/top-p), streaming server | DONE (M11 + repeat penalty M21) |
-| q5_K + IQ-family dequant (unsupported types error loudly) | PARTIAL: IQ4_NL/IQ4_XS (M13), Q5_K (M21). Still missing Q2_K/Q3_K/IQ1/IQ2/IQ3 |
-| CUDA decode (cudarc, SM86 GEMV, CUDA graphs) | DONE decode+prefill (M14–20); CUDA graphs + AOT remain |
+| q5_K + IQ-family dequant (unsupported types error loudly) | PARTIAL: IQ4_NL/IQ4_XS (M13), Q5_K (M21), Q2_K/Q3_K (CPU+CUDA dequant cases, audit3-verified). Still missing IQ1/IQ2/IQ3 families |
+| CUDA decode (cudarc, SM86 GEMV, CUDA graphs) | DONE decode+prefill+graphs+AOT cubin (M14–27, M36) |
 
 ## Milestone 5 — AVX2/AVX-VNNI integer-dot kernels (2026-12-24)
 
