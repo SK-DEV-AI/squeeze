@@ -531,7 +531,11 @@ impl<'a> LoadedModel<'a> {
 }
 
 fn write_response(w: &mut impl Write, status: u16, content_type: &str, body: &str) -> Result<(), String> {
-    let reason = match status { 200 => "OK", 400 => "Bad Request", 404 => "Not Found", _ => "Internal Server Error" };
+    let reason = match status {
+        200 => "OK", 400 => "Bad Request", 404 => "Not Found",
+        413 => "Payload Too Large", 431 => "Request Header Fields Too Large",
+        503 => "Service Unavailable", _ => "Internal Server Error",
+    };
     write!(w, "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
         body.len(), body).map_err(|e| e.to_string())
 }
@@ -989,6 +993,57 @@ fn load_model(model_file: &'static Model, kv_cap_req: usize, cuda: bool) -> Resu
     Ok(LoadedModel { model: decoder, embedder, vision, tok, template, history: Vec::new(), history_kv_len: 0, model_name, kv_cap })
 }
 
+/// Intake bounds (audit H1): legit single-user payloads are far below
+/// these (chat/embed JSON is text; even base64 image data-URIs fit), and
+/// exceeding them is a loud rejection, never an allocation attempt.
+const MAX_BODY_BYTES: usize = 64 * 1024 * 1024;
+const MAX_HEADER_LINE: usize = 8192;
+const MAX_HEADERS: usize = 100;
+const MAX_CONNS: usize = 64;
+const READ_TIMEOUT_SECS: u64 = 30;
+const WRITE_TIMEOUT_SECS: u64 = 60;
+
+/// Bounded connection slots: excess connections get a loud 503 at accept
+/// time instead of spawning unbounded threads.
+struct ConnSlots { n: Mutex<usize> }
+impl ConnSlots {
+    fn try_acquire(&self) -> bool {
+        let mut g = self.n.lock().unwrap();
+        if *g >= MAX_CONNS { return false; }
+        *g += 1;
+        true
+    }
+    fn release(&self) {
+        let mut g = self.n.lock().unwrap();
+        *g = g.saturating_sub(1);
+    }
+}
+
+/// Read one LF-terminated line with a hard length cap (BufRead::read_line
+/// is unbounded). Returns the line incl. terminator; Err past the cap.
+fn read_line_limited(r: &mut impl BufRead, max: usize) -> Result<String, String> {
+    let mut buf: Vec<u8> = Vec::new();
+    loop {
+        let avail = r.fill_buf().map_err(|e| e.to_string())?;
+        if avail.is_empty() { break; }
+        match avail.iter().position(|&b| b == b'\n') {
+            Some(pos) => {
+                buf.extend_from_slice(&avail[..=pos]);
+                r.consume(pos + 1);
+                break;
+            }
+            None => {
+                buf.extend_from_slice(avail);
+                let n = avail.len();
+                r.consume(n);
+            }
+        }
+        if buf.len() > max { return Err("header line too long".into()); }
+    }
+    if buf.len() > max { return Err("header line too long".into()); }
+    Ok(String::from_utf8_lossy(&buf).into_owned())
+}
+
 pub fn run(model_paths: &[std::path::PathBuf], port: u16, kv_cap: usize, cuda: bool) -> Result<(), String> {
     if model_paths.is_empty() { return Err("no model paths given".into()); }
     // Intentional process-lifetime leaks: connection threads borrow the
@@ -1029,36 +1084,75 @@ pub fn run(model_paths: &[std::path::PathBuf], port: u16, kv_cap: usize, cuda: b
     let info = Arc::new(ServerInfo { model_names });
     let listener = TcpListener::bind(("127.0.0.1", port)).map_err(|e| e.to_string())?;
     eprintln!("squeeze serving [{}] on http://127.0.0.1:{port} (ctx {kv_cap})", info.model_names.join(", "));
+    let slots = Arc::new(ConnSlots { n: Mutex::new(0) });
     for stream in listener.incoming() {
         let mut stream = match stream { Ok(s) => s, Err(_) => continue };
+        if !slots.try_acquire() {
+            let _ = err_response(&mut stream, 503, "too many concurrent connections");
+            continue;
+        }
         let shared = shared.clone();
         let info = info.clone();
+        let slots = slots.clone();
         std::thread::spawn(move || {
             if let Err(e) = handle_conn(&shared, &info, &mut stream) {
                 eprintln!("connection error: {e}");
             }
+            slots.release();
         });
     }
     Ok(())
 }
 
 fn handle_conn(shared: &Mutex<Registry>, info: &ServerInfo, stream: &mut std::net::TcpStream) -> Result<(), String> {
+    // Slow-loris guard: a stalled client times out instead of holding a
+    // connection thread (and the generation mutex once queued) forever.
+    let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(READ_TIMEOUT_SECS)));
+    let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(WRITE_TIMEOUT_SECS)));
     let mut reader = BufReader::new(stream.try_clone().map_err(|e| e.to_string())?);
-    let mut first = String::new();
-    if reader.read_line(&mut first).map_err(|e| e.to_string())? == 0 { return Ok(()); }
+    let first = match read_line_limited(&mut reader, MAX_HEADER_LINE) {
+        Ok(l) => l,
+        Err(e) => { let _ = err_response(stream, 431, &e); return Ok(()); }
+    };
+    if first.is_empty() { return Ok(()); }
     let mut parts = first.split_whitespace();
     let method = parts.next().unwrap_or("").to_string();
     let path = parts.next().unwrap_or("").to_string();
-    let mut content_len: usize = 0;
-    loop {
-        let mut line = String::new();
-        let n = reader.read_line(&mut line).map_err(|e| e.to_string())?;
-        if n == 0 || line == "\r\n" || line == "\n" { break; }
+    let mut content_len: Option<usize> = None;
+    for hi in 0..MAX_HEADERS {
+        let line = match read_line_limited(&mut reader, MAX_HEADER_LINE) {
+            Ok(l) => l,
+            Err(e) => { let _ = err_response(stream, 431, &e); return Ok(()); }
+        };
+        if line.is_empty() || line == "\r\n" || line == "\n" { break; }
         if let Some((k, v)) = line.split_once(':') {
             if k.trim().eq_ignore_ascii_case("content-length") {
-                content_len = v.trim().parse().unwrap_or(0);
+                let parsed: usize = match v.trim().parse() {
+                    Ok(n) => n,
+                    Err(_) => {
+                        let _ = err_response(stream, 400, "invalid Content-Length");
+                        return Ok(());
+                    }
+                };
+                if content_len.map(|prev| prev != parsed).unwrap_or(false) {
+                    let _ = err_response(stream, 400, "conflicting Content-Length headers");
+                    return Ok(());
+                }
+                content_len = Some(parsed);
             }
         }
+        if hi == MAX_HEADERS - 1 {
+            // Header block never terminated within the cap.
+            let _ = err_response(stream, 431, "too many headers");
+            return Ok(());
+        }
+    }
+    let content_len = content_len.unwrap_or(0);
+    if content_len > MAX_BODY_BYTES {
+        // Reject WITHOUT allocating or reading the claimed body: the
+        // size is client-supplied (audit H1).
+        let _ = err_response(stream, 413, "request body too large");
+        return Ok(());
     }
     let mut body_bytes = vec![0u8; content_len];
     if content_len > 0 { reader.read_exact(&mut body_bytes).map_err(|e| e.to_string())?; }
@@ -1074,7 +1168,10 @@ fn handle_conn(shared: &Mutex<Registry>, info: &ServerInfo, stream: &mut std::ne
             write_response(stream, 200, "application/json", &body)
         }
         ("POST", "/v1/chat/completions") => {
-            let body = json::parse(&body_text).map_err(|e| e.to_string())?;
+            let body = match json::parse(&body_text) {
+                Ok(b) => b,
+                Err(e) => return err_response(stream, 400, &e),
+            };
             let stream_flag = body.get("stream").and_then(|v| v.as_bool()).unwrap_or(false);
             let requested = body.get("model").and_then(|v| v.as_str()).map(|s| s.to_string());
             let mut reg = shared.lock().unwrap();
@@ -1087,7 +1184,10 @@ fn handle_conn(shared: &Mutex<Registry>, info: &ServerInfo, stream: &mut std::ne
             }
         }
         ("POST", "/v1/completions") => {
-            let body = json::parse(&body_text).map_err(|e| e.to_string())?;
+            let body = match json::parse(&body_text) {
+                Ok(b) => b,
+                Err(e) => return err_response(stream, 400, &e),
+            };
             let stream_flag = body.get("stream").and_then(|v| v.as_bool()).unwrap_or(false);
             let prompt = match body.get("prompt") {
                 Some(Json::Str(s)) => s.clone(),
@@ -1108,7 +1208,10 @@ fn handle_conn(shared: &Mutex<Registry>, info: &ServerInfo, stream: &mut std::ne
             }
         }
         ("POST", "/v1/embeddings") => {
-            let body = json::parse(&body_text).map_err(|e| e.to_string())?;
+            let body = match json::parse(&body_text) {
+                Ok(b) => b,
+                Err(e) => return err_response(stream, 400, &e),
+            };
             let requested = body.get("model").and_then(|v| v.as_str()).map(|s| s.to_string());
             let mut reg = shared.lock().unwrap();
             match reg.get_or_load(requested.as_deref()) {
@@ -1120,7 +1223,10 @@ fn handle_conn(shared: &Mutex<Registry>, info: &ServerInfo, stream: &mut std::ne
             }
         }
         ("POST", "/v1/rerank") | ("POST", "/v1/reranking") => {
-            let body = json::parse(&body_text).map_err(|e| e.to_string())?;
+            let body = match json::parse(&body_text) {
+                Ok(b) => b,
+                Err(e) => return err_response(stream, 400, &e),
+            };
             let requested = body.get("model").and_then(|v| v.as_str()).map(|s| s.to_string());
             let mut reg = shared.lock().unwrap();
             match reg.get_or_load(requested.as_deref()) {

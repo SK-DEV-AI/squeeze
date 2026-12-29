@@ -97,7 +97,9 @@ pub struct TensorInfo {
 
 impl TensorInfo {
     pub fn numel(&self) -> u64 {
-        self.dims[..self.n_dims as usize].iter().product()
+        // Saturating: a crafted dims product must not wrap into a small
+        // plausible-looking count (parse() rejects overflow outright).
+        self.dims[..self.n_dims as usize].iter().fold(1u64, |a, d| a.saturating_mul(*d))
     }
     pub fn type_name(&self) -> &'static str {
         type_name(self.ty).unwrap_or("?")
@@ -281,7 +283,15 @@ impl Model {
             let ty = cur.u32()?;
             let val = skip_value(&mut cur, ty, v3, 0)?;
             if key == "general.alignment" {
-                if let Some(a) = val.as_u64() { alignment = a as u32; }
+                if let Some(a) = val.as_u64() {
+                    // Reject before the u32 cast: values that only look
+                    // like a sane alignment after truncation (e.g.
+                    // 2^32+32) must not slip through (oss-sec GGUF class).
+                    if a == 0 || a > u32::MAX as u64 || !a.is_power_of_two() {
+                        return Err(Error::Misaligned);
+                    }
+                    alignment = a as u32;
+                }
             }
             meta.push((key, val));
         }
@@ -307,7 +317,8 @@ impl Model {
         for t in &mut tensors {
             if t.offset % align != 0 { return Err(Error::Misaligned); }
             let (per_block, block_bytes, _) = type_block(t.ty).ok_or(Error::BadTensorType(t.ty))?;
-            let total: u64 = t.dims[..t.n_dims as usize].iter().product();
+            let total: u64 = t.dims[..t.n_dims as usize].iter()
+                .try_fold(1u64, |a, d| a.checked_mul(*d)).ok_or(Error::Overflow("tensor dims"))?;
             let rows = total.checked_div(per_block as u64).ok_or(Error::Overflow("tensor rows"))?;
             if t.n_dims > 0 && total % per_block as u64 != 0 { return Err(Error::Overflow("tensor not block-divisible")); }
             t.size_bytes = rows.checked_mul(block_bytes as u64).ok_or(Error::Overflow("tensor bytes"))?;
@@ -349,6 +360,13 @@ impl Model {
             _ => return None,
         };
         if elem != MT_I32 { return None; }
+        // Validate against the parsed byte range BEFORE allocating: len
+        // comes from file metadata and must never size an allocation on
+        // its own (panic=abort profile turns capacity overflow into a
+        // process kill). Well-formed arrays satisfy len*4 == range len.
+        if len.checked_mul(4).map(|need| need > (range.end - range.start) as u64).unwrap_or(true) {
+            return None;
+        }
         let mut out = Vec::with_capacity(len as usize);
         for i in 0..len as usize {
             let s = range.start + i * 4;
@@ -364,6 +382,9 @@ impl Model {
             _ => return None,
         };
         if elem != MT_F32 { return None; }
+        if len.checked_mul(4).map(|need| need > (range.end - range.start) as u64).unwrap_or(true) {
+            return None;
+        }
         let mut out = Vec::with_capacity(len as usize);
         for i in 0..len as usize {
             let s = range.start + i * 4;
@@ -382,7 +403,10 @@ impl Model {
         if elem != MT_STR { return None; }
         let v3 = self.version == 3;
         let mut cur = Cursor { b: &self.map, pos: range.start };
-        let mut out = Vec::with_capacity(len as usize);
+        // Each string costs at least its 4/8-byte length prefix inside
+        // `range`; cap the reservation by what the bytes can hold.
+        let cap = (len as usize).min((range.end - range.start) / 4 + 1);
+        let mut out = Vec::with_capacity(cap);
         for _ in 0..len {
             let r = cur.string(v3).ok()?;
             out.push(&self.map[r]);
@@ -391,12 +415,92 @@ impl Model {
         Some(out)
     }
 
-    pub fn total_tensor_bytes(&self) -> u64 { self.tensors.iter().map(|t| t.size_bytes).sum() }
+    pub fn total_tensor_bytes(&self) -> u64 {
+        self.tensors.iter().fold(0u64, |a, t| a.saturating_add(t.size_bytes))
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn w_str3(v: &mut Vec<u8>, s: &str) {
+        v.extend_from_slice(&(s.len() as u64).to_le_bytes());
+        v.extend_from_slice(s.as_bytes());
+    }
+    /// Minimal GGUF v3: optional general.alignment (U64), one f32 tensor
+    /// "x.weight" with `dims`, zero payload after alignment padding.
+    fn craft_gguf(alignment: Option<u64>, dims: &[u64]) -> Vec<u8> {
+        let mut v = Vec::new();
+        v.extend_from_slice(b"GGUF");
+        v.extend_from_slice(&3u32.to_le_bytes()); // version 3
+        v.extend_from_slice(&1u64.to_le_bytes()); // tensor_count
+        let n_kv: u64 = if alignment.is_some() { 1 } else { 0 };
+        v.extend_from_slice(&n_kv.to_le_bytes());
+        if let Some(a) = alignment {
+            w_str3(&mut v, "general.alignment");
+            v.extend_from_slice(&10u32.to_le_bytes()); // MT_U64
+            v.extend_from_slice(&a.to_le_bytes());
+        }
+        w_str3(&mut v, "x.weight");
+        v.extend_from_slice(&(dims.len() as u32).to_le_bytes());
+        for d in dims { v.extend_from_slice(&d.to_le_bytes()); }
+        v.extend_from_slice(&0u32.to_le_bytes()); // ty f32
+        v.extend_from_slice(&0u64.to_le_bytes()); // offset
+        while v.len() % 32 != 0 { v.push(0); }
+        v.resize(v.len() + 64, 0); // payload slack
+        v
+    }
+
+    fn open_crafted(tag: &str, bytes: &[u8]) -> Result<Model> {
+        let path = std::env::temp_dir().join(format!("squeeze-gguf-{tag}-{}.gguf", std::process::id()));
+        std::fs::write(&path, bytes).unwrap();
+        let r = Model::open(&path);
+        let _ = std::fs::remove_file(&path);
+        r
+    }
+
+    #[test]
+    fn crafted_dims_overflow_is_error() {
+        // 2^33 x 2^33 f32: product overflows u64; must Err, never wrap
+        // into a plausible small size (release wrap then slice panic).
+        let bytes = craft_gguf(Some(32), &[1u64 << 33, 1u64 << 33]);
+        assert!(open_crafted("dims-overflow", &bytes).is_err());
+    }
+
+    #[test]
+    fn crafted_alignment_truncation_is_error() {
+        // 2^32+32 truncates to 32 as u32 — must be rejected pre-cast.
+        let bytes = craft_gguf(Some(0x1_0000_0020), &[4]);
+        assert!(open_crafted("align-trunc", &bytes).is_err());
+        // Non-power-of-two and zero are also loud errors.
+        assert!(open_crafted("align-24", &craft_gguf(Some(24), &[4])).is_err());
+        assert!(open_crafted("align-0", &craft_gguf(Some(0), &[4])).is_err());
+    }
+
+    #[test]
+    fn crafted_absurd_array_len_is_error() {
+        // Metadata array claiming 2^40 i32 elements with no payload:
+        // parse must Err (truncated) without allocating for `len`.
+        let mut v = Vec::new();
+        v.extend_from_slice(b"GGUF");
+        v.extend_from_slice(&3u32.to_le_bytes());
+        v.extend_from_slice(&0u64.to_le_bytes()); // tensor_count
+        v.extend_from_slice(&1u64.to_le_bytes()); // kv_count
+        w_str3(&mut v, "k");
+        v.extend_from_slice(&9u32.to_le_bytes()); // MT_ARRAY
+        v.extend_from_slice(&5u32.to_le_bytes()); // elem I32
+        v.extend_from_slice(&(1u64 << 40).to_le_bytes());
+        assert!(open_crafted("array-huge", &v).is_err());
+    }
+
+    #[test]
+    fn crafted_valid_minimal_parses() {
+        let bytes = craft_gguf(Some(32), &[4]);
+        let m = open_crafted("valid", &bytes).expect("valid minimal GGUF must parse");
+        assert_eq!(m.tensors().len(), 1);
+        assert_eq!(m.tensor_bytes(&m.tensors()[0]).len(), 16);
+    }
     #[test]
     fn block_table_spot_checks() {
         assert_eq!(type_block(0), Some((1, 4, "f32")));

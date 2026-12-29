@@ -36,17 +36,21 @@ struct P<'a> { b: &'a [u8], pos: usize }
 impl<'a> P<'a> {
     fn ws(&mut self) { while self.pos < self.b.len() && matches!(self.b[self.pos], b' ' | b'\t' | b'\n' | b'\r') { self.pos += 1; } }
     fn peek(&mut self) -> Option<u8> { self.ws(); self.b.get(self.pos).copied() }
-    fn value(&mut self) -> Result<Json, String> {
+    fn value(&mut self, depth: u32) -> Result<Json, String> {
+        // Depth cap: server bodies and converter headers are untrusted;
+        // unbounded recursion here is a stack-overflow abort (panic=abort
+        // profile), not a recoverable error. Legit payloads nest shallowly.
+        if depth > MAX_DEPTH { return Err("json nesting too deep".into()); }
         match self.peek().ok_or("eof")? {
             b'{' => {
                 self.pos += 1;
                 let mut obj = Vec::new();
                 if self.peek() == Some(b'}') { self.pos += 1; return Ok(Json::Obj(obj)); }
                 loop {
-                    let key = match self.value()? { Json::Str(s) => s, _ => return Err("obj key not string".into()) };
+                    let key = match self.value(depth + 1)? { Json::Str(s) => s, _ => return Err("obj key not string".into()) };
                     if self.peek() != Some(b':') { return Err("expected :".into()); }
                     self.pos += 1;
-                    let v = self.value()?;
+                    let v = self.value(depth + 1)?;
                     obj.push((key, v));
                     match self.peek() {
                         Some(b',') => { self.pos += 1; }
@@ -61,7 +65,7 @@ impl<'a> P<'a> {
                 let mut arr = Vec::new();
                 if self.peek() == Some(b']') { self.pos += 1; return Ok(Json::Arr(arr)); }
                 loop {
-                    arr.push(self.value()?);
+                    arr.push(self.value(depth + 1)?);
                     match self.peek() {
                         Some(b',') => { self.pos += 1; }
                         Some(b']') => { self.pos += 1; break; }
@@ -143,9 +147,11 @@ fn utf8_len(b: u8) -> usize {
     if b < 0x80 { 1 } else if b >> 5 == 0b110 { 2 } else if b >> 4 == 0b1110 { 3 } else { 4 }
 }
 
+pub const MAX_DEPTH: u32 = 128;
+
 pub fn parse(text: &str) -> Result<Json, String> {
     let mut p = P { b: text.as_bytes(), pos: 0 };
-    let v = p.value()?;
+    let v = p.value(0)?;
     p.ws();
     if p.pos != p.b.len() { return Err("trailing characters".into()); }
     Ok(v)
@@ -195,6 +201,19 @@ mod tests {
         assert_eq!(v.get("temperature").unwrap().as_f64(), Some(0.7));
         assert_eq!(v.get("stream").unwrap().as_bool(), Some(true));
         let _ = stringify(&v);
+    }
+    #[test]
+    fn depth_cap_rejects_deep_nesting() {
+        // 10k-deep nesting must Err cleanly, never overflow the stack
+        // (panic=abort profile: a crash here would kill the server).
+        let deep = "[".repeat(10_000) + &"]".repeat(10_000);
+        assert!(parse(&deep).is_err());
+        let deep_obj = "{\"a\":".repeat(500) + "1" + &"}".repeat(500);
+        assert!(parse(&deep_obj).is_err());
+        // Legit shallow nesting (chat bodies nest ~5) still parses.
+        let ok = "[".repeat(64) + &"]".repeat(64);
+        assert!(parse(&ok).is_ok());
+        assert!(parse(r#"{"messages":[{"role":"user","content":[{"type":"text","text":"hi"}]}]}"#).is_ok());
     }
     #[test]
     fn unicode_escape() {
