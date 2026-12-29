@@ -3,8 +3,10 @@
 //! one host sync per token (logits dtoh) — same stream discipline as CUDA
 //! gemma3. Per-layer-type head dims (SWA 256 / full 512) and shared-KV
 //! layers (slots only for KV-owning layers) follow config.rs resolution.
-//! hd=512 full layers use the direct attn kernels (generic hd loops);
-//! FA2/staged/split templates exist only for hd<=256 and serve SWA layers.
+//! hd=512 full layers: FA2 prefill (attn_fa2_*_q8_512, 64-row tiles) and
+//! split-KV decode (attn_split_kernel_q8_512) since the 2026-12-28
+//! follow-ups; direct generic kernels remain the fallback/non-graph path.
+//! hd<=256 SWA layers use the existing FA2/split templates.
 
 use crate::arch::cuda_common::{bf16act_enabled, CudaCommon, GraphHandle, Res, BLOCK};
 use crate::config::{ArchConfig, Gemma4Globals, Gemma4LayerTensors};
@@ -48,6 +50,7 @@ pub struct CudaGemma4 {
     graph: GraphHandle,
     graph_stage: u8,
     graphs_enabled: bool,
+    has_hd512: bool,
 }
 
 impl CudaGemma4 {
@@ -66,8 +69,8 @@ impl CudaGemma4 {
         let fns = crate::arch::cuda_common::load_fns(&module, &[
             "gemv_kernel", "copy_dequant_kernel", "rmsnorm_kernel", "add_bias_kernel",
             "add_inplace_kernel", "silu_mul_kernel", "gelu_mul_kernel", "gelu_kernel", "mul_kernel", "mul_gather_kernel", "vnorm_kernel", "mul_scalar_kernel", "copy_f32_kernel", "rope_kernel",
-            "attn_kernel_q8", "attn_kernel_q8g", "attn_kernel_q8g_graph", "attn_batched_kernel_q8", "attn_batched_kernel_q8g", "attn_fa2_kernel_q8_128", "attn_fa2_kernel_q8_256", "attn_split_kernel_q8_128", "attn_split_kernel_q8_256", "attn_split_combine_kernel", "attn_kernel_q8s128", "quantize_q8_batched_kernel", "quantize_q8_kernel", "gemv_int8_kernel", "gemv_q6k_int8_kernel",
-            "rmsnorm_batched_kernel", "rmsnorm_batched_bf16_kernel", "gelu_mul_bf16_kernel", "attn_fa2_bf16_kernel_q8_128", "attn_fa2_bf16_kernel_q8_256", "f32_to_bf16_kernel", "gemm_mma_bf16x_64x128", "gemm_tiled_kernel", "gemm_mma_kernel", "gemm_mma_128x64", "gemm_mma_64x128", "gemm_mma_128x128", "add_bias_batched_kernel", "qknorm_kernel", "gemv_q4k_int8_kernel",
+            "attn_kernel_q8", "attn_kernel_q8g", "attn_kernel_q8g_graph", "attn_batched_kernel_q8", "attn_batched_kernel_q8g", "attn_fa2_kernel_q8_128", "attn_fa2_kernel_q8_256", "attn_split_kernel_q8_128", "attn_split_kernel_q8_256", "attn_split_combine_kernel", "attn_kernel_q8s128", "quantize_q8_batched_kernel", "quantize_q8_kernel", "gemv_int8_kernel", "gemv_q6k_int8_kernel", "attn_split_kernel_q8_512", "attn_split_combine512_kernel",
+            "rmsnorm_batched_kernel", "rmsnorm_batched_bf16_kernel", "gelu_mul_bf16_kernel", "attn_fa2_bf16_kernel_q8_128", "attn_fa2_bf16_kernel_q8_256", "f32_to_bf16_kernel", "gemm_mma_bf16x_64x128", "gemm_tiled_kernel", "gemm_mma_kernel", "gemm_mma_128x64", "gemm_mma_64x128", "gemm_mma_128x128", "add_bias_batched_kernel", "qknorm_kernel", "gemv_q4k_int8_kernel", "attn_fa2_kernel_q8_512", "attn_fa2_bf16_kernel_q8_512",
             "rope_batched_kernel", "copy_rows_dequant_kernel",
             "q35_rope_partial_kernel", "q35_rope_partial_batched_kernel", "q35_rope_partial_kernel_graph",
             "copy_dequant_token_graph_kernel", "rope_kernel_graph",
@@ -90,6 +93,7 @@ impl CudaGemma4 {
         let heads = cfg.head_count as usize;
         let kv_heads = cfg.head_count_kv as usize;
         let max_hd = (0..nl).map(|li| cfg.head_dim_for(li) as usize).max().unwrap_or(0);
+        let has_hd512 = (0..nl).any(|li| cfg.head_dim_for(li) == 512);
         let ff_max = (0..nl).map(|li| cfg.ff_for(li) as usize).max().unwrap_or(0);
         let hd_swa = (0..nl).find(|&li| cfg.is_swa(li)).map(|li| cfg.head_dim_for(li) as usize).unwrap_or(0);
         let (freqs_swa_dev, attn_swa) = match cfg.rope_freq_base_swa {
@@ -157,13 +161,14 @@ impl CudaGemma4 {
             gate: alloc(ff_max)?, up: alloc(ff_max)?, mid: alloc(ff_max)?,
             ple_all: alloc(nl * ple_dim)?, ple_raw: alloc(nl * ple_dim)?, ple_gate: alloc(ple_dim)?,
             logits: alloc(vocab)?,
-            part_acc: alloc(heads * 16 * 256)?,
+            part_acc: alloc(heads * 16 * max_hd)?,
             part_m: alloc(heads * 16)?,
             part_l: alloc(heads * 16)?,
             dev_state: stream.alloc_zeros::<i32>(2).map_err(|e| e.to_string())?,
             graph: GraphHandle(None),
             graph_stage: 0,
             graphs_enabled: crate::arch::cuda_common::graphs_enabled_from_env(),
+            has_hd512,
         })
     }
 
@@ -196,7 +201,12 @@ impl CudaGemma4 {
 
     pub fn forward_token(&mut self, token_id: u32, pos: usize) -> Res<Vec<f32>> {
         if pos >= self.kv_cap { return Err("kv cap exceeded".into()); }
-        if self.graphs_enabled {
+        // Split-KV bypasses graphs above the threshold (mirrors CudaQwen2):
+        // the captured graph bakes the direct kernels, so replay would
+        // never reach the split path.
+        let split_active = pos >= 4096 && self.has_hd512
+            && std::env::var_os("SQUEEZE_NO_SPLITKV").is_none();
+        if self.graphs_enabled && !split_active {
             if self.graph.0.is_some() {
                 // Replay: update device token/pos, launch; logits dtoh +
                 // final softcap stay outside the graph (one sync per token).
@@ -420,7 +430,7 @@ impl CudaGemma4 {
                 let softcap0 = 0.0f32;
                 let slot = &self.slots[slot_idx];
                 let swin = self.cfg.layer_window(li).map(|w| w as i32).unwrap_or(0);
-                let use_split = !graph_mode && pos >= 4096 && hd == 256
+                let use_split = !graph_mode && pos >= 4096 && (hd == 256 || hd == 512)
                     && std::env::var_os("SQUEEZE_NO_SPLITKV").is_none();
                 if use_split {
                     let start0 = match self.cfg.layer_window(li) {
@@ -429,12 +439,13 @@ impl CudaGemma4 {
                     } as i32;
                     let visible = pos as i32 - start0 + 1;
                     let splits = ((visible + 1023) / 1024).clamp(1, 16);
-                    let pn = "attn_split_kernel_q8_256";
+                    let pn = if hd == 512 { "attn_split_kernel_q8_512" } else { "attn_split_kernel_q8_256" };
+                    let cn = if hd == 512 { "attn_split_combine512_kernel" } else { "attn_split_combine_kernel" };
                     let (pos_i2, splits_i) = (pos as i32, splits);
                     crate::launch!(self.common, pn, (heads as u32 * splits as u32, 1, 1), 128, 0,
                             [&self.q, &slot.codes_k, &slot.scales_k, &slot.codes_v, &slot.scales_v, &mut self.part_acc, &mut self.part_m, &mut self.part_l,
                              &pos_i2, &start0, &splits_i, &hd_i, &group, &kvd_i, &scale, &swin, &softcap0]);
-                    crate::launch!(self.common, "attn_split_combine_kernel", (heads as u32, 1, 1), 128, 0,
+                    crate::launch!(self.common, cn, (heads as u32, 1, 1), 128, 0,
                             [&self.part_acc, &self.part_m, &self.part_l, &mut self.attn, &hd_i, &splits_i]);
                 } else if graph_mode {
                     let pos_view = self.dev_state.slice(1..2);
@@ -694,17 +705,22 @@ impl CudaGemma4 {
                 let scale = 1.0f32;
                 let softcap0 = 0.0f32;
                 let swin = cfg.layer_window(li).map(|w| w as i32).unwrap_or(0);
-                let fa2_ok = hd == 256 && std::env::var_os("SQUEEZE_NO_FA2").is_none();
+                let fa2_ok = (hd == 256 || hd == 512) && std::env::var_os("SQUEEZE_NO_FA2").is_none();
                 let fa2_bf16 = bf16act && fa2_ok;
                 if fa2_ok {
                     let t_i = t_count as i32;
                     let grid_y = ((t_count as u32) + 15) / 16;
                     let qd_i = q_dim as i32;
+                    let (fa2_name, fa2b_name) = if hd == 512 {
+                        ("attn_fa2_kernel_q8_512", "attn_fa2_bf16_kernel_q8_512")
+                    } else {
+                        ("attn_fa2_kernel_q8_256", "attn_fa2_bf16_kernel_q8_256")
+                    };
                     if fa2_bf16 {
-                        crate::launch!(self.common, "attn_fa2_bf16_kernel_q8_256", (heads as u32, grid_y, 1), 128, 0,
+                        crate::launch!(self.common, fa2b_name, (heads as u32, grid_y, 1), 128, 0,
                                 [&qbuf, &slot.codes_k, &slot.scales_k, &slot.codes_v, &slot.scales_v, &mut abf16, &pos_i, &t_i, &group, &kvd_i, &scale, &softcap0, &swin, &qd_i]);
                     } else {
-                        crate::launch!(self.common, "attn_fa2_kernel_q8_256", (heads as u32, grid_y, 1), 128, 0,
+                        crate::launch!(self.common, fa2_name, (heads as u32, grid_y, 1), 128, 0,
                                 [&qbuf, &slot.codes_k, &slot.scales_k, &slot.codes_v, &slot.scales_v, &mut abuf, &pos_i, &t_i, &group, &kvd_i, &scale, &softcap0, &swin, &qd_i]);
                     }
                 } else {
@@ -714,7 +730,7 @@ impl CudaGemma4 {
                             [&qbuf, &slot.codes_k, &slot.scales_k, &slot.codes_v, &slot.scales_v, &mut abuf, &pos_i, &hd_i, &group, &kvd_i, &cap_i, &scale, &qd_i, &swin, &softcap0]);
                 }
             }
-            if bf16act && hd == 256 && std::env::var_os("SQUEEZE_NO_FA2").is_none() {
+            if bf16act && (hd == 256 || hd == 512) && std::env::var_os("SQUEEZE_NO_FA2").is_none() {
                 self.common.gemm_batched_bf16(l.attn_out, &abf16, &hbuf, embd, q_dim, t_count)?;
             } else {
                 self.common.gemm_batched(l.attn_out, &abuf, &hbuf, embd, q_dim, t_count)?;
@@ -883,4 +899,5 @@ mod tests {
             lc[ac as usize], lg[ac as usize]);
         assert_eq!(ac, ag, "prompt argmax cpu {ac} gpu {ag}");
     }
+
 }

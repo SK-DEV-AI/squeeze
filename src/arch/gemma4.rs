@@ -25,13 +25,15 @@
 //!   post-normed, residual-added. Then optional layer_output_scale.
 //! - FFN: GeGLU (erf GELU, ggml parity like gemma.rs), per-layer FFN
 //!   widths (shared-KV tail is double-wide).
-//! - Prompt path is token-by-token for now (correctness first; batched
-//!   prefill is a perf follow-up — decode-step equations are shared).
+//! - Prompt path is batched layer-major like arch::gemma (matmat GEMM),
+//!   restricted to ops whose batched math is bitwise-identical to the
+//!   token loop (see do_matmat_or_rows); everything else falls back to
+//!   per-token matvec rows inside the batched structure.
 
 use crate::config::{ArchConfig, Gemma4Globals, Gemma4LayerTensors};
 use crate::gguf::Model;
 use crate::quant;
-use super::qwen2::{do_add_bias, do_matvec, do_rmsnorm, kv_accum, kv_dot, qk_norm_inplace, softmax};
+use super::qwen2::{do_add_bias, do_matmat, do_matvec, do_rmsnorm, kv_accum, kv_dot, qk_norm_inplace, softmax};
 
 type Res<T> = Result<T, String>;
 
@@ -45,6 +47,100 @@ fn erf_approx(x: f32) -> f32 {
 }
 fn gelu_erf(x: f32) -> f32 {
     0.5 * x * (1.0 + erf_approx(x * std::f32::consts::FRAC_1_SQRT_2))
+}
+
+/// Batched GEMM when its arithmetic is bitwise-identical to per-token
+/// matvec, else per-token matvec rows (token-loop-identical by construction).
+/// The integer-tile matmat paths for Q8_0/Q5_0/Q4_0 (cols <= 8192) quantise
+/// activations per token exactly like matvec_scalar's fast path and use the
+/// same per-block accumulation order -> identical bits. The generic
+/// dequant-FMA paths (BF16/F32 weights, cols > 8192) reassociate
+/// (AVX dot vs sequential chunk accumulation), so those stay row-wise.
+/// (On a scalar-ISA build both generic paths differ anyway; this engine
+/// targets the AVX2/VNNI box — see CODEMAP charter.)
+fn do_matmat_or_rows(m: &Model, ti: usize, x: &[f32], t_count: usize, dst: &mut [f32], ws: &mut quant::Workspace) -> Res<()> {
+    let t = &m.tensors()[ti];
+    let cols = t.dims[0] as usize;
+    let rows = if t.n_dims > 1 { t.dims[1] as usize } else { 1 };
+    if matches!(t.ty, 8 | 6 | 2) && cols % 32 == 0 && cols <= 8192 {
+        do_matmat(m, ti, x, t_count, dst, ws)
+    } else if (t.ty == 2 && cols % 32 == 0) || t.ty == 30 {
+        // Dequantize-once kernel for the two generic-path shapes gemma4
+        // files actually carry (Q4_0 cols>8192 tail ffn_down, BF16 PLE
+        // proj): same values and same global sequential accumulation
+        // order as matvec_scalar's generic path -> bitwise identical,
+        // but each weight row is dequantized once for all tokens.
+        // Other fallback types keep literal per-token matvec.
+        matmat_seq_rows(m, ti, x, t_count, dst)
+    } else {
+        for tok in 0..t_count {
+            do_matvec(m, ti, &x[tok * cols..(tok + 1) * cols],
+                      &mut dst[tok * rows..(tok + 1) * rows], ws)?;
+        }
+        Ok(())
+    }
+}
+
+/// Bitwise-identical batched GEMM for generic-path tensors (Q4_0 with
+/// cols>8192, BF16): dequantize each weight row once, then per token
+/// accumulate in the matvec_scalar generic order (strictly sequential
+/// over columns — any reassociation would change bits). Parallel over
+/// output rows only; each output element's order is unchanged.
+fn matmat_seq_rows(m: &Model, ti: usize, x: &[f32], t_count: usize, dst: &mut [f32]) -> Res<()> {
+    let t = &m.tensors()[ti];
+    let cols = t.dims[0] as usize;
+    let rows = if t.n_dims > 1 { t.dims[1] as usize } else { 1 };
+    let (per, bb, _) = crate::gguf::type_block(t.ty).ok_or_else(|| format!("matmat_seq_rows {}: bad type", t.name))?;
+    let row_bytes = cols / per as usize * bb as usize;
+    let weight = m.tensor_bytes(t);
+    let work = (rows as u64) * (cols as u64) * (t_count as u64);
+    let nthreads = crate::pool::prefill_threads().max(1).min(rows.max(1));
+    if nthreads <= 1 || work < (1 << 20) {
+        let mut buf = Vec::new();
+        return run_range_on(weight, t.ty, &t.name, cols, row_bytes, x, t_count, rows, 0, rows, dst, &mut buf);
+    }
+    // Scoped threads over disjoint row ranges; dst written via raw pointer
+    // (each thread touches only its own rows, mirroring pool Job::MatMat).
+    let dst_ptr = dst.as_mut_ptr() as usize;
+    let per_rows = rows.div_ceil(nthreads);
+    let mut result: Res<()> = Ok(());
+    std::thread::scope(|scope| {
+        let mut handles = Vec::new();
+        let mut r0 = 0usize;
+        while r0 < rows {
+            let r1 = (r0 + per_rows).min(rows);
+            handles.push(scope.spawn(move || {
+                let mut buf = Vec::new();
+                // SAFETY of dst: this thread writes dst[tok*rows + r] only
+                // for r in [r0, r1); ranges are disjoint across threads.
+                let dst_slice = unsafe { std::slice::from_raw_parts_mut(dst_ptr as *mut f32, t_count * rows) };
+                run_range_on(weight, t.ty, &t.name, cols, row_bytes, x, t_count, rows, r0, r1, dst_slice, &mut buf)
+            }));
+            r0 = r1;
+        }
+        for h in handles {
+            if let Ok(Err(e)) = h.join() { if result.is_ok() { result = Err(e); } }
+        }
+    });
+    result
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_range_on(weight: &[u8], ty: u32, name: &str, cols: usize, row_bytes: usize,
+                x: &[f32], t_count: usize, rows: usize, r0: usize, r1: usize,
+                dst: &mut [f32], buf: &mut Vec<f32>) -> Res<()> {
+    buf.resize(cols, 0.0);
+    for r in r0..r1 {
+        let row = &weight[r * row_bytes..(r + 1) * row_bytes];
+        quant::dequant_row(ty, row, buf).map_err(|e| format!("matmat_seq_rows {name}: {e}"))?;
+        for tok in 0..t_count {
+            let xs = &x[tok * cols..(tok + 1) * cols];
+            let mut acc = 0f32;
+            for j in 0..cols { acc += buf[j] * xs[j]; }
+            dst[tok * rows + r] = acc;
+        }
+    }
+    Ok(())
 }
 
 struct KvSlot {
@@ -394,15 +490,300 @@ impl<'m> Gemma4<'m> {
         Ok(&self.logits)
     }
 
+    /// Batched prefill (layer-major, like arch::gemma::forward_prompt_inner)
+    /// with token-loop-identical arithmetic per row. Shared-KV layers skip
+    /// K/V compute+store and attend over the source slot, whose rows for
+    /// every prompt position were written by the earlier source layer.
     fn forward_prompt_inner(&mut self, ids: &[u32], start_pos: usize, all_logits: bool) -> Res<Vec<f32>> {
-        let mut out: Vec<f32> = Vec::new();
-        for (i, &id) in ids.iter().enumerate() {
-            let logits = self.forward_token(id, start_pos + i)?.to_vec();
-            if all_logits { out.extend_from_slice(&logits); }
-            else if i + 1 == ids.len() { out = logits; }
-        }
         if ids.is_empty() { return Err("empty prompt".into()); }
-        Ok(out)
+        let t_count = ids.len();
+        if start_pos + t_count > self.kv_cap { return Err("kv cache capacity exceeded".into()); }
+        let cfg = &self.cfg;
+        let embd = cfg.embedding_length as usize;
+        let nl = cfg.block_count as usize;
+        let heads = cfg.head_count as usize;
+        let kv_heads = cfg.head_count_kv as usize;
+        let group = heads / kv_heads.max(1);
+        let eps = cfg.norm_rms_eps as f32;
+        let emb_scale = (embd as f32).sqrt();
+        let ple_dim = cfg.embd_per_layer as usize;
+        let max_hd = self.q.len() / heads.max(1);
+        let hd_swa = (0..nl).find(|&li| cfg.is_swa(li)).map(|li| cfg.head_dim_for(li) as usize).unwrap_or(max_hd);
+        let mut x = vec![0.0f32; t_count * embd];
+        let mut h = vec![0.0f32; t_count * embd];
+        let mut p = vec![0.0f32; t_count * embd];
+        // embedding rows
+        {
+            let t = &self.m.tensors()[self.tok_embd];
+            let (per, bb, _) = crate::gguf::type_block(t.ty).unwrap();
+            let rb = embd / per as usize * bb as usize;
+            let bytes = self.m.tensor_bytes(t);
+            for (idx, &id) in ids.iter().enumerate() {
+                if id as usize >= self.vocab { return Err("token id out of vocab".into()); }
+                let row = &bytes[id as usize * rb..(id as usize + 1) * rb];
+                quant::dequant_row(t.ty, row, &mut x[idx * embd..(idx + 1) * embd])
+                    .map_err(|e| e.to_string())?;
+                for v in x[idx * embd..(idx + 1) * embd].iter_mut() { *v *= emb_scale; }
+            }
+        }
+        // per-layer embedding inputs for every token (same per-token math
+        // as forward_token: proj matvec rows, raw rows, segment RMSNorm)
+        let mut ple_all = vec![0.0f32; t_count * nl * ple_dim];
+        if ple_dim > 0 {
+            let mut ple_raw = vec![0.0f32; t_count * nl * ple_dim];
+            do_matmat_or_rows(self.m, self.globals.per_layer_model_proj.unwrap(),
+                              &x, t_count, &mut ple_all, &mut self.ws)?;
+            let rt = &self.m.tensors()[self.globals.per_layer_tok_embd.unwrap()];
+            let (per, bb, _) = crate::gguf::type_block(rt.ty).unwrap();
+            let rb = nl * ple_dim / per as usize * bb as usize;
+            let bytes = self.m.tensor_bytes(rt);
+            for (idx, &id) in ids.iter().enumerate() {
+                let row = &bytes[id as usize * rb..(id as usize + 1) * rb];
+                quant::dequant_row(rt.ty, row, &mut ple_raw[idx * nl * ple_dim..(idx + 1) * nl * ple_dim])
+                    .map_err(|e| e.to_string())?;
+            }
+            let raw_scale = (ple_dim as f32).sqrt() / std::f32::consts::SQRT_2;
+            let proj_eps = eps * embd as f32;
+            for idx in 0..t_count {
+                for il in 0..nl {
+                    let base = idx * nl * ple_dim + il * ple_dim;
+                    let seg = &mut ple_all[base..base + ple_dim];
+                    let ms: f32 = seg.iter().map(|v| v * v).sum::<f32>() / ple_dim as f32;
+                    let inv = (ms + proj_eps).sqrt().recip();
+                    for j in 0..ple_dim {
+                        seg[j] = seg[j] * inv * self.ple_proj_norm_w[j]
+                            + ple_raw[base + j] * raw_scale;
+                    }
+                }
+            }
+        }
+        // rope tables for all positions
+        let mut cos_swa = vec![0.0f32; t_count * (hd_swa / 2)];
+        let mut sin_swa = vec![0.0f32; t_count * (hd_swa / 2)];
+        if cfg.rope_freq_base_swa.is_some() {
+            let (freqs_swa, attn_swa) = cfg.rope_freqs(cfg.rope_freq_base_swa.unwrap(), hd_swa);
+            for idx in 0..t_count {
+                let pos = start_pos + idx;
+                for i in 0..hd_swa / 2 {
+                    let ang = pos as f32 * freqs_swa[i];
+                    cos_swa[idx * (hd_swa / 2) + i] = ang.cos() * attn_swa;
+                    sin_swa[idx * (hd_swa / 2) + i] = ang.sin() * attn_swa;
+                }
+            }
+        }
+        let mut cos_full = vec![0.0f32; t_count * (self.rope_dim_full / 2)];
+        let mut sin_full = vec![0.0f32; t_count * (self.rope_dim_full / 2)];
+        for idx in 0..t_count {
+            let pos = start_pos + idx;
+            for i in 0..self.rope_dim_full / 2 {
+                let ang = pos as f32 * self.full_inv_freq[i];
+                cos_full[idx * (self.rope_dim_full / 2) + i] = ang.cos();
+                sin_full[idx * (self.rope_dim_full / 2) + i] = ang.sin();
+            }
+        }
+        let mut ple_gate_buf = vec![0.0f32; t_count * ple_dim];
+        for li in 0..nl {
+            let l = self.layers[li];
+            let hd = cfg.head_dim_for(li) as usize;
+            let q_dim = heads * hd;
+            let kv_dim = kv_heads * hd;
+            let ff = cfg.ff_for(li) as usize;
+            let is_swa = cfg.is_swa(li);
+            let rot_dim = if is_swa { hd } else { self.rope_dim_full };
+            for t in 0..t_count {
+                do_rmsnorm(self.m, l.attn_norm, eps, &x[t * embd..(t + 1) * embd],
+                           &mut h[t * embd..(t + 1) * embd], &mut self.norm_w)?;
+            }
+            let mut q = vec![0.0f32; t_count * q_dim];
+            let mut k: Vec<f32> = Vec::new();
+            let mut v: Vec<f32> = Vec::new();
+            do_matmat_or_rows(self.m, l.attn_q, &h, t_count, &mut q, &mut self.ws)?;
+            if cfg.has_kv(li) {
+                k = vec![0.0f32; t_count * kv_dim];
+                v = vec![0.0f32; t_count * kv_dim];
+                do_matmat_or_rows(self.m, l.attn_k.unwrap(), &h, t_count, &mut k, &mut self.ws)?;
+                do_matmat_or_rows(self.m, l.attn_v.unwrap(), &h, t_count, &mut v, &mut self.ws)?;
+            }
+            let qnw: Option<Vec<f32>> = match l.attn_q_norm {
+                Some(ti) => {
+                    let tref = &self.m.tensors()[ti];
+                    let mut w = vec![0.0f32; hd];
+                    quant::dequant_row(tref.ty, self.m.tensor_bytes(tref), &mut w).map_err(|e| e.to_string())?;
+                    Some(w)
+                }
+                None => None,
+            };
+            let knw: Option<Vec<f32>> = match l.attn_k_norm {
+                Some(ti) => {
+                    let tref = &self.m.tensors()[ti];
+                    let mut w = vec![0.0f32; hd];
+                    quant::dequant_row(tref.ty, self.m.tensor_bytes(tref), &mut w).map_err(|e| e.to_string())?;
+                    Some(w)
+                }
+                None => None,
+            };
+            let slot_idx = self.slot_of_layer[cfg.kv_source(li)].unwrap();
+            for t in 0..t_count {
+                let qb = t * q_dim;
+                if let Some(w) = &qnw {
+                    for hh in 0..heads { qk_norm_inplace(&mut q[qb + hh * hd..qb + (hh + 1) * hd], w, eps); }
+                }
+                let (cos_t, sin_t): (&[f32], &[f32]) = if is_swa {
+                    (&cos_swa[t * (hd_swa / 2)..(t + 1) * (hd_swa / 2)],
+                     &sin_swa[t * (hd_swa / 2)..(t + 1) * (hd_swa / 2)])
+                } else {
+                    (&cos_full[t * (self.rope_dim_full / 2)..(t + 1) * (self.rope_dim_full / 2)],
+                     &sin_full[t * (self.rope_dim_full / 2)..(t + 1) * (self.rope_dim_full / 2)])
+                };
+                for hh in 0..heads {
+                    Self::rope_rotate_head(&mut q[qb + hh * hd..qb + hh * hd + rot_dim], rot_dim, cos_t, sin_t);
+                }
+                if cfg.has_kv(li) {
+                    let kb = t * kv_dim;
+                    if let Some(w) = &knw {
+                        for hh in 0..kv_heads { qk_norm_inplace(&mut k[kb + hh * hd..kb + (hh + 1) * hd], w, eps); }
+                    }
+                    for hh in 0..kv_heads {
+                        Self::rope_rotate_head(&mut k[kb + hh * hd..kb + hh * hd + rot_dim], rot_dim, cos_t, sin_t);
+                    }
+                    // weightless V RMSNorm per head (identical scan as token loop)
+                    for hh in 0..kv_heads {
+                        let seg = &mut v[kb + hh * hd..kb + (hh + 1) * hd];
+                        let ms: f32 = seg.iter().map(|vv| vv * vv).sum::<f32>() / hd as f32;
+                        let inv = (ms + eps).sqrt().recip();
+                        for vv in seg.iter_mut() { *vv *= inv; }
+                    }
+                    let pos = start_pos + t;
+                    let kv_off = pos * kv_dim;
+                    let kv_soff = pos * (kv_dim / 32);
+                    let slot = &mut self.slots[slot_idx];
+                    for c in 0..kv_dim / 32 {
+                        slot.scales_k[kv_soff + c] = quant::quantize_q8_0_block(
+                            &k[kb + c * 32..kb + (c + 1) * 32],
+                            &mut slot.codes_k[kv_off + c * 32..kv_off + (c + 1) * 32]);
+                        slot.scales_v[kv_soff + c] = quant::quantize_q8_0_block(
+                            &v[kb + c * 32..kb + (c + 1) * 32],
+                            &mut slot.codes_v[kv_off + c * 32..kv_off + (c + 1) * 32]);
+                    }
+                }
+            }
+            // attention (own slot rows, or shared source slot rows)
+            let mut a = vec![0.0f32; t_count * q_dim];
+            {
+                let slot = &self.slots[slot_idx];
+                debug_assert_eq!(slot.kv_dim, kv_dim);
+                for t in 0..t_count {
+                    let pos = start_pos + t;
+                    let start = match cfg.layer_window(li) {
+                        Some(w) => (pos + 1).saturating_sub(w as usize),
+                        None => 0,
+                    };
+                    for head in 0..heads {
+                        let kvh = head / group;
+                        let qb = head * hd;
+                        for tt in start..=pos {
+                            let row = tt * kv_dim;
+                            let srow = tt * (kv_dim / 32);
+                            let s = kv_dot(&q[t * q_dim + qb..t * q_dim + qb + hd],
+                                           &slot.codes_k[row..row + kv_dim],
+                                           &slot.scales_k[srow..srow + kv_dim / 32], kvh * hd, hd);
+                            self.scores[tt] = s; // scale = 1.0 (gemma4)
+                        }
+                        softmax(&mut self.scores[start..=pos]);
+                        for tt in start..=pos {
+                            let pp = self.scores[tt];
+                            if pp == 0.0 { continue; }
+                            let row = tt * kv_dim;
+                            let srow = tt * (kv_dim / 32);
+                            let (dst, vc, vs) = (&mut a[t * q_dim + qb..t * q_dim + qb + hd],
+                                                  &slot.codes_v[row..row + kv_dim],
+                                                  &slot.scales_v[srow..srow + kv_dim / 32]);
+                            kv_accum(dst, pp, vc, vs, kvh * hd, hd);
+                        }
+                    }
+                }
+            }
+            do_matmat_or_rows(self.m, l.attn_out, &a, t_count, &mut h, &mut self.ws)?;
+            for t in 0..t_count {
+                do_rmsnorm(self.m, l.attn_post_norm, eps, &h[t * embd..(t + 1) * embd],
+                           &mut p[t * embd..(t + 1) * embd], &mut self.norm_w)?;
+            }
+            for i in 0..t_count * embd { x[i] += p[i]; }
+            // ---- ffn ----
+            for t in 0..t_count {
+                do_rmsnorm(self.m, l.ffn_norm, eps, &x[t * embd..(t + 1) * embd],
+                           &mut h[t * embd..(t + 1) * embd], &mut self.norm_w)?;
+            }
+            let mut g = vec![0.0f32; t_count * ff];
+            let mut u = vec![0.0f32; t_count * ff];
+            do_matmat_or_rows(self.m, l.ffn_gate, &h, t_count, &mut g, &mut self.ws)?;
+            do_matmat_or_rows(self.m, l.ffn_up, &h, t_count, &mut u, &mut self.ws)?;
+            for i in 0..t_count * ff {
+                g[i] = gelu_erf(g[i]) * u[i];
+            }
+            do_matmat_or_rows(self.m, l.ffn_down, &g, t_count, &mut h, &mut self.ws)?;
+            for t in 0..t_count {
+                do_rmsnorm(self.m, l.ffn_post_norm, eps, &h[t * embd..(t + 1) * embd],
+                           &mut p[t * embd..(t + 1) * embd], &mut self.norm_w)?;
+            }
+            for i in 0..t_count * embd { x[i] += p[i]; }
+            // ---- per-layer embedding residual ----
+            if ple_dim > 0 {
+                if let (Some(gti), Some(pti), Some(nti)) = (l.per_layer_inp_gate, l.per_layer_proj, l.per_layer_post_norm) {
+                    do_matmat_or_rows(self.m, gti, &x, t_count, &mut ple_gate_buf, &mut self.ws)?;
+                    for t in 0..t_count {
+                        let gb = t * ple_dim;
+                        let pb = t * nl * ple_dim + li * ple_dim;
+                        for j in 0..ple_dim {
+                            ple_gate_buf[gb + j] = gelu_erf(ple_gate_buf[gb + j]) * ple_all[pb + j];
+                        }
+                    }
+                    do_matmat_or_rows(self.m, pti, &ple_gate_buf, t_count, &mut h, &mut self.ws)?;
+                    for t in 0..t_count {
+                        do_rmsnorm(self.m, nti, eps, &h[t * embd..(t + 1) * embd],
+                                   &mut p[t * embd..(t + 1) * embd], &mut self.norm_w)?;
+                    }
+                    for i in 0..t_count * embd { x[i] += p[i]; }
+                }
+            }
+            let sc = self.out_scale[li];
+            if sc != 1.0 {
+                for v in x.iter_mut() { *v *= sc; }
+            }
+        }
+        if all_logits {
+            for t in 0..t_count {
+                do_rmsnorm(self.m, self.output_norm, eps, &x[t * embd..(t + 1) * embd],
+                           &mut h[t * embd..(t + 1) * embd], &mut self.norm_w)?;
+            }
+            let mut all = vec![0.0f32; t_count * self.vocab];
+            do_matmat_or_rows(self.m, self.output, &h, t_count, &mut all, &mut self.ws)?;
+            for t in 0..t_count {
+                do_add_bias(self.m, self.output_bias,
+                            &mut all[t * self.vocab..(t + 1) * self.vocab], &mut self.ws.scratch)?;
+            }
+            if let Some(sc) = cfg.final_logit_softcap {
+                if sc > 0.0 {
+                    let sc = sc as f32;
+                    for row in all.chunks_mut(self.vocab) {
+                        for l in row.iter_mut() { *l = sc * (*l / sc).tanh(); }
+                    }
+                }
+            }
+            return Ok(all);
+        }
+        let last = (t_count - 1) * embd;
+        do_rmsnorm(self.m, self.output_norm, eps, &x[last..last + embd], &mut self.h, &mut self.norm_w)?;
+        let mut logits = vec![0.0f32; self.vocab];
+        do_matvec(self.m, self.output, &self.h, &mut logits, &mut self.ws)?;
+        do_add_bias(self.m, self.output_bias, &mut logits, &mut self.ws.scratch)?;
+        if let Some(sc) = cfg.final_logit_softcap {
+            if sc > 0.0 {
+                let sc = sc as f32;
+                for l in logits.iter_mut() { *l = sc * (*l / sc).tanh(); }
+            }
+        }
+        Ok(logits)
     }
 
     pub fn forward_prompt(&mut self, ids: &[u32], start_pos: usize) -> Res<&[f32]> {
@@ -412,5 +793,75 @@ impl<'m> Gemma4<'m> {
 
     pub fn forward_prompt_all(&mut self, ids: &[u32], start_pos: usize) -> Res<Vec<f32>> {
         self.forward_prompt_inner(ids, start_pos, true)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Batched prompt vs token loop on the tiny f32 fixture: generic f32
+    /// matmat reassociates vs matvec, so bitwise equality is not expected
+    /// here — argmax must agree (same discipline as the GPU parity test).
+    #[test]
+    fn prompt_matches_token_loop_argmax_tiny() {
+        let path = "/home/sk/inference-research/test-fixtures/tiny-gemma4.gguf";
+        assert!(std::path::Path::new(path).exists(),
+            "tiny gemma4 fixture missing at {path} — regenerate: python3 /home/sk/inference-research/test-fixtures/mk_gemma4_tiny.py");
+        let m = crate::gguf::Model::open(std::path::Path::new(path)).unwrap();
+        let ids = [1u32, 266, 315, 268, 277, 42, 7, 123];
+        let cfg = crate::config::ArchConfig::from_model(&m).unwrap();
+        let mut batched = Gemma4::new(&m, cfg, 64).unwrap();
+        let lb = batched.forward_prompt(&ids, 0).unwrap().to_vec();
+        let cfg = crate::config::ArchConfig::from_model(&m).unwrap();
+        let mut tok = Gemma4::new(&m, cfg, 64).unwrap();
+        let mut lt = Vec::new();
+        for (i, &id) in ids.iter().enumerate() {
+            lt = tok.forward_token(id, i).unwrap().to_vec();
+        }
+        let maxdiff = lb.iter().zip(&lt).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        eprintln!("tiny prompt-vs-tokenloop argmax batched={} token={} maxdiff={maxdiff}",
+            crate::sample::argmax(&lb), crate::sample::argmax(&lt));
+        assert_eq!(crate::sample::argmax(&lb), crate::sample::argmax(&lt));
+    }
+
+    /// E2B real-file bar: batched prefill is byte-identical to the token
+    /// loop (maxdiff == 0.0) on the Q4_0 file, last-token and all-logits.
+    #[test]
+    #[ignore = "needs E2B model file: run with --ignored"]
+    fn prompt_byte_identical_to_token_loop_e2b() {
+        let path = "/home/sk/inference-research/models/gemma-4-E2B-it-Q4_0.gguf";
+        assert!(std::path::Path::new(path).exists(), "E2B file missing at {path}");
+        let m = crate::gguf::Model::open(std::path::Path::new(path)).unwrap();
+        // "<bos>The quick brown fox jumps over the lazy dog." x2 (tokenizer ids)
+        let ids: [u32; 21] = [2, 818, 3823, 8864, 37423, 38167, 1024, 506, 31770, 4799, 236761,
+                              669, 3823, 8864, 37423, 38167, 1024, 506, 31770, 4799, 236761];
+        let cfg = crate::config::ArchConfig::from_model(&m).unwrap();
+        let mut batched = Gemma4::new(&m, cfg, 64).unwrap();
+        let lb = batched.forward_prompt(&ids, 0).unwrap().to_vec();
+        let cfg = crate::config::ArchConfig::from_model(&m).unwrap();
+        let mut tok = Gemma4::new(&m, cfg, 64).unwrap();
+        let mut lt = Vec::new();
+        for (i, &id) in ids.iter().enumerate() {
+            lt = tok.forward_token(id, i).unwrap().to_vec();
+        }
+        let maxdiff = lb.iter().zip(&lt).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        eprintln!("E2B last-logits batched argmax={} token argmax={} maxdiff={maxdiff}",
+            crate::sample::argmax(&lb), crate::sample::argmax(&lt));
+        assert_eq!(crate::sample::argmax(&lb), crate::sample::argmax(&lt));
+        assert_eq!(maxdiff, 0.0, "batched prefill not byte-identical to token loop");
+        // all-logits path (spec verify shapes)
+        let cfg = crate::config::ArchConfig::from_model(&m).unwrap();
+        let mut batched = Gemma4::new(&m, cfg, 64).unwrap();
+        let ab = batched.forward_prompt_all(&ids, 0).unwrap();
+        let cfg = crate::config::ArchConfig::from_model(&m).unwrap();
+        let mut tok = Gemma4::new(&m, cfg, 64).unwrap();
+        let mut at = Vec::new();
+        for (i, &id) in ids.iter().enumerate() {
+            at.extend_from_slice(tok.forward_token(id, i).unwrap());
+        }
+        let maxdiff = ab.iter().zip(&at).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        eprintln!("E2B all-logits maxdiff={maxdiff}");
+        assert_eq!(maxdiff, 0.0, "all-logits batched prefill not byte-identical to token loop");
     }
 }
