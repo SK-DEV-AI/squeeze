@@ -24,7 +24,7 @@ Legend: ✅ applied+measured · 🟡 partial/env-only · ✗ measured null/rejec
 | Prefix-KV reuse (server) | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | — |
 | Prompt-lookup speculation (greedy, JSON-guarded) | ✅ | ✅ | 🟡 hybrids excluded by design | ✅ | ⬜ | ✅ | — | — |
 | Safetensors→GGUF converter | ✅ | ✅ | ⬜ | ✅ | ⬜ | ✅ | 🟡 text-only (gemma3) | ⬜ |
-| Q8_0 KV (CPU f16-scales / CUDA f32-scales) | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ CPU (— CUDA, CPU-only v1) |
+| Q8_0 KV (CPU f16-scales / CUDA f32-scales) | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | 🟡 CPU: f32-KV batched is default (0.999-class cosine); Q8 KV env-only (`SQUEEZE_EMBED_Q8KV=1`); — CUDA |
 
 ## Per-family CUDA (port + measure each time — never assume transfer)
 
@@ -51,6 +51,9 @@ Legend: ✅ applied+measured · 🟡 partial/env-only · ✗ measured null/rejec
 | Vision SigLIP+projector (CPU, ~110 s encode) | gemma3-4b only | new VLM = new tower research; CUDA hook ⬜ |
 | Embedding pooling (last-token ✅ measured / mean+CLS 🟡 unit-tested, ⬜ real-file) | embed.rs; RANK decoder head ✅ (Qwen3-Reranker) | BERT-family encoders (mean/CLS) = v2 candidate (nomic/minilm/bge) |
 | Bidirectional attention encoder | ⬜ none | BERT/XLM-R families need new encoder module; pooling code ready |
+| Recall@k harness (embeddings yardstick) | ✅ bench/recall.py (FiQA subset; default ≡ HF recall) | standing eval for any future embedder change |
+| Skip-logits trunk forward (embed waste) | ✅ −156 MB RSS, bitwise-identical outputs | generation path untouched (flag defaults off there) |
+| Cross-text batching (embed throughput) | ✗ measured null here (batch24≡single24 interleaved) | revisit trigger: many-short-doc indexing demand |
 | Sparse-attention variants | per checkpoint only (row 25, STATUS) | never generic — dispatch lives in the arch module |
 
 ## Globally measured nulls / decided-against (do not re-try without new evidence)
