@@ -276,6 +276,15 @@ HF tokenizer json: `../qwen-tokenizer.json`.
     **Lesson: text-identical on easy prompts ≠ correct.** New kernels that
     merge/reweight partials need a value-level reference test (vs the
     single-block kernel) across split counts, not just greedy spot checks.
+16. **ggml `GELU` ≠ `GELU_ERF`** (audit3 H1, 2026-12-29): ggml's
+    `GGML_UNARY_OP_GELU` is the *tanh approximation* (vec.h `ggml_gelu_f32`);
+    exact-erf is the separate `GGML_UNARY_OP_GELU_ERF`. Gemma2/3/4 in
+    llama.cpp + HF (`gelu_pytorch_tanh`) all use tanh. We shipped erf for
+    Gemma FFN/PLE for weeks — greedy parity passed (both backends shared
+    the wrong formula), values off ~1e-3 rel. Fixed to tanh everywhere
+    (CPU+CUDA); gemma3-1b CUDA greedy then matched llama.cpp 24/24 where
+    erf diverged ~tok10. Lesson: API names that *look* like the math
+    ("gelu" = exact in most libraries) lie here — read the kernel body.
 
 ## Backend selection
 

@@ -97,6 +97,11 @@ concrete mix proposal (optional, user-gated).
   partial-merge kernel; text-identical on easy prompts proves nothing.
 - Dense Q/attn buffers sized by `embd` instead of `heads*head_dim`
   (latent until an explicit-head_dim dense geometry appears).
+- Gemma FFN/PLE used erf-GELU; ggml `GELU` and HF `gelu_pytorch_tanh` are
+  both the tanh approximation (exact erf is ggml's separate `GELU_ERF`
+  op) — found by audit3, fixed to tanh CPU+CUDA 2026-12-29. CODEMAP
+  gotcha 16. Pre-fix "erf kept for llama.cpp parity" decision records
+  were based on the same misreading and are superseded.
 - `bias_batched` missing type argument in cuda_qwen35 (unreachable on
   current files; fixed by CudaCommon unification).
 - Owner's `libm` `expf` vs CUDA `expf` last-ulp divergence in MoE router
