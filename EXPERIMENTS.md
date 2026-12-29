@@ -41,6 +41,7 @@ and per-lane reports under `../` (private). Numbers are from this box
 | BN256 / swizzle / persistent GEMM tiles | `SQUEEZE_MMA_CFG=64x256\|64x256w2`, `SQUEEZE_MMA_SWIZZLE`, `SQUEEZE_MMA_PERSIST` | measured ≤1.07× / slower |
 | Expanded-byte weight repack | `SQUEEZE_REPACK=1` | 0.968× |
 | Hugepages | `SQUEEZE_HUGEPAGE=1` | measured null |
+| NVML clock-lock helper (tools/clocklock.c + CudaCommon hook) | `SQUEEZE_CLOCK_LOCK_SM=<MHz>` + `SQUEEZE_CLOCK_LOCK_HELPER=<path>` | prototype only: Lock1400 −25% J/tok at −15% speed (measured); needs root helper (not installed, adoption = separate user decision); mem-lock latch-prevention unproven on no-unlock boot |
 
 ## Numerics decisions (2026-12-27, user-delegated/coordinator)
 
