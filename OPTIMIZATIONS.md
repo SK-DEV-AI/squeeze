@@ -30,11 +30,11 @@ Legend: ✅ applied+measured · 🟡 partial/env-only · ✗ measured null/rejec
 
 | Optimization | qwen2/3 | gemma2/3 | qwen3.5 GDN | qwen3moe | gemma4 | llama | vision | embed |
 |---|---|---|---|---|---|---|---|---|
-| dp4a GEMV decode | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ⬜ CPU-only | ⬜ |
-| BF16 MMA prefill | ✅ | ✅ | ✅ | ✅ grouped experts | ✅ | ✅ | ⬜ | ⬜ |
-| bf16act staging (default-on) | ✅ +34% | ✅ +24% | ✅ +20% | ✗ 1.002× excluded | ✅ +16% | ✅ (via qwen2 module) | ⬜ | ⬜ |
-| FA2 prefill attention | ✅ | ✅ | ⬜ | ⬜ | ✅ hd256+512 (FA2-512 built) | ✅ | ⬜ | ⬜ |
-| CUDA graphs decode | ✅ | ✅ | ✅ | ✅ Softmax/Sigmoid default-on | ✅ +1.5% | ✅ | ⬜ | ⬜ |
+| dp4a GEMV decode | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ via text-tower CUDA (embd hook landed) | ⬜ |
+| BF16 MMA prefill | ✅ | ✅ | ✅ | ✅ grouped experts | ✅ | ✅ | ✅ via text tower | ⬜ |
+| bf16act staging (default-on) | ✅ +34% | ✅ +24% | ✅ +20% | ✗ 1.002× excluded | ✅ +16% | ✅ (via qwen2 module) | ✅ via text tower | ⬜ |
+| FA2 prefill attention | ✅ | ✅ | ⬜ | ⬜ | ✅ hd256+512 (FA2-512 built) | ✅ | ✅ via text tower | ⬜ |
+| CUDA graphs decode | ✅ | ✅ | ✅ | ✅ Softmax/Sigmoid default-on | ✅ +1.5% | ✅ | ✅ via text tower | ⬜ |
 | Split-KV decode (≥4096 pos) | ✅ | ⬜ | ✅ | ✅ | ✅ +hd512 built | ✅ | ⬜ | — |
 | Windowed low-bit KV (K6/K7 cold) | 🟡 env-gated, beats Q8-split (1.12× @8.7K / 1.07× @16K); VRAM unrealized (ring ⬜) | ⬜ (+V-outlier caution) | ⬜ | ⬜ | ⬜ | ⬜ | — | — |
 | SWA clamp (config-driven) | ✅ | ✅ | — | ✅ | ✅ per-layer-type | ✅ | ✅ via text tower | 🟡 code-present, unexercised (use_sliding_window=false) |
