@@ -286,6 +286,56 @@ pub struct CudaCommon {
     /// STATUS debt ledger). `gemm_batched` then behaves exactly as the
     /// pre-common per-arch copy did.
     pub bf16act: bool,
+    /// Optional clock-lock helper child (final-perf prototype, env-gated):
+    /// Some only when SQUEEZE_CLOCK_LOCK_SM was set at construction.
+    /// Default path (env unset) never spawns and is unchanged.
+    pub clocklock_child: Option<std::process::Child>,
+}
+
+/// Spawn the clocklock helper iff SQUEEZE_CLOCK_LOCK_SM=<MHz> is set.
+/// Fail-open: any spawn/parse problem warns and returns None (stock clocks).
+/// The helper itself requires root for the NVML call, so in practice this
+/// needs the engine run privileged or a privileged helper wrapper; the
+/// measurement A/Bs in the final-perf report ran the helper under sudo.
+fn spawn_clocklock() -> Option<std::process::Child> {
+    let mhz = std::env::var("SQUEEZE_CLOCK_LOCK_SM").ok()?;
+    let mhz: u32 = mhz.trim().parse().ok()?;
+    let helper = std::env::var("SQUEEZE_CLOCK_LOCK_HELPER")
+        .unwrap_or_else(|_| "clocklock".to_string());
+    let mut cmd = std::process::Command::new(&helper);
+    cmd.arg("hold-sm").arg(mhz.to_string())
+        .env("SQUEEZE_CLOCK_LOCK_ALLOW", "1")
+        .env("CLOCKLOCK_WATCH_PID", std::process::id().to_string())
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::inherit());
+    match cmd.spawn() {
+        Ok(c) => {
+            eprintln!("squeeze: clocklock helper spawned (SM {} MHz, pid {})",
+                      mhz, c.id());
+            Some(c)
+        }
+        Err(e) => {
+            eprintln!("squeeze: clocklock helper spawn failed ({}): {} — continuing unlocked",
+                      helper, e);
+            None
+        }
+    }
+}
+
+impl Drop for CudaCommon {
+    fn drop(&mut self) {
+        if let Some(child) = &mut self.clocklock_child {
+            // SIGTERM (not SIGKILL) so the helper resets clocks on exit;
+            // its parent-watch covers process::exit / SIGKILL of the engine.
+            let _ = std::process::Command::new("kill")
+                .arg("-TERM").arg(child.id().to_string())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status();
+            let _ = child.wait();
+        }
+    }
 }
 
 impl CudaCommon {
@@ -305,6 +355,7 @@ impl CudaCommon {
             stream, _module: module, fns, tensors_dev, ty_cache,
             act_codes, act_scales, act_bf16, act_bf16_cap: 0, eps, bf16x_tile,
             bf16act: true,
+            clocklock_child: spawn_clocklock(),
         })
     }
 
