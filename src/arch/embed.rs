@@ -14,27 +14,31 @@
 //! (last-token row -> cls_out -> softmax -> prob of the "yes" label) and
 //! HF's Qwen3-Reranker recipe (log_softmax over the yes/no logits).
 //!
-//! CPU-only by design (brief: CPU-first, no new kernels). The trunk forward
-//! also computes one lm_head matvec for the last token (discarded) — the
-//! price of reusing `forward_prompt_range` unchanged; see STATUS debt.
+//! CPU-only by design (brief: CPU-first, no new kernels). The trunk
+//! forward runs with skip-logits (`forward_prompt_hidden`): no lm_head
+//! matvec is computed for embedding sequences (v1 discarded one).
 //!
-//! Compute modes (env-selected, default = batched int8-activation trunk):
-//! - default: `forward_prompt_range` (matmat prefill; identical numerics to
-//!   the token loop on this box — max abs diff 0.0 on the parity texts).
-//!   Measured cosine vs HF (f32 load of the bf16 safetensors checkpoint):
-//!   0.9967–0.9985; vs llama.cpp --embedding on the same GGUF: 0.9967–0.9986.
-//! - `SQUEEZE_EMBED_TOKENLOOP=1`: token-by-token matvec (same numerics here).
-//! - `SQUEEZE_EMBED_F32=1`: f32-activation token loop (dequant-on-fly dots,
-//!   Q8_0 KV kept): vs HF 0.9974–0.9985 at ~1.7 tok/s — diagnostic only.
+//! Compute modes (env-selected):
+//! - default (hardening lane): `hidden_batched_f32kv` — trunk int8-act
+//!   matmats + exact f32 K/V. Measured cosine vs HF (f32 load of the bf16
+//!   safetensors checkpoint) 0.9990–0.9995 on the v1 isolation texts at
+//!   batched-trunk speed. Isolation result driving this: f32 KV alone
+//!   (int8 acts kept) closes nearly all of the v1 default-mode gap
+//!   (0.9991–0.9994 tokenloop); activation quantisation contributes only
+//!   ~3e-4. Memory: transient f32 KV = 2·nl·T·kv_dim·4 B per sequence
+//!   (~229 KB/token for Qwen3-0.6B; 55 MB at T=242, 470 MB at T=2048).
+//! - `SQUEEZE_EMBED_Q8KV=1`: v1 default — trunk batched forward with Q8_0
+//!   KV (`forward_prompt_hidden`, skip-logits). Cosine vs HF 0.9967–0.9985.
+//! - `SQUEEZE_EMBED_TOKENLOOP=1`: trunk token-by-token matvec (same
+//!   numerics as Q8KV batched on the parity texts, max diff 0.0).
+//! - `SQUEEZE_EMBED_F32=1`: scalar f32-activation token loop (dequant-on-
+//!   fly dots; Q8_0 KV unless `SQUEEZE_EMBED_F32KV=1`): ~1.7 tok/s.
 //! - `SQUEEZE_EMBED_F32=1 SQUEEZE_EMBED_F32KV=1`: exact mode (f32 K/V too):
-//!   vs HF 0.99955–0.99972 and vs llama.cpp 0.99955–0.99972 on 4 texts
-//!   (8–89 tokens) — proves equations/pooling/EOS/norm; the default-mode gap
-//!   is Q8-KV + int8-activation decorrelation (llama.cpp itself scores
-//!   0.9990–0.9994 vs HF on the same GGUF, and 0.9992–0.9994 against itself
-//!   across KV/batch configs).
+//!   vs HF 0.99955–0.99972 — proves equations/pooling/EOS/norm.
+//!   (`llama.cpp itself scores 0.9990–0.9994 vs HF on the same GGUF`.)
 //! `SQUEEZE_EMBED_NO_EOS=1` skips the GGUF-flagged EOS append (diagnostic).
-//! Exact-mode speedup (vectorised dequant-dot) is debt, trigger: a measured
-//! recall@k regression of the default path, or a production exact-parity need.
+//! `SQUEEZE_EMBED_INT8ACT=1` (with F32) swaps the scalar f32 dots for the
+//! trunk int8 kernels — the candidate-B measurement path.
 
 use crate::arch::qwen2::{rmsnorm_into, Qwen2};
 use crate::config::ArchConfig;
@@ -117,6 +121,26 @@ pub fn pool_hidden(rows: &[f32], t_count: usize, embd: usize, pooling: Pooling) 
     };
     l2_normalize(&mut out);
     Ok(out)
+}
+
+/// Dot product with 4 partial sums (ILP; reassociation at f32-rounding
+/// level only — same class as the split-KV exception in EXPERIMENTS.md).
+fn dot4(a: &[f32], b: &[f32]) -> f32 {
+    debug_assert_eq!(a.len(), b.len());
+    let mut s0 = 0.0f32;
+    let mut s1 = 0.0f32;
+    let mut s2 = 0.0f32;
+    let mut s3 = 0.0f32;
+    let n4 = a.len() & !3;
+    for i in (0..n4).step_by(4) {
+        s0 += a[i] * b[i];
+        s1 += a[i + 1] * b[i + 1];
+        s2 += a[i + 2] * b[i + 2];
+        s3 += a[i + 3] * b[i + 3];
+    }
+    let mut s = (s0 + s1) + (s2 + s3);
+    for i in n4..a.len() { s += a[i] * b[i]; }
+    s
 }
 
 /// Softmax probability of index `idx` in a logit slice.
@@ -271,6 +295,18 @@ impl<'m> Embedder<'m> {
         Ok(())
     }
 
+    /// Projection dispatch for the f32-token-loop path: int8-activation
+    /// trunk kernel when `int8_act` (SQUEEZE_EMBED_INT8ACT=1), else the
+    /// f32 dequant-dot. Used to measure mixed-precision candidates
+    /// (int8 act + f32 KV) against the exact path.
+    fn proj(&mut self, ti: usize, x: &[f32], dst: &mut [f32], row_scratch: &mut [f32], int8_act: bool) -> Res<()> {
+        if int8_act {
+            crate::arch::qwen2::do_matvec(self.model, ti, x, dst, &mut self.ws)
+        } else {
+            self.matvec_f32(ti, x, dst, row_scratch)
+        }
+    }
+
     fn rope_rotate_local(v: &mut [f32], heads: usize, hd: usize, cos: &[f32], sin: &[f32]) {
         let half = hd / 2;
         for h in 0..heads {
@@ -301,6 +337,7 @@ impl<'m> Embedder<'m> {
         // SQUEEZE_EMBED_F32KV=1: exact f32 K/V storage instead of Q8_0 KV
         // (diagnostic exact-parity mode; memory 8x the Q8 KV).
         let f32_kv = std::env::var_os("SQUEEZE_EMBED_F32KV").is_some();
+        let int8_act = std::env::var_os("SQUEEZE_EMBED_INT8ACT").is_some();
         if self.kvf_k_codes.is_empty() {
             self.kvf_k_codes = vec![0; nl * self.kv_cap * kv_dim];
             self.kvf_k_scales = vec![0; nl * self.kv_cap * (kv_dim / 32)];
@@ -361,11 +398,11 @@ impl<'m> Embedder<'m> {
             for li in 0..nl {
                 let l = self.layers[li];
                 crate::arch::qwen2::do_rmsnorm(self.model, l.attn_norm, eps, &x, &mut h, &mut norm_w)?;
-                self.matvec_f32(l.attn_q, &h, &mut q, &mut row_scratch)?;
+                self.proj(l.attn_q, &h, &mut q, &mut row_scratch, int8_act)?;
                 crate::arch::qwen2::do_add_bias(self.model, l.attn_q_b, &mut q, &mut bias_scratch)?;
-                self.matvec_f32(l.attn_k, &h, &mut k, &mut row_scratch)?;
+                self.proj(l.attn_k, &h, &mut k, &mut row_scratch, int8_act)?;
                 crate::arch::qwen2::do_add_bias(self.model, l.attn_k_b, &mut k, &mut bias_scratch)?;
-                self.matvec_f32(l.attn_v, &h, &mut v, &mut row_scratch)?;
+                self.proj(l.attn_v, &h, &mut v, &mut row_scratch, int8_act)?;
                 crate::arch::qwen2::do_add_bias(self.model, l.attn_v_b, &mut v, &mut bias_scratch)?;
                 if let Some(ti) = l.attn_q_norm {
                     let t = &self.model.tensors()[ti];
@@ -446,19 +483,240 @@ impl<'m> Embedder<'m> {
                         }
                     }
                 }
-                self.matvec_f32(l.attn_out, &attn, &mut tmp, &mut row_scratch)?;
+                self.proj(l.attn_out, &attn, &mut tmp, &mut row_scratch, int8_act)?;
                 for i in 0..embd { x[i] += tmp[i]; }
                 crate::arch::qwen2::do_rmsnorm(self.model, l.ffn_norm, eps, &x, &mut h, &mut norm_w)?;
-                self.matvec_f32(l.ffn_gate, &h, &mut gate, &mut row_scratch)?;
-                self.matvec_f32(l.ffn_up, &h, &mut up, &mut row_scratch)?;
+                self.proj(l.ffn_gate, &h, &mut gate, &mut row_scratch, int8_act)?;
+                self.proj(l.ffn_up, &h, &mut up, &mut row_scratch, int8_act)?;
                 for i in 0..ff {
                     let g = gate[i];
                     mid[i] = (g / (1.0 + (-g).exp())) * up[i];
                 }
-                self.matvec_f32(l.ffn_down, &mid, &mut tmp, &mut row_scratch)?;
+                self.proj(l.ffn_down, &mid, &mut tmp, &mut row_scratch, int8_act)?;
                 for i in 0..embd { x[i] += tmp[i]; }
             }
             out[pos * embd..(pos + 1) * embd].copy_from_slice(&x);
+        }
+        Ok(out)
+    }
+
+    /// Batched forward with trunk int8-activation matmats but f32 K/V
+    /// storage (equations mirror `Qwen2::forward_prompt_inner`; KV is
+    /// kept exact f32 instead of Q8_0). Measured on the v1 isolation set:
+    /// cosine vs HF 0.9991–0.9994 (candidate B math at batched speed) —
+    /// KV precision, not activation quantisation, is the dominant
+    /// decorrelation term. Returns pre-final-norm rows [ΣT][embd] for
+    /// the concatenation of `seqs` (cross-text batching: one matmat pass
+    /// over all tokens, per-sequence positions/attention slices).
+    fn hidden_batched_f32kv_multi(&mut self, seqs: &[Vec<u32>]) -> Res<Vec<f32>> {
+        let t_count: usize = seqs.iter().map(|s| s.len()).sum();
+        let mut seq_start: Vec<usize> = Vec::with_capacity(seqs.len());
+        let mut pos_of: Vec<usize> = Vec::with_capacity(t_count);
+        let mut seq_of: Vec<usize> = Vec::with_capacity(t_count);
+        {
+            let mut off = 0usize;
+            for (si, s) in seqs.iter().enumerate() {
+                seq_start.push(off);
+                pos_of.extend(0..s.len());
+                seq_of.extend(std::iter::repeat(si).take(s.len()));
+                off += s.len();
+            }
+        }
+        let embd = self.embd;
+        let ff = self.cfg.feed_forward_length as usize;
+        let hd = self.cfg.head_dim() as usize;
+        let half = hd / 2;
+        let kv_dim = self.cfg.head_count_kv as usize * hd;
+        let heads = self.cfg.head_count as usize;
+        let kv_heads = self.cfg.head_count_kv as usize;
+        let group = (heads / kv_heads.max(1)).max(1);
+        let eps = self.cfg.norm_rms_eps as f32;
+        let q_dim = heads * hd;
+        let nl = self.layers.len();
+        let need_swa_rope = self.cfg.rope_freq_base_swa.is_some()
+            && (0..nl).any(|li| self.cfg.is_swa(li));
+        let (freqs_main, attn_main) = self.cfg.rope_freqs(self.cfg.rope_freq_base, hd);
+        let (freqs_swa, attn_swa) = if need_swa_rope {
+            self.cfg.rope_freqs(self.cfg.rope_freq_base_swa.unwrap(), hd)
+        } else { (Vec::new(), 1.0) };
+        let vocab = self.model.tensors()[self.tok_embd].dims[1] as usize;
+        let mut x = vec![0.0f32; t_count * embd];
+        {
+            let t = &self.model.tensors()[self.tok_embd];
+            let (per, bb, _) = crate::gguf::type_block(t.ty).unwrap();
+            let rb = embd / per as usize * bb as usize;
+            let bytes = self.model.tensor_bytes(t);
+            let mut idx = 0usize;
+            for s in seqs {
+                for &id in s {
+                    if id as usize >= vocab { return Err("token id out of vocab".into()); }
+                    let row = &bytes[id as usize * rb..(id as usize + 1) * rb];
+                    quant::dequant_row(t.ty, row, &mut x[idx * embd..(idx + 1) * embd])
+                        .map_err(|e| e.to_string())?;
+                    idx += 1;
+                }
+            }
+        }
+        let mut cos = vec![0.0f32; t_count * half];
+        let mut sin = vec![0.0f32; t_count * half];
+        let mut cos_swa = vec![0.0f32; t_count * half];
+        let mut sin_swa = vec![0.0f32; t_count * half];
+        for idx in 0..t_count {
+            let p = pos_of[idx] as f32;
+            for i in 0..half {
+                let ang = p * freqs_main[i];
+                cos[idx * half + i] = ang.cos() * attn_main;
+                sin[idx * half + i] = ang.sin() * attn_main;
+                if need_swa_rope {
+                    let ang_s = p * freqs_swa[i];
+                    cos_swa[idx * half + i] = ang_s.cos() * attn_swa;
+                    sin_swa[idx * half + i] = ang_s.sin() * attn_swa;
+                }
+            }
+        }
+        let mut h = vec![0.0f32; t_count * embd];
+        let mut q = vec![0.0f32; t_count * q_dim];
+        let mut k = vec![0.0f32; t_count * kv_dim];
+        let mut v = vec![0.0f32; t_count * kv_dim];
+        let mut a = vec![0.0f32; t_count * q_dim];
+        let mut g = vec![0.0f32; t_count * ff];
+        let mut u = vec![0.0f32; t_count * ff];
+        let mut norm_w = vec![0.0f32; embd];
+        // f32 KV for this sequence only: [nl][T][kv_dim]
+        let mut kv_k = vec![0.0f32; nl * t_count * kv_dim];
+        let mut kv_v = vec![0.0f32; nl * t_count * kv_dim];
+        let mut scores = vec![0.0f32; t_count];
+        for li in 0..nl {
+            let l = self.layers[li];
+            for t in 0..t_count {
+                crate::arch::qwen2::do_rmsnorm(self.model, l.attn_norm, eps, &x[t * embd..(t + 1) * embd],
+                           &mut h[t * embd..(t + 1) * embd], &mut norm_w)?;
+            }
+            crate::arch::qwen2::do_matmat(self.model, l.attn_q, &h, t_count, &mut q, &mut self.ws)?;
+            crate::arch::qwen2::do_matmat(self.model, l.attn_k, &h, t_count, &mut k, &mut self.ws)?;
+            crate::arch::qwen2::do_matmat(self.model, l.attn_v, &h, t_count, &mut v, &mut self.ws)?;
+            let qnw: Option<Vec<f32>> = match l.attn_q_norm {
+                Some(ti) => {
+                    let tref = &self.model.tensors()[ti];
+                    let mut w = vec![0.0f32; hd];
+                    quant::dequant_row(tref.ty, self.model.tensor_bytes(tref), &mut w).map_err(|e| e.to_string())?;
+                    Some(w)
+                }
+                None => None,
+            };
+            let knw: Option<Vec<f32>> = match l.attn_k_norm {
+                Some(ti) => {
+                    let tref = &self.model.tensors()[ti];
+                    let mut w = vec![0.0f32; hd];
+                    quant::dequant_row(tref.ty, self.model.tensor_bytes(tref), &mut w).map_err(|e| e.to_string())?;
+                    Some(w)
+                }
+                None => None,
+            };
+            for t in 0..t_count {
+                crate::arch::qwen2::do_add_bias(self.model, l.attn_q_b, &mut q[t * q_dim..(t + 1) * q_dim], &mut self.ws.scratch)?;
+                crate::arch::qwen2::do_add_bias(self.model, l.attn_k_b, &mut k[t * kv_dim..(t + 1) * kv_dim], &mut self.ws.scratch)?;
+                crate::arch::qwen2::do_add_bias(self.model, l.attn_v_b, &mut v[t * kv_dim..(t + 1) * kv_dim], &mut self.ws.scratch)?;
+                if let Some(w) = &qnw {
+                    for hh in 0..heads {
+                        crate::arch::qwen2::qk_norm_inplace(&mut q[t * q_dim + hh * hd..t * q_dim + (hh + 1) * hd], w, eps);
+                    }
+                }
+                if let Some(w) = &knw {
+                    for hh in 0..kv_heads {
+                        crate::arch::qwen2::qk_norm_inplace(&mut k[t * kv_dim + hh * hd..t * kv_dim + (hh + 1) * hd], w, eps);
+                    }
+                }
+                if need_swa_rope && self.cfg.is_swa(li) {
+                    Self::rope_rotate_local(&mut q[t * q_dim..(t + 1) * q_dim], heads, hd,
+                                      &cos_swa[t * half..(t + 1) * half], &sin_swa[t * half..(t + 1) * half]);
+                    Self::rope_rotate_local(&mut k[t * kv_dim..(t + 1) * kv_dim], kv_heads, hd,
+                                      &cos_swa[t * half..(t + 1) * half], &sin_swa[t * half..(t + 1) * half]);
+                } else {
+                    Self::rope_rotate_local(&mut q[t * q_dim..(t + 1) * q_dim], heads, hd,
+                                      &cos[t * half..(t + 1) * half], &sin[t * half..(t + 1) * half]);
+                    Self::rope_rotate_local(&mut k[t * kv_dim..(t + 1) * kv_dim], kv_heads, hd,
+                                      &cos[t * half..(t + 1) * half], &sin[t * half..(t + 1) * half]);
+                }
+                let off = (li * t_count + t) * kv_dim;
+                kv_k[off..off + kv_dim].copy_from_slice(&k[t * kv_dim..(t + 1) * kv_dim]);
+                kv_v[off..off + kv_dim].copy_from_slice(&v[t * kv_dim..(t + 1) * kv_dim]);
+            }
+            let scale = (hd as f32).sqrt().recip();
+            for t in 0..t_count {
+                // attention restricted to this token's own sequence slice
+                let lo_in_seq = match self.cfg.layer_window(li) {
+                    Some(w) => (pos_of[t] + 1).saturating_sub(w as usize),
+                    None => 0,
+                };
+                let start = seq_start[seq_of[t]] + lo_in_seq;
+                for head in 0..heads {
+                    let kvh = head / group;
+                    let qb = head * hd;
+                    let qrow = &q[t * q_dim + qb..t * q_dim + qb + hd];
+                    for tt in start..=t {
+                        let row = (li * t_count + tt) * kv_dim + kvh * hd;
+                        scores[tt] = dot4(&kv_k[row..row + hd], qrow) * scale;
+                    }
+                    crate::arch::qwen2::softmax(&mut scores[start..=t]);
+                    a[t * q_dim + qb..t * q_dim + qb + hd].fill(0.0);
+                    for tt in start..=t {
+                        let p = scores[tt];
+                        if p == 0.0 { continue; }
+                        let row = (li * t_count + tt) * kv_dim + kvh * hd;
+                        let dst = &mut a[t * q_dim + qb..t * q_dim + qb + hd];
+                        for j in 0..hd { dst[j] += p * kv_v[row + j]; }
+                    }
+                }
+            }
+            crate::arch::qwen2::do_matmat(self.model, l.attn_out, &a, t_count, &mut h, &mut self.ws)?;
+            for i in 0..t_count * embd { x[i] += h[i]; }
+            for t in 0..t_count {
+                crate::arch::qwen2::do_rmsnorm(self.model, l.ffn_norm, eps, &x[t * embd..(t + 1) * embd],
+                           &mut h[t * embd..(t + 1) * embd], &mut norm_w)?;
+            }
+            crate::arch::qwen2::do_matmat(self.model, l.ffn_gate, &h, t_count, &mut g, &mut self.ws)?;
+            crate::arch::qwen2::do_matmat(self.model, l.ffn_up, &h, t_count, &mut u, &mut self.ws)?;
+            for i in 0..t_count * ff {
+                let gv = g[i];
+                g[i] = (gv / (1.0 + (-gv).exp())) * u[i];
+            }
+            crate::arch::qwen2::do_matmat(self.model, l.ffn_down, &g, t_count, &mut h, &mut self.ws)?;
+            for i in 0..t_count * embd { x[i] += h[i]; }
+        }
+        Ok(x)
+    }
+
+    fn hidden_batched_f32kv(&mut self, ids: &[u32]) -> Res<Vec<f32>> {
+        self.hidden_batched_f32kv_multi(&[ids.to_vec()])
+    }
+
+    /// Final RMSNorm (output_norm weights) over [T][embd] rows.
+    fn apply_final_norm(&self, x: &[f32], t_count: usize) -> Res<Vec<f32>> {
+        let eps = self.cfg.norm_rms_eps as f32;
+        let t = &self.model.tensors()[self.output_norm];
+        let mut w = vec![0.0f32; self.embd];
+        quant::dequant_row(t.ty, self.model.tensor_bytes(t), &mut w)
+            .map_err(|e| format!("output_norm: {e}"))?;
+        let mut out = vec![0.0f32; x.len()];
+        for r in 0..t_count {
+            rmsnorm_into(&x[r * self.embd..(r + 1) * self.embd], &w, eps,
+                         &mut out[r * self.embd..(r + 1) * self.embd]);
+        }
+        Ok(out)
+    }
+
+    /// Default-mode multi-sequence normed hidden rows (one batch forward
+    /// per chunk; chunk token cap bounds transient f32 KV memory).
+    fn normed_hidden_multi_f32kv(&mut self, seqs: &[Vec<u32>]) -> Res<Vec<Vec<f32>>> {
+        let x = self.hidden_batched_f32kv_multi(seqs)?;
+        let t_count: usize = seqs.iter().map(|s| s.len()).sum();
+        let normed = self.apply_final_norm(&x, t_count)?;
+        let mut out = Vec::with_capacity(seqs.len());
+        let mut off = 0usize;
+        for s in seqs {
+            out.push(normed[off * self.embd..(off + s.len()) * self.embd].to_vec());
+            off += s.len();
         }
         Ok(out)
     }
@@ -467,9 +725,9 @@ impl<'m> Embedder<'m> {
     /// (Norming every row is O(T*embd) and trivial next to the trunk.)
     fn normed_hidden(&mut self, ids: &[u32]) -> Res<Vec<f32>> {
         let nl = self.cfg.block_count as usize;
-        // SQUEEZE_EMBED_TOKENLOOP=1: token-by-token matvec forward instead
-        // of the batched matmat prefill (slower; diagnostic/fallback path —
-        // the two paths' numerics differ at the 1e-3 cosine level).
+        // Mode precedence: F32 (scalar exact-ish token loop) >
+        // TOKENLOOP (trunk matvec, Q8 KV) > Q8KV (trunk batched, Q8 KV)
+        // > default batched f32-KV. See module header.
         let x = if std::env::var_os("SQUEEZE_EMBED_F32").is_some() {
             self.hidden_f32(ids)?
         } else if std::env::var_os("SQUEEZE_EMBED_TOKENLOOP").is_some() {
@@ -480,23 +738,16 @@ impl<'m> Embedder<'m> {
                 acc[pos * self.embd..(pos + 1) * self.embd].copy_from_slice(&self.inner.take_hidden());
             }
             acc
+        } else if std::env::var_os("SQUEEZE_EMBED_Q8KV").is_some() {
+            // v1 default: skip-logits trunk forward, Q8_0 KV.
+            self.inner.forward_prompt_hidden(ids, 0)?
         } else {
-            self.inner.forward_prompt_range(ids, 0, false, 0..nl, None)?.1
+            self.hidden_batched_f32kv(ids)?
         };
         if x.len() != ids.len() * self.embd {
             return Err(format!("hidden rows {} != {}*{}", x.len(), ids.len(), self.embd));
         }
-        let eps = self.cfg.norm_rms_eps as f32;
-        let t = &self.model.tensors()[self.output_norm];
-        let mut w = vec![0.0f32; self.embd];
-        quant::dequant_row(t.ty, self.model.tensor_bytes(t), &mut w)
-            .map_err(|e| format!("output_norm: {e}"))?;
-        let mut out = vec![0.0f32; x.len()];
-        for r in 0..ids.len() {
-            rmsnorm_into(&x[r * self.embd..(r + 1) * self.embd], &w, eps,
-                         &mut out[r * self.embd..(r + 1) * self.embd]);
-        }
-        Ok(out)
+        self.apply_final_norm(&x, ids.len())
     }
 
     /// One embedding (pooled + L2-normalised) for a token sequence.
@@ -506,9 +757,35 @@ impl<'m> Embedder<'m> {
         pool_hidden(&rows, ids.len(), self.embd, self.pooling)
     }
 
-    /// Embeddings for many sequences, sequentially (each is a fresh
-    /// forward from position 0 over this Embedder's own KV buffers).
+    /// Embeddings for many sequences. Default mode: cross-text batched
+    /// forwards (one matmat pass per chunk of ≤ EMBED_BATCH_TOKENS tokens,
+    /// chunk cap bounds transient f32 KV memory). Diagnostic env modes
+    /// keep the sequential per-sequence forwards.
     pub fn embed_seqs(&mut self, seqs: &[Vec<u32>]) -> Res<Vec<Vec<f32>>> {
+        const EMBED_BATCH_TOKENS: usize = 1024;
+        let default_batched = std::env::var_os("SQUEEZE_EMBED_F32").is_none()
+            && std::env::var_os("SQUEEZE_EMBED_TOKENLOOP").is_none()
+            && std::env::var_os("SQUEEZE_EMBED_Q8KV").is_none();
+        if default_batched && !seqs.is_empty() {
+            for s in seqs { self.check_len(s)?; }
+            let mut out: Vec<Vec<f32>> = Vec::with_capacity(seqs.len());
+            let mut i = 0usize;
+            while i < seqs.len() {
+                let mut j = i;
+                let mut sum = 0usize;
+                while j < seqs.len() && (sum + seqs[j].len() <= EMBED_BATCH_TOKENS || j == i) {
+                    sum += seqs[j].len();
+                    j += 1;
+                }
+                let chunk = &seqs[i..j];
+                let rows = self.normed_hidden_multi_f32kv(chunk)?;
+                for (r, s) in rows.iter().zip(chunk.iter()) {
+                    out.push(pool_hidden(r, s.len(), self.embd, self.pooling)?);
+                }
+                i = j;
+            }
+            return Ok(out);
+        }
         let mut out = Vec::with_capacity(seqs.len());
         for s in seqs { out.push(self.embed_ids(s)?); }
         Ok(out)

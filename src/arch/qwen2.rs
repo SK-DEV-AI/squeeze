@@ -290,7 +290,8 @@ impl<'m> Qwen2<'m> {
     /// weights read once. Fills KV cache at start_pos.., returns logits for
     /// the LAST prompt token only (earlier logits are never needed).
     fn forward_prompt_inner(&mut self, ids: &[u32], start_pos: usize, all_logits: bool,
-                            range: std::ops::Range<usize>, x_in: Option<Vec<f32>>) -> Res<(Vec<f32>, Vec<f32>)> {
+                            range: std::ops::Range<usize>, x_in: Option<Vec<f32>>,
+                            skip_head: bool) -> Res<(Vec<f32>, Vec<f32>)> {
         if ids.is_empty() { return Err("empty prompt".into()); }
         let t_count = ids.len();
         if start_pos + t_count > self.kv_cap { return Err("kv cache capacity exceeded".into()); }
@@ -462,8 +463,10 @@ impl<'m> Qwen2<'m> {
             do_matmat(self.m, l.ffn_down, &g, t_count, &mut h, &mut self.ws)?;
             for i in 0..t_count * embd { x[i] += h[i]; }
         }
-        if range.end != self.layers.len() {
+        if range.end != self.layers.len() || skip_head {
             // Split-decode prefix: no head; caller continues on other backend.
+            // skip_head: embedding callers discard logits entirely (the
+            // tied lm_head matvec over vocab is pure waste there).
             return Ok((Vec::new(), x));
         }
         if all_logits {
@@ -491,17 +494,24 @@ impl<'m> Qwen2<'m> {
     /// embedding is computed here; returns (logits-if-final-range, hidden).
     pub fn forward_prompt_range(&mut self, ids: &[u32], start_pos: usize, all_logits: bool,
                                 range: std::ops::Range<usize>, x_in: Option<Vec<f32>>) -> Res<(Vec<f32>, Vec<f32>)> {
-        self.forward_prompt_inner(ids, start_pos, all_logits, range, x_in)
+        self.forward_prompt_inner(ids, start_pos, all_logits, range, x_in, false)
+    }
+
+    /// Hidden rows for every position ([T][embd], pre-final-norm) with no
+    /// lm_head computation — the embedding path. Generation numerics are
+    /// untouched (all generation callers pass skip_head=false above).
+    pub fn forward_prompt_hidden(&mut self, ids: &[u32], start_pos: usize) -> Res<Vec<f32>> {
+        Ok(self.forward_prompt_inner(ids, start_pos, false, 0..self.layers.len(), None, true)?.1)
     }
 
     pub fn forward_prompt(&mut self, ids: &[u32], start_pos: usize) -> Res<&[f32]> {
-        self.logits = self.forward_prompt_inner(ids, start_pos, false, 0..self.layers.len(), None)?.0;
+        self.logits = self.forward_prompt_inner(ids, start_pos, false, 0..self.layers.len(), None, false)?.0;
         Ok(&self.logits)
     }
 
     /// Logits for every input position ([T][vocab]) — speculative verify.
     pub fn forward_prompt_all(&mut self, ids: &[u32], start_pos: usize) -> Res<Vec<f32>> {
-        Ok(self.forward_prompt_inner(ids, start_pos, true, 0..self.layers.len(), None)?.0)
+        Ok(self.forward_prompt_inner(ids, start_pos, true, 0..self.layers.len(), None, false)?.0)
     }
 }
 
