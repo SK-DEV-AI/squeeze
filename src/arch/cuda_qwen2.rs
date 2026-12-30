@@ -34,7 +34,7 @@ pub struct CudaQwen2 {
     kv_v_codes: CudaSlice<i8>, kv_v_scales: CudaSlice<f32>,
     // Split-KV decode scratch: [heads][16 splits][hd] partials + m/l.
     part_acc: CudaSlice<f32>, part_m: CudaSlice<f32>, part_l: CudaSlice<f32>,
-    // Windowed-KV prototype (SQUEEZE_KV_WINDOW=N tokens, default off):
+    // Windowed-KV (SQUEEZE_KV_WINDOW=N tokens, default 2048; =0 disables):
     // positions older than the newest kv_window tokens are demoted
     // from the Q8_0 buffers into packed K6/V5 cold tiers (per-32
     // absmax groups); the split-KV attention then reads cold ranges
@@ -47,7 +47,7 @@ pub struct CudaQwen2 {
     kv_k_lo: Option<CudaSlice<u8>>,
     kv_v_lo: Option<CudaSlice<u8>>,
     kv_window: usize,
-    kv_kbits: usize, // cold K bits: 6 (default) or 7 (SQUEEZE_KV_KBITS=7)
+    kv_kbits: usize, // cold K bits: 7 (default) or 6 (SQUEEZE_KV_KBITS=6)
     kv_demoted: usize,
     // Ring allocation row count for the Q8_0 buffers: kv_window when
     // the window is active (slot = pos % kv_rows), else kv_cap.
@@ -168,15 +168,24 @@ impl CudaQwen2 {
         let alloc = |n: usize| alloc_stream.alloc_zeros::<f32>(n).map_err(|e| e.to_string());
         let n_heads = cfg.head_count as usize;
         let hd_n = cfg.head_dim() as usize;
-        // Windowed-KV prototype gate: SQUEEZE_KV_WINDOW=<tokens>
-        // (1 = default window 2048; minimum 512). Only the hd=128
-        // split-KV kernels exist, so other head dims stay off.
-        let kv_window: usize = std::env::var("SQUEEZE_KV_WINDOW").ok()
-            .and_then(|v| v.parse::<usize>().ok())
-            .map(|v| if v == 1 { 2048 } else { v.max(512) }).unwrap_or(0);
+        // Windowed-KV: DEFAULT ON (2048) since 2026-12-30 — unlocked
+        // interleaved re-measure: prefill 0.89x / decode 1.05x vs Q8-split
+        // @8701, VRAM realized -26.1% @32K, KL held (see STATUS).
+        // SQUEEZE_KV_WINDOW=0 disables; =1 → 2048; else tokens (min 512).
+        // Only hd=128/64 split-KV kernels exist, so other head dims stay
+        // off via kv_ring_on below. NOTE: window-on disables CUDA graphs
+        // (ring path is eager) — short-ctx decode pays ~4% graphs gain;
+        // net-positive at long context where the window engages.
+        let kv_window: usize = match std::env::var("SQUEEZE_KV_WINDOW").ok()
+            .and_then(|v| v.parse::<usize>().ok()) {
+            Some(0) => 0,
+            Some(1) => 2048,
+            Some(n) => n.max(512),
+            None => 2048,
+        };
         let kv_kbits: usize = match std::env::var("SQUEEZE_KV_KBITS").ok().and_then(|v| v.parse::<usize>().ok()) {
-            Some(7) => 7,
-            _ => 6,
+            Some(6) => 6,
+            _ => 7,
         };
         // Ring mode requires the split-KV machinery; SQUEEZE_NO_SPLITKV
         // or a hybrid layer-range construct disables it (loud error for
@@ -425,7 +434,7 @@ impl CudaQwen2 {
         // (server prefix truncation below the high-water mark) would
         // read overwritten ring slots — fail loud instead of corrupt.
         if self.kv_k_lo.is_some() && pos < self.kv_max_pos {
-            return Err("kv-window: position rewind unsupported with ring KV (would read overwritten slots); restart the session without SQUEEZE_KV_WINDOW".into());
+            return Err("kv-window: position rewind unsupported with ring KV (would read overwritten slots); restart the session with SQUEEZE_KV_WINDOW=0".into());
         }
         if pos + 1 > self.kv_max_pos { self.kv_max_pos = pos + 1; }
         // embedding (skipped for split suffix: hidden state preset by caller)
