@@ -173,9 +173,10 @@ impl CudaQwen2 {
         // @8701, VRAM realized -26.1% @32K, KL held (see STATUS).
         // SQUEEZE_KV_WINDOW=0 disables; =1 → 2048; else tokens (min 512).
         // Only hd=128/64 split-KV kernels exist, so other head dims stay
-        // off via kv_ring_on below. NOTE: window-on disables CUDA graphs
-        // (ring path is eager) — short-ctx decode pays ~4% graphs gain;
-        // net-positive at long context where the window engages.
+        // off via kv_ring_on below. CUDA graphs cover only the
+        // pre-window segment (pos < kv_window: no demotion, ring slot
+        // == pos); past the window decode is eager (forward_token
+        // bypass) — capture/replay never span the boundary.
         let kv_window: usize = match std::env::var("SQUEEZE_KV_WINDOW").ok()
             .and_then(|v| v.parse::<usize>().ok()) {
             Some(0) => 0,
@@ -226,8 +227,9 @@ impl CudaQwen2 {
             graph_stage: 0,
             // Escape hatch SQUEEZE_NO_GRAPHS=1; debug dtoh paths (SQUEEZE_DEBUG_LOGITS)
             // are host syncs and must never run inside capture, so they bypass graphs.
-            // Ring mode is eager-only (graph kernels address KV linearly).
-            graphs_enabled: crate::arch::cuda_common::graphs_enabled_from_env() && kv_window == 0,
+            // Window mode: graphs capture/replay only below the window
+            // (see forward_token bypass); KV offsets use kv_rows stride.
+            graphs_enabled: crate::arch::cuda_common::graphs_enabled_from_env(),
         })
     }
 
@@ -363,7 +365,14 @@ impl CudaQwen2 {
         // Long-context decode uses split-KV eager path (graphs bypassed).
         let split_active = pos >= 4096 && matches!(self.cfg.head_dim(), 128 | 256)
             && std::env::var_os("SQUEEZE_NO_SPLITKV").is_none();
-        if self.graphs_enabled && !split_active {
+        // Windowed-KV: graphs only below the window (pos < kv_window):
+        // no demotion has triggered (win_target == 0), ring slot == pos,
+        // and graph store offsets use the kv_rows stride. At/after the
+        // window, eager windowed decode (demote/ring reads) — capture
+        // and warm stages are also skipped there, so a session starting
+        // past the window never captures.
+        let window_bypass = self.kv_k_lo.is_some() && pos >= self.kv_window;
+        if self.graphs_enabled && !split_active && !window_bypass {
             if self.graph.0.is_some() {
                 // Replay: update device token/pos, launch, logits dtoh stays
                 // outside the graph (one sync per token, as eager).
@@ -521,8 +530,9 @@ impl CudaQwen2 {
                     // Destination row from device pos; layer offsets are
                     // capture-constant scalars, pointers are the full buffers.
                     let pos_view = self.dev_state.slice(1..2);
-                    let co = (li * self.kv_cap * kv_dim) as i64;
-                    let so = (li * self.kv_cap * (kv_dim / 32)) as i64;
+                    // Layer stride is kv_rows (== kv_cap when window off).
+                    let co = (li * self.kv_rows * kv_dim) as i64;
+                    let so = (li * self.kv_rows * (kv_dim / 32)) as i64;
                     crate::launch!(self.common, "quantize_q8_kv_graph_kernel", (nps, 1, 1), 32, 0,
                             [&self.k, &self.kv_k_codes, &self.kv_k_scales, &co, &so, &pos_view, &ni]);
                     crate::launch!(self.common, "quantize_q8_kv_graph_kernel", (nps, 1, 1), 32, 0,
@@ -546,8 +556,10 @@ impl CudaQwen2 {
                 // Window branch reads ring segments directly (below) and
                 // never uses these views; slice with the ring stride so
                 // the ranges stay in-bounds against ring-sized buffers.
-                // kv_rows == kv_cap whenever the window is off.
-                let rows_i = if kvwin_active { self.kv_rows } else { self.kv_cap };
+                // kv_rows == kv_cap whenever the window is off. Keyed on
+                // ring allocation (not kvwin_active) so graph-mode
+                // launches slice the ring correctly too.
+                let rows_i = if self.kv_k_lo.is_some() { self.kv_rows } else { self.kv_cap };
                 let loff = li * rows_i * kv_dim;
                 let soff = li * rows_i * (kv_dim / 32);
                 let kk = self.kv_k_codes.slice(loff..loff + rows_i * kv_dim);
