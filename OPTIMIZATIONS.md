@@ -33,9 +33,9 @@ Legend: ✅ applied+measured · 🟡 partial/env-only · ✗ measured null/rejec
 | dp4a GEMV decode | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ via text-tower CUDA (embd hook landed) | ⬜ |
 | BF16 MMA prefill | ✅ | ✅ | ✅ | ✅ grouped experts | ✅ | ✅ | ✅ via text tower | ⬜ |
 | bf16act staging (default-on) | ✅ +34% | ✅ +24% | ✅ +20% | ✗ 1.002× excluded | ✅ +16% | ✅ (via qwen2 module) | ✅ via text tower | ⬜ |
-| FA2 prefill attention | ✅ | ✅ | ⬜ | ⬜ | ✅ hd256+512 (FA2-512 built) | ✅ | ✅ via text tower | ⬜ |
+| FA2 prefill attention | ✅ | ✅ | ✅ (was stale ⬜; 2039 vs 1219 tok/s) | 🟡 implemented, ~1.00× expert-bound | ✅ hd256+512 (FA2-512 built) | ✅ | ✅ via text tower | ⬜ |
 | CUDA graphs decode | ✅ | ✅ | ✅ | ✅ Softmax/Sigmoid default-on | ✅ +1.5% | ✅ | ✅ via text tower | ⬜ |
-| Split-KV decode (≥4096 pos) | ✅ | 🟡 implemented in cuda_gemma.rs (hd128/256 @≥4096, graphs bypassed), unmeasured — disposition owed (measure vs direct @≥4096 or mark measured-null) | ✅ | ✅ | ✅ +hd512 built | ✅ | ⬜ | — |
+| Split-KV decode (≥4096 pos) | ✅ | ✅ measured 52.9 vs 33.0 tok/s @5587 (1.60×), byte-identical | ✅ | ✅ | ✅ +hd512 built | ✅ | ✅ via text tower (gemma cell) | — |
 | Windowed low-bit KV (K6/K7 cold) | 🟡 env-gated: decode beats Q8-split, VRAM realized −26.1% @32K (fits); prefill 0.37× caveat | ⬜ (+V-outlier caution) | ⬜ | ⬜ | ⬜ | ⬜ | — | — |
 | SWA clamp (config-driven) | ✅ | ✅ | — | ✅ | ✅ per-layer-type | ✅ | ✅ via text tower | 🟡 code-present, unexercised (use_sliding_window=false) |
 
