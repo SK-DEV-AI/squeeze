@@ -73,6 +73,9 @@ pub struct Qwen35<'m> {
     mtp_kv_v_codes: Vec<i8>,
     mtp_kv_v_scales: Vec<u16>,
     pending_h: Vec<f32>,
+    /// Preserves h_t across mtp_step scratch reuse in the token-loop
+    /// catch-up (was a per-token clone; vision-packed lane Item 3).
+    mtp_hsave: Vec<f32>,
     pending_valid: bool,
     concat2: Vec<f32>,
     mtp_logits: Vec<f32>,
@@ -600,6 +603,7 @@ impl<'m> Qwen35<'m> {
             mtp_kv_v_codes: vec![0; kv_cap * kv_dim],
             mtp_kv_v_scales: vec![0; kv_cap * (kv_dim / 32)],
             pending_h: vec![0.0; embd],
+            mtp_hsave: vec![0.0; embd],
             pending_valid: false,
             concat2: vec![0.0; 2 * embd],
             mtp_logits: vec![0.0; vocab],
@@ -674,7 +678,7 @@ impl<'m> Qwen35<'m> {
     /// `pos`), return the post-shared_head_norm hidden (next step's h_prev).
     /// No LM head here — catch-up callers skip it (417 MB saved per token);
     /// `mtp_draft` adds the head and argmaxes.
-    fn mtp_step(&mut self, token_id: u32, h_prev: &[f32], pos: usize) -> Res<Vec<f32>> {
+    fn mtp_step(&mut self, token_id: u32, h_prev: &[f32], pos: usize) -> Res<()> {
         let mt = self.mtp.expect("mtp_step requires resolved MTP block");
         let embd = self.cfg.embedding_length as usize;
         let ff = self.cfg.feed_forward_length as usize;
@@ -696,7 +700,7 @@ impl<'m> Qwen35<'m> {
         }
         do_rmsnorm(self.m, mt.enorm, eps, &self.x, &mut self.concat2[..embd], &mut self.norm_w)?;
         do_rmsnorm(self.m, mt.hnorm, eps, h_prev, &mut self.concat2[embd..], &mut self.norm_w)?;
-        do_matvec(self.m, mt.eh_proj, &self.concat2.clone(), &mut self.x, &mut self.ws)?;
+        do_matvec(self.m, mt.eh_proj, &self.concat2[..], &mut self.x, &mut self.ws)?;
         let l = mt.layer;
         self.rope_tables(pos);
         do_rmsnorm(self.m, l.attn_norm, eps, &self.x, &mut self.h, &mut self.norm_w)?;
@@ -770,7 +774,9 @@ impl<'m> Qwen35<'m> {
         for i in 0..embd { self.x[i] += self.tmp[i]; }
         let norm_ti = mt.shared_head_norm.unwrap_or(self.output_norm);
         do_rmsnorm(self.m, norm_ti, eps, &self.x, &mut self.tmp, &mut self.norm_w)?;
-        Ok(self.tmp.clone())
+        // h_out now lives in self.tmp; mtp_draft copies it (1 alloc/step,
+        // same as the old tmp.clone()), catch-up callers skip the copy.
+        Ok(())
     }
 
     /// Greedy MTP draft step: run the block for `token_id` at `pos` with
@@ -781,7 +787,9 @@ impl<'m> Qwen35<'m> {
         if token_id as usize >= self.vocab { return Err("token id out of vocab".into()); }
         if pos >= self.kv_cap { return Err("kv cache capacity exceeded".into()); }
         let mt = self.mtp.expect("mtp_active implies resolved block");
-        let h_out = self.mtp_step(token_id, h_prev, pos)?;
+        self.mtp_step(token_id, h_prev, pos)?;
+        let embd = self.cfg.embedding_length as usize;
+        let h_out = self.tmp[..embd].to_vec();
         let head_ti = mt.shared_head_head.unwrap_or(self.output);
         do_matvec(self.m, head_ti, &h_out, &mut self.mtp_logits, &mut self.ws)?;
         if head_ti == self.output {
@@ -998,13 +1006,17 @@ impl<'m> Qwen35<'m> {
         if self.mtp_active {
             // Catch-up: pair this token with the previous hidden row (shifted
             // pairing); self.h currently holds h_t — preserve it across the
-            // scratch reuse inside mtp_step.
-            let h_new = self.h.clone();
+            // scratch reuse inside mtp_step (mtp_hsave, no per-token alloc).
+            self.mtp_hsave.copy_from_slice(&self.h[..]);
             if self.pending_valid {
-                let prev = self.pending_h.clone();
-                self.mtp_step(token_id, &prev, pos)?;
+                // Take pending_h out for the call (mtp_step never writes
+                // it), restore on both paths — no per-token alloc.
+                let prev = std::mem::take(&mut self.pending_h);
+                let r = self.mtp_step(token_id, &prev, pos);
+                self.pending_h = prev;
+                r?;
             }
-            self.pending_h = h_new;
+            self.pending_h.copy_from_slice(&self.mtp_hsave[..]);
             self.pending_valid = true;
         }
         self.state_pos += 1;
@@ -1324,12 +1336,21 @@ impl<'m> Qwen35<'m> {
                 // Catch-up: shifted (token_t, h_{t-1}) pairs over this block;
                 // first token of the sequence has no predecessor (skipped).
                 for t in 0..bt {
-                    let h_prev: Vec<f32> = if t == 0 {
-                        if self.pending_valid { self.pending_h.clone() } else { continue; }
+                    if t == 0 {
+                        // Take pending_h out for the call (mtp_step never
+                        // writes it; overwritten after the loop from hbuf),
+                        // restore on both paths — no per-token alloc.
+                        if self.pending_valid {
+                            let prev = std::mem::take(&mut self.pending_h);
+                            let r = self.mtp_step(ids[offset + t], &prev, bstart + t);
+                            self.pending_h = prev;
+                            r?;
+                        }
                     } else {
-                        hbuf[(t - 1) * embd..t * embd].to_vec()
-                    };
-                    self.mtp_step(ids[offset + t], &h_prev, bstart + t)?;
+                        // hbuf is the taken-back prompt buffer (not a self
+                        // field), so the row borrows directly — no alloc.
+                        self.mtp_step(ids[offset + t], &hbuf[(t - 1) * embd..t * embd], bstart + t)?;
+                    }
                 }
                 self.pending_h.copy_from_slice(&hbuf[(bt - 1) * embd..bt * embd]);
                 self.pending_valid = true;
