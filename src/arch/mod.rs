@@ -35,6 +35,7 @@ pub mod cuda_qwen3moe;
 pub mod cuda_qwen2;
 pub mod gemma;
 pub mod gemma4;
+pub mod gemma4vision;
 pub mod multimodal;
 pub mod qwen2;
 pub mod qwen35;

@@ -132,10 +132,20 @@ impl<'m> Decoder for crate::arch::gemma4::Gemma4<'m> {
     fn forward_token(&mut self, id: u32, pos: usize) -> Result<Vec<f32>, String> {
         Ok(crate::arch::gemma4::Gemma4::forward_token(self, id, pos)?.to_vec())
     }
+    fn supports_image_embd(&self) -> bool { true }
+    fn forward_prompt_embd(&mut self, ids: &[u32], start_pos: usize,
+                           overrides: &[(usize, &[f32])]) -> Result<Vec<f32>, String> {
+        crate::arch::gemma4::Gemma4::forward_prompt_embd(self, ids, start_pos, overrides)
+    }
 }
 
 impl Decoder for crate::arch::cuda_gemma4::CudaGemma4 {
     fn vocab(&self) -> usize { self.vocab() }
+    fn supports_image_embd(&self) -> bool { true }
+    fn forward_prompt_embd(&mut self, ids: &[u32], start_pos: usize,
+                           overrides: &[(usize, &[f32])]) -> Result<Vec<f32>, String> {
+        self.forward_prompt_cuda_embd(ids, start_pos, overrides)
+    }
     fn forward_prompt(&mut self, ids: &[u32], start_pos: usize) -> Result<Vec<f32>, String> {
         self.forward_prompt_cuda(ids, start_pos)
     }
@@ -285,8 +295,15 @@ fn generate(
     let mut generated: Vec<u32> = Vec::new();
     let finish: &'static str;
     let mut aborted = false;
+    // Gemma-family turn-end specials are EOG in llama.cpp but absent from
+    // the GGUF eos field (gemma4 `<turn|>`, gemma2/3 `<end_of_turn>`):
+    // stop on them like eos (server twin of the final-pass A2 CLI fix).
+    // They never reach the sink (loop-top check precedes emission) and
+    // finish_request strips a trailing stop token from decoded text.
+    let turn_stop: Vec<u32> = turn_stop_ids(tok);
+    let is_stop = |id: u32| Some(id) == tok.eos_id || turn_stop.contains(&id);
     'outer: loop {
-        if Some(pending) == tok.eos_id {
+        if is_stop(pending) {
             generated.push(pending);
             seq.push(pending);
             finish = "stop";
@@ -447,7 +464,7 @@ fn generate(
             let row = &logits_all[i * vocab..(i + 1) * vocab];
             let pred = crate::sample::argmax(row);
             if pred == draft[i] {
-                if Some(draft[i]) == tok.eos_id {
+                if is_stop(draft[i]) {
                     generated.push(draft[i]);
                     seq.push(draft[i]);
                     finish = "stop";
@@ -494,11 +511,44 @@ fn generate(
     Ok(GenOut { ids: generated, finish, cached_tokens, aborted })
 }
 
+/// Token ids of Gemma-family turn-end specials (`<turn|>`, `<end_of_turn>`)
+/// present in this tokenizer; empty for other families.
+fn turn_stop_ids(tok: &Tokenizer) -> Vec<u32> {
+    ["<turn|>", "<end_of_turn>"].iter()
+        .filter_map(|name| tok.tokens.iter().position(|t| *t == name.as_bytes()).map(|i| i as u32))
+        .collect()
+}
+
 fn unix_now() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
 
 fn json_escape(s: &str) -> String { json::escape(s) }
+
+/// Loaded vision tower: Gemma3 SigLIP (`gemma3` projector, fixed soft-token
+/// count) or Gemma4v (dynamic-size preprocessing, per-image soft-token
+/// count derived from the encoded rows).
+#[derive(Clone)]
+enum VisionKind {
+    Gemma3(Arc<crate::arch::multimodal::VisionTower<'static>>),
+    Gemma4(Arc<crate::arch::gemma4vision::Gemma4VisionTower<'static>>),
+}
+
+impl VisionKind {
+    fn proj_dim(&self) -> usize {
+        match self {
+            VisionKind::Gemma3(t) => t.proj_dim(),
+            VisionKind::Gemma4(t) => t.proj_dim(),
+        }
+    }
+    fn encode_image(&self, bytes: &[u8]) -> Result<Vec<f32>, String> {
+        match self {
+            VisionKind::Gemma3(t) => t.encode_image(bytes),
+            VisionKind::Gemma4(t) => t.encode_image(bytes),
+        }
+    }
+    fn is_gemma4(&self) -> bool { matches!(self, VisionKind::Gemma4(_)) }
+}
 
 struct LoadedModel<'a> {
     model: Box<dyn Decoder + 'a>,
@@ -508,7 +558,7 @@ struct LoadedModel<'a> {
     /// never disturb generation history/KV state.
     embedder: Option<crate::arch::embed::Embedder<'a>>,
     /// Vision tower from SQUEEZE_MMPROJ (mmproj GGUF), if configured.
-    vision: Option<Arc<crate::arch::multimodal::VisionTower<'static>>>,
+    vision: Option<VisionKind>,
     tok: Tokenizer<'a>,
     template: Option<String>,
     history: Vec<u32>,
@@ -587,16 +637,19 @@ fn extract_images(v: &Json, out: &mut Vec<Vec<u8>>) -> Result<(), String> {
     Ok(())
 }
 
-fn content_to_string(v: &Json) -> Result<String, String> {
+fn content_to_string(v: &Json, image_marker: &str) -> Result<String, String> {
     match v {
         Json::Str(s) => Ok(s.clone()),
         Json::Arr(parts) => {
             let mut out = String::new();
             for p in parts {
                 if is_image_part(p) {
-                    // Marker pair; handle_chat expands it with soft-token
-                    // placeholders and overrides their embeddings.
-                    out.push_str("<start_of_image><end_of_image>");
+                    // Marker(s); handle_chat expands with soft-token
+                    // placeholders and overrides their embeddings. Gemma3:
+                    // <start_of_image><end_of_image> pair. Gemma4: the
+                    // template's <|image|> token (expanded to
+                    // boi + soft tokens + eoi by handle_chat).
+                    out.push_str(image_marker);
                 }
                 else if let Some(t) = p.get("text").and_then(|x| x.as_str()) { out.push_str(t); }
                 else if let Some(t) = p.as_str() { out.push_str(t); }
@@ -615,10 +668,15 @@ fn handle_chat(
     let msgs_json = body.get("messages").and_then(|m| m.as_arr()).ok_or("missing messages array")?;
     let mut messages: Vec<Message> = Vec::new();
     let mut images: Vec<Vec<u8>> = Vec::new();
+    let image_marker = if ctx.vision.as_ref().is_some_and(|v| v.is_gemma4()) {
+        "<|image|>"
+    } else {
+        "<start_of_image><end_of_image>"
+    };
     for m in msgs_json {
         let role = m.get("role").and_then(|r| r.as_str()).unwrap_or("user").to_string();
         if let Some(c) = m.get("content") { extract_images(c, &mut images)?; }
-        let content = m.get("content").map(|c| content_to_string(c)).transpose()?.unwrap_or_default();
+        let content = m.get("content").map(|c| content_to_string(c, image_marker)).transpose()?.unwrap_or_default();
         let tool_calls = m.get("tool_calls").cloned();
         let name = m.get("name").and_then(|v| v.as_str()).map(|s| s.to_string());
         let tool_call_id = m.get("tool_call_id").and_then(|v| v.as_str()).map(|s| s.to_string());
@@ -643,24 +701,41 @@ fn handle_chat(
         return Err("image input not supported by this model/backend (requires a Gemma-family model with image-embedding support)".into());
     }
     let tok_id = |name: &str| ctx.tok.tokens.iter().position(|t| *t == name.as_bytes()).map(|i| i as u32);
-    let (Some(start_id), Some(end_id)) = (tok_id("<start_of_image>"), tok_id("<end_of_image>")) else {
-        return Err("tokenizer lacks <start_of_image>/<end_of_image>".into());
-    };
-    let n_soft = vision.n_soft_tokens();
     let t_enc = std::time::Instant::now();
     let mut encoded: Vec<Vec<f32>> = Vec::with_capacity(images.len());
     for img in &images { encoded.push(vision.encode_image(img)?); }
     eprintln!("vision encode: {} image(s) in {:.2}s", images.len(), t_enc.elapsed().as_secs_f64());
-    let placeholder = ctx.tok.bos_id.unwrap_or(0);
-    let (expanded, spans) = crate::arch::multimodal::expand_image_spans(
-        &prompt_ids, start_id, end_id, placeholder, n_soft)?;
+    let dim = vision.proj_dim();
+    let counts: Vec<usize> = encoded.iter().map(|e| {
+        if e.len() % dim != 0 { return usize::MAX; }
+        e.len() / dim
+    }).collect();
+    if counts.iter().any(|&c| c == usize::MAX) {
+        return Err("vision tower returned misaligned embedding rows".into());
+    }
+    let (expanded, spans) = if vision.is_gemma4() {
+        // Template emits <|image|> (258880); expand to
+        // <|image> + <|image|> x N + <image|> (HF replace_image_token).
+        let (Some(boi), Some(img_tok), Some(eoi)) =
+            (tok_id("<|image>"), tok_id("<|image|>"), tok_id("<image|>")) else {
+            return Err("tokenizer lacks <|image>/<|image|>/<image|> tokens".into());
+        };
+        crate::arch::gemma4vision::expand_gemma4_spans(&prompt_ids, boi, img_tok, eoi, &counts)?
+    } else {
+        let (Some(start_id), Some(end_id)) = (tok_id("<start_of_image>"), tok_id("<end_of_image>")) else {
+            return Err("tokenizer lacks <start_of_image>/<end_of_image>".into());
+        };
+        let n_soft = counts.first().copied().unwrap_or(0);
+        let placeholder = ctx.tok.bos_id.unwrap_or(0);
+        crate::arch::multimodal::expand_image_spans(
+            &prompt_ids, start_id, end_id, placeholder, n_soft)?
+    };
     if spans.len() != images.len() {
         return Err(format!("prompt has {} image marker(s) but {} image(s) were sent", spans.len(), images.len()));
     }
-    let dim = vision.proj_dim();
-    let mut overrides: Vec<(usize, &[f32])> = Vec::with_capacity(spans.len() * n_soft);
+    let mut overrides: Vec<(usize, &[f32])> = Vec::new();
     for (i, &span) in spans.iter().enumerate() {
-        for r in 0..n_soft {
+        for r in 0..counts[i] {
             overrides.push((span + r, &encoded[i][r * dim..(r + 1) * dim]));
         }
     }
@@ -864,10 +939,11 @@ fn finish_request(
         gen_text[..i].to_string()
     } else {
         let mut t = ctx.tok.decode_seq(&out.ids);
-        if let Some(eos) = ctx.tok.eos_id {
-            if out.ids.last() == Some(&eos) {
-                let content_ids = &out.ids[..out.ids.len() - 1];
-                t = ctx.tok.decode_seq(content_ids);
+        // Strip a trailing stop token (eos or Gemma turn-end special).
+        let turn_stop = turn_stop_ids(&ctx.tok);
+        if let Some(&last) = out.ids.last() {
+            if Some(last) == ctx.tok.eos_id || turn_stop.contains(&last) {
+                t = ctx.tok.decode_seq(&out.ids[..out.ids.len() - 1]);
             }
         }
         t
@@ -1152,9 +1228,22 @@ fn load_model(model_file: &'static Model, kv_cap_req: usize, cuda: bool) -> Resu
         Ok(p) if !p.is_empty() => {
             let vm: &'static Model = Box::leak(Box::new(
                 Model::open(std::path::Path::new(&p)).map_err(|e| format!("mmproj {p}: {e}"))?));
-            let vt = crate::arch::multimodal::VisionTower::new(vm)?;
-            eprintln!("loaded vision tower {} ({} soft tokens/image)", p, vt.n_soft_tokens());
-            Some(Arc::new(vt))
+            match vm.get_str("clip.vision.projector_type")
+                .or_else(|| vm.get_str("clip.projector_type")).unwrap_or("") {
+                "gemma4v" => {
+                    let vt = crate::arch::gemma4vision::Gemma4VisionTower::new(vm)?;
+                    eprintln!("loaded gemma4v vision tower {} ({}-dim rows, dynamic token count)", p, vt.proj_dim());
+                    Some(VisionKind::Gemma4(Arc::new(vt)))
+                }
+                "gemma3" => {
+                    let vt = crate::arch::multimodal::VisionTower::new(vm)?;
+                    eprintln!("loaded vision tower {} ({} soft tokens/image)", p, vt.n_soft_tokens());
+                    Some(VisionKind::Gemma3(Arc::new(vt)))
+                }
+                other => {
+                    return Err(format!("mmproj {p}: unsupported projector_type {other:?} (want gemma3 or gemma4v)"));
+                }
+            }
         }
         _ => None,
     };

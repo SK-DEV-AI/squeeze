@@ -286,12 +286,15 @@ fn run_generate(path: &std::path::Path, prompt: &str, max_tokens: usize,
     let m = gguf::Model::open(path)?;
     let cfg = ArchConfig::from_model(&m).map_err(|e| e.to_string())?;
     let mut tok = Tokenizer::from_model(&m)?;
-    // Multimodal: Gemma3 chat shape with one image span, expanded to soft
+    // Multimodal: one image span in the family chat shape, expanded to soft
     // tokens and overridden with projector embeddings. Both backends
-    // support the override (CPU Gemma + CudaGemma forward_prompt_embd,
-    // vision-opt lane); other archs fail loudly via the trait default.
+    // support the override (CPU Gemma/Gemma4 + CudaGemma/CudaGemma4
+    // forward_prompt_embd); other archs fail loudly via the trait default.
+    // Gemma3: <start_of_image><end_of_image> pair, fixed soft-token count.
+    // Gemma4v: <|turn>user shape, <|image|> expanded to
+    // <|image> + soft tokens + <image|> (HF replace_image_token), dynamic
+    // per-image soft-token count from the encoded rows.
     let mmproj_model;
-    let vision;
     let encoded_img: Vec<f32>;
     let mut embd_overrides: Vec<(usize, Vec<f32>)> = Vec::new();
     let prompt_ids: Vec<u32>;
@@ -299,30 +302,61 @@ fn run_generate(path: &std::path::Path, prompt: &str, max_tokens: usize,
         let mp = mmproj_path.map(|p| p.to_path_buf())
             .or_else(|| std::env::var("SQUEEZE_MMPROJ").ok().map(std::path::PathBuf::from))
             .ok_or("--image requires --mmproj <mmproj.gguf> (or SQUEEZE_MMPROJ)")?;
-        // CUDA image path wired (final-pass A2): CudaGemma implements
-        // forward_prompt_embd (vision-opt); no CPU forcing anymore.
         mmproj_model = gguf::Model::open(&mp)?;
-        vision = squeeze::arch::multimodal::VisionTower::new(&mmproj_model)
-            .map_err(|e| e.to_string())?;
-        let text = format!("<start_of_turn>user\n<start_of_image><end_of_image>{prompt}<end_of_turn>\n<start_of_turn>model\n");
-        let base_ids = tok.encode(&text, true);
-        let tok_id = |name: &str| tok.tokens.iter().position(|t| *t == name.as_bytes()).map(|i| i as u32);
-        let (Some(start_id), Some(end_id)) = (tok_id("<start_of_image>"), tok_id("<end_of_image>")) else {
-            return Err("tokenizer lacks <start_of_image>/<end_of_image>".into());
-        };
-        let n_soft = vision.n_soft_tokens();
-        let (expanded, spans) = squeeze::arch::multimodal::expand_image_spans(
-            &base_ids, start_id, end_id, tok.bos_id.unwrap_or(0), n_soft).map_err(|e| e.to_string())?;
-        if spans.len() != 1 { return Err(format!("expected 1 image span, got {}", spans.len()).into()); }
         let bytes = std::fs::read(img_path)?;
-        let t_enc = Instant::now();
-        encoded_img = vision.encode_image(&bytes).map_err(|e| e.to_string())?;
-        eprintln!("vision encode: {:.2}s ({} soft tokens)", t_enc.elapsed().as_secs_f64(), n_soft);
-        let dim = vision.proj_dim();
-        for r in 0..n_soft {
-            embd_overrides.push((spans[0] + r, encoded_img[r * dim..(r + 1) * dim].to_vec()));
+        let is_gemma4v = mmproj_model.get_str("clip.vision.projector_type")
+            .or_else(|| mmproj_model.get_str("clip.projector_type"))
+            .unwrap_or("") == "gemma4v";
+        if is_gemma4v {
+            let tower = squeeze::arch::gemma4vision::Gemma4VisionTower::new(&mmproj_model)
+                .map_err(|e| e.to_string())?;
+            let text = format!("<|turn>user\n<|image|>{}<turn|>\n<|turn>model\n", prompt.trim());
+            let base_ids = tok.encode(&text, true);
+            let tok_id = |name: &str| tok.tokens.iter().position(|t| *t == name.as_bytes()).map(|i| i as u32);
+            let (Some(boi), Some(img_tok), Some(eoi)) =
+                (tok_id("<|image>"), tok_id("<|image|>"), tok_id("<image|>")) else {
+                return Err("tokenizer lacks <|image>/<|image|>/<image|> tokens".into());
+            };
+            let t_enc = Instant::now();
+            encoded_img = tower.encode_image(&bytes).map_err(|e| e.to_string())?;
+            let dim = tower.proj_dim();
+            if encoded_img.len() % dim != 0 {
+                return Err("gemma4v tower returned misaligned embedding rows".into());
+            }
+            let n_soft = encoded_img.len() / dim;
+            eprintln!("vision encode: {:.2}s ({} soft tokens)", t_enc.elapsed().as_secs_f64(), n_soft);
+            let (expanded, spans) = squeeze::arch::gemma4vision::expand_gemma4_spans(
+                &base_ids, boi, img_tok, eoi, &[n_soft]).map_err(|e| e.to_string())?;
+            if spans.len() != 1 { return Err(format!("expected 1 image span, got {}", spans.len()).into()); }
+            for r in 0..n_soft {
+                embd_overrides.push((spans[0] + r, encoded_img[r * dim..(r + 1) * dim].to_vec()));
+            }
+            prompt_ids = expanded;
+        } else {
+            // Gemma3 path (VisionTower rejects other projector types loudly).
+            // CUDA image path wired (final-pass A2): CudaGemma implements
+            // forward_prompt_embd (vision-opt); no CPU forcing anymore.
+            let vision = squeeze::arch::multimodal::VisionTower::new(&mmproj_model)
+                .map_err(|e| e.to_string())?;
+            let text = format!("<start_of_turn>user\n<start_of_image><end_of_image>{prompt}<end_of_turn>\n<start_of_turn>model\n");
+            let base_ids = tok.encode(&text, true);
+            let tok_id = |name: &str| tok.tokens.iter().position(|t| *t == name.as_bytes()).map(|i| i as u32);
+            let (Some(start_id), Some(end_id)) = (tok_id("<start_of_image>"), tok_id("<end_of_image>")) else {
+                return Err("tokenizer lacks <start_of_image>/<end_of_image>".into());
+            };
+            let n_soft = vision.n_soft_tokens();
+            let (expanded, spans) = squeeze::arch::multimodal::expand_image_spans(
+                &base_ids, start_id, end_id, tok.bos_id.unwrap_or(0), n_soft).map_err(|e| e.to_string())?;
+            if spans.len() != 1 { return Err(format!("expected 1 image span, got {}", spans.len()).into()); }
+            let t_enc = Instant::now();
+            encoded_img = vision.encode_image(&bytes).map_err(|e| e.to_string())?;
+            eprintln!("vision encode: {:.2}s ({} soft tokens)", t_enc.elapsed().as_secs_f64(), n_soft);
+            let dim = vision.proj_dim();
+            for r in 0..n_soft {
+                embd_overrides.push((spans[0] + r, encoded_img[r * dim..(r + 1) * dim].to_vec()));
+            }
+            prompt_ids = expanded;
         }
-        prompt_ids = expanded;
     } else {
         prompt_ids = tok.encode(prompt, true);
         encoded_img = Vec::new();
