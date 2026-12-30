@@ -1,0 +1,4 @@
+# This engine targets exactly one machine (i5-12450H: AVX2/FMA/AVX-VNNI, no AVX-512/AMX).
+# Native codegen lets LLVM use AVX2+FMA and autovectorise for Alder Lake instead of generic x86-64.
+[build]
+rustflags = ["-C", "target-cpu=native"]

@@ -1,0 +1,67 @@
+# squeeze — optimization transfer matrix
+
+Single checklist answering: **"optimization X — does it apply to family Y,
+and has anyone measured it there?"** Exists so no optimization is forgotten
+when a new model family is added (user concern, 2026-12-28).
+
+**Rule (standing):** when a new family/modality lane lands, the coordinator
+fills that family's column for EVERY row below before merge — ✅ applied +
+measured / ✗ measured null here / — not applicable (reason) / ⬜ untested
+(owning lane + trigger). A new-family lane's brief must point at this file.
+Detail per row lives in STATUS.md (audit/debt) and EXPERIMENTS.md (nulls).
+
+Legend: ✅ applied+measured · 🟡 partial/env-only · ✗ measured null/rejected here · ⬜ untested · — n/a
+
+## Global (engine-wide, automatic for any family once its arch module exists)
+
+| Optimization | qwen2/3 | gemma2/3 | qwen3.5 GDN | qwen3moe | gemma4 | llama | vision | embed |
+|---|---|---|---|---|---|---|---|---|
+| GGUF mmap loader + config resolution | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| Tokenizer dispatch (BPE/SPM per file; UGM ⬜ global gap) | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| CPU quant kernels (per type, incl. Q5_K/IQ4) | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | 🟡 Q8_0 measured, other quants ⬜ |
+| Phase-aware thread pool (12/12, measured) | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| Sampling + repeat penalty | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | — |
+| Prefix-KV reuse (server) | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | — |
+| Prompt-lookup speculation (greedy, JSON-guarded) | ✅ | ✅ | 🟡 hybrids excluded by design | ✅ | ⬜ | ✅ | — | — |
+| Safetensors→GGUF converter | ✅ | ✅ | ⬜ | ✅ | ⬜ | ✅ | 🟡 text-only (gemma3) | ⬜ |
+| Q8_0 KV (CPU f16-scales / CUDA f32-scales) | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | 🟡 CPU: f32-KV batched is default (0.999-class cosine); Q8 KV env-only (`SQUEEZE_EMBED_Q8KV=1`); — CUDA |
+
+## Per-family CUDA (port + measure each time — never assume transfer)
+
+| Optimization | qwen2/3 | gemma2/3 | qwen3.5 GDN | qwen3moe | gemma4 | llama | vision | embed |
+|---|---|---|---|---|---|---|---|---|
+| dp4a GEMV decode | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ via text-tower CUDA (embd hook landed) | ⬜ |
+| BF16 MMA prefill | ✅ | ✅ | ✅ | ✅ grouped experts | ✅ | ✅ | ✅ via text tower | ⬜ |
+| bf16act staging (default-on) | ✅ +34% | ✅ +24% | ✅ +20% | ✗ 1.002× excluded | ✅ +16% | ✅ (via qwen2 module) | ✅ via text tower | ⬜ |
+| FA2 prefill attention | ✅ | ✅ | ✅ (was stale ⬜; 2039 vs 1219 tok/s) | 🟡 implemented, ~1.00× expert-bound | ✅ hd256+512 (FA2-512 built) | ✅ | ✅ via text tower | ⬜ |
+| CUDA graphs decode | ✅ | ✅ | ✅ | ✅ Softmax/Sigmoid default-on | ✅ +1.5% | ✅ | ✅ via text tower | ⬜ |
+| Split-KV decode (≥4096 pos) | ✅ | ✅ measured 52.9 vs 33.0 tok/s @5587 (1.60×), byte-identical | ✅ | ✅ | ✅ +hd512 built | ✅ | ✅ via text tower (gemma cell) | — |
+| Windowed low-bit KV (K6/K7 cold) | 🟡 env-gated: decode beats Q8-split, VRAM realized −26.1% @32K (fits); prefill 0.37× caveat | ⬜ (+V-outlier caution) | ⬜ | ⬜ | ⬜ | ⬜ | — | — |
+| SWA clamp (config-driven) | ✅ | ✅ | — | ✅ | ✅ per-layer-type | ✅ | ✅ via text tower | 🟡 code-present, unexercised (use_sliding_window=false) |
+
+## Arch-specific (exist only where the architecture has the structure)
+
+| Optimization | Where | Transfer rule |
+|---|---|---|
+| GDN scan2 warp-shard + bit-exact AVX scan | qwen3.5 only | re-measure if another GDN/hybrid family lands |
+| MTP draft/verify (default-OFF, DRAM-bound) | qwen3.5 MTP head only | only families shipping MTP heads; measured slower everywhere tried |
+| Grouped-by-expert prefill | qwen3moe only | any future MoE family: port + measure |
+| Device router + faithful glibc expf port | qwen3moe only | Softmax/Sigmoid only; SqrtSoftplus opt-in (dropped trigger) |
+| Gemma softcap / sandwich-norm / shared-KV / PLE paths | gemma2/3/4 modules | per-Gemma-generation; verify per checkpoint |
+| Vision SigLIP+projector (CPU encode ~42s post-hardening; CUDA embd hook landed — override rows via copy_rows_dequant launches, server CUDA answer byte-identical to CPU) | gemma3-4b only | new VLM = new tower research; remaining: token-prefix parity is inherent class (STATUS multimodal bullet) |
+| Embedding pooling (last-token ✅ measured / mean+CLS 🟡 unit-tested, ⬜ real-file) | embed.rs; RANK decoder head ✅ (Qwen3-Reranker) | BERT-family encoders (mean/CLS) = v2 candidate (nomic/minilm/bge) |
+| Bidirectional attention encoder | ⬜ none | BERT/XLM-R families need new encoder module; pooling code ready |
+| Recall@k harness (embeddings yardstick) | ✅ bench/recall.py (FiQA subset; default ≡ HF recall) | standing eval for any future embedder change |
+| Skip-logits trunk forward (embed waste) | ✅ −156 MB RSS, bitwise-identical outputs | generation path untouched (flag defaults off there) |
+| Cross-text batching (embed throughput) | ✗ measured null here (batch24≡single24 interleaved) | revisit trigger: many-short-doc indexing demand |
+| Sparse-attention variants | per checkpoint only (row 25, STATUS) | never generic — dispatch lives in the arch module |
+
+## Globally measured nulls / decided-against (do not re-try without new evidence)
+
+- Hugepages decode: noise-null (opt-in only).
+- Release-profile variants (thin-LTO/opt2/z/ICF/static/PGO): current profile optimal.
+- BN256/BK64 tiles, CUTLASS swizzle, persistent-static scheduling, expanded-byte repack: env-only or rejected (EXPERIMENTS.md).
+- Stream-K/split-K: decided against 2026-12-27 (bitwise exactness default).
+- Cross-layer KV sharing (MiniCache / trained codec): ✗ measured dead on qwen3-1.7b + gemma3 (cosine ≈0.00).
+- Double-buffered MMA staging: measured worse (occupancy), reverted. B-ldmatrix.trans: failed empirical tests.
+- TurboQuant KV: deferred (upstream fork-only); windowed low-bit KV is the pursue path.
