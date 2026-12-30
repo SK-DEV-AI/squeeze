@@ -30,6 +30,8 @@ and per-lane reports under `../` (private). Numbers are from this box
 | E-core-only decode | 68% of P-core speed (no free lunch) | not used |
 | Q5_0/Q4_0 small-T CPU matmat extension | measured slower than direct path | rejected |
 | TurboQuant KV | upstream fork-only/closed; windowed low-bit KV preferred path | deferred (see kv-window lane) |
+| Vision packed-layout GEMM | profile: GEMM 55.8%/attn 41.7% of encode; same-arithmetic cap ~+11% < 20% bar; 8-token blocking −2%, 64-row tiles regressed | measured null, reverted (nothing shipped) |
+| ASPM `performance` policy | −0.3% decode / +0.1% prefill on GA107 graphs path | null (RDNA4 +10.8% is Vulkan-doorbell-specific) |
 
 ## Default-off / opt-in features (implemented, measured, off by decision)
 
