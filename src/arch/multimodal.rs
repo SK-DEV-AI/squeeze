@@ -60,6 +60,9 @@ pub struct VisionTower<'m> {
     soft_norm_w_v: Vec<f32>,
     // Patch-embed weight repacked [oc][ic*patch*patch] for one GEMM.
     patch_gemm_w: Vec<f32>,
+    // Position embeddings dequantized once at load (final-pass A2:
+    // previously re-dequantized 18 MB on every encode).
+    pos_v: Vec<f32>,
 }
 
 struct LayerSmall {
@@ -151,6 +154,7 @@ impl<'m> VisionTower<'m> {
             patch_bias_v: Vec::new(),
             soft_norm_w_v: Vec::new(),
             patch_gemm_w: Vec::new(),
+            pos_v: Vec::new(),
         };
         // Dequantize small vectors once; repack patch weight for GEMM.
         let mut small = Vec::with_capacity(n_layer);
@@ -187,6 +191,7 @@ impl<'m> VisionTower<'m> {
             post_ln_b_v: tower.vec_row(tower.post_ln_b, embd)?,
             patch_bias_v: tower.vec_row(tower.patch_b, embd)?,
             soft_norm_w_v: tower.vec_row(tower.soft_norm_w, embd)?,
+            pos_v: tower.vec_row(tower.pos_w, (image_size / patch).pow(2) * embd)?,
             patch_gemm_w,
             ..tower
         })
@@ -253,7 +258,7 @@ impl<'m> VisionTower<'m> {
             quant::matmat(0, f32_bytes(&self.patch_gemm_w), embd, kk, &cols, n_tok, &mut x,
                           &mut quant::Workspace::new())
                 .map_err(|e| format!("patch-embed GEMM: {e}"))?;
-            let pos = self.vec_row(self.pos_w, n_tok * embd)?;
+            let pos = &self.pos_v;
             for p in 0..n_tok {
                 let dst = &mut x[p * embd..(p + 1) * embd];
                 let pb = &pos[p * embd..(p + 1) * embd];
