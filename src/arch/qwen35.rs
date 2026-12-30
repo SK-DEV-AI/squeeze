@@ -1531,6 +1531,33 @@ mod tests {
         }
     }
 
+    /// Batched prompt vs token loop on the tiny fixture (final-quality
+    /// lane Q): both paths fold the same gdn_step_head sequentially, so
+    /// this pins prompt-blocked vs decode equality (matmat projections
+    /// may reassociate vs matvec — measured bound, argmax must agree).
+    #[test]
+    fn prompt_matches_token_loop_tiny() {
+        let path = "/home/sk/inference-research/test-fixtures/tiny-qwen35-fused.gguf";
+        assert!(std::path::Path::new(path).exists(),
+            "tiny qwen35 fixture missing at {path} — regenerate: python3 /home/sk/inference-research/test-fixtures/mk_qwen35_tiny.py");
+        let m = crate::gguf::Model::open(std::path::Path::new(path)).unwrap();
+        let ids = [72u32, 101, 108, 108, 111];
+        let cfg = crate::config::ArchConfig::from_model(&m).unwrap();
+        let mut batched = Qwen35::new(&m, cfg, 64).unwrap();
+        let lb = batched.forward_prompt(&ids, 0).unwrap().to_vec();
+        let cfg = crate::config::ArchConfig::from_model(&m).unwrap();
+        let mut tok = Qwen35::new(&m, cfg, 64).unwrap();
+        let mut lt = Vec::new();
+        for (i, &id) in ids.iter().enumerate() {
+            lt = tok.forward_token(id, i).unwrap().to_vec();
+        }
+        let maxdiff = lb.iter().zip(&lt).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        eprintln!("qwen35 tiny prompt-vs-tokenloop argmax batched={} token={} maxdiff={maxdiff}",
+            crate::sample::argmax(&lb), crate::sample::argmax(&lt));
+        assert_eq!(crate::sample::argmax(&lb), crate::sample::argmax(&lt));
+        assert!(maxdiff < 5e-5, "prompt-vs-tokenloop maxdiff {maxdiff} outside measured class (measured 6.1e-6)");
+    }
+
     #[test]
     fn l2norm_and_gated_norm_known() {
         let mut x = [3.0f32, 4.0];

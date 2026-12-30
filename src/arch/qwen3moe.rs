@@ -711,6 +711,32 @@ impl<'m> Qwen3Moe<'m> {
 mod tests {
     use super::*;
 
+    /// Batched prompt vs token loop on the tiny fixture (final-quality
+    /// lane Q): prompt attention uses matmat, FFN dispatch is per-token
+    /// in both paths; argmax must agree, maxdiff in measured class.
+    #[test]
+    fn prompt_matches_token_loop_tiny() {
+        let path = "/home/sk/inference-research/test-fixtures/tiny-qwen3moe.gguf";
+        assert!(std::path::Path::new(path).exists(),
+            "tiny qwen3moe fixture missing at {path} — regenerate: python3 ../test-fixtures/mkmoe.py");
+        let m = crate::gguf::Model::open(std::path::Path::new(path)).unwrap();
+        let ids = [1u32, 266, 265, 277, 277];
+        let cfg = crate::config::ArchConfig::from_model(&m).unwrap();
+        let mut batched = Qwen3Moe::new(&m, cfg, 64).unwrap();
+        let lb = batched.forward_prompt(&ids, 0).unwrap().to_vec();
+        let cfg = crate::config::ArchConfig::from_model(&m).unwrap();
+        let mut tok = Qwen3Moe::new(&m, cfg, 64).unwrap();
+        let mut lt = Vec::new();
+        for (i, &id) in ids.iter().enumerate() {
+            lt = tok.forward_token(id, i).unwrap().to_vec();
+        }
+        let maxdiff = lb.iter().zip(&lt).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        eprintln!("moe tiny prompt-vs-tokenloop argmax batched={} token={} maxdiff={maxdiff}",
+            crate::sample::argmax(&lb), crate::sample::argmax(&lt));
+        assert_eq!(crate::sample::argmax(&lb), crate::sample::argmax(&lt));
+        assert!(maxdiff < 5e-5, "prompt-vs-tokenloop maxdiff {maxdiff} outside measured class (measured 4.3e-6)");
+    }
+
     #[test]
     fn router_softmax_renorm() {
         let (mut idx, mut w) = (Vec::new(), Vec::new());

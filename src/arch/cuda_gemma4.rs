@@ -884,6 +884,8 @@ mod tests {
             eprintln!("pos{pos} tok{tok} cpu_top={ac} gpu_top={ag} cpu_logit[ac]={} gpu_logit[ac]={} gpu_logit[ag]={}",
                 lc[ac as usize], lg[ac as usize], lg[ag as usize]);
             assert_eq!(ac, ag, "pos {pos} cpu {ac} gpu {ag}");
+            let md = lc.iter().zip(&lg).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+            assert!(md < 0.25, "pos {pos} token-loop maxdiff {md} (tiny-fixture measured class)");
         }
         let cfg3 = crate::config::ArchConfig::from_model(&m).unwrap();
         let cfg4 = cfg3.clone();
@@ -898,6 +900,7 @@ mod tests {
         eprintln!("prompt cpu_top={ac} gpu_top={ag} maxdiff={maxdiff} cpu_logit[ac]={} gpu_logit[ac]={}",
             lc[ac as usize], lg[ac as usize]);
         assert_eq!(ac, ag, "prompt argmax cpu {ac} gpu {ag}");
+        assert!(maxdiff < 0.25, "prompt maxdiff {maxdiff} (measured 0.072)");
     }
 
 }

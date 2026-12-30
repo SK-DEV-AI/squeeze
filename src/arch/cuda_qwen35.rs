@@ -1743,6 +1743,80 @@ impl CudaQwen35 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Scan2 (q35_scan2_impl warp-sharded scan) host-simulation vs the
+    /// sequential CPU gdn_step_head: replicates the kernel's exact
+    /// summation order (8-lane shards over dk, shuffle-down tree reduce
+    /// o=4,2,1) and bounds the reassociation class (EXPERIMENTS.md
+    /// reassociation exceptions). Kernel execution itself is covered by
+    /// the ignored gpu_matches_cpu_logits below.
+    #[test]
+    fn scan2_hostsim_matches_sequential() {
+        fn pat(seed: u32, i: usize) -> f32 {
+            let mut s = seed.wrapping_add(i as u32 * 2654435761);
+            s ^= s >> 13; s = s.wrapping_mul(2246822519); s ^= s >> 15;
+            (((s >> 8) as f32) / 16777216.0 - 0.5) * 0.6
+        }
+        fn tree8(mut v: [f32; 8]) -> f32 {
+            for o in [4usize, 2, 1] {
+                let old = v;
+                for l in 0..8 {
+                    if l + o < 8 { v[l] = old[l] + old[l + o]; }
+                }
+            }
+            v[0]
+        }
+        let (dk, dv, tsteps) = (128usize, 4usize, 16usize);
+        // reference state via CPU sequential step
+        let mut state_ref: Vec<f32> = (0..dv * dk).map(|i| pat(7, i)).collect();
+        // scan2-sim state: same layout [dv][dk], stepped with shard order
+        let mut state_sim = state_ref.clone();
+        for t in 0..tsteps {
+            let q: Vec<f32> = (0..dk).map(|i| pat(100 + t as u32, i)).collect();
+            let k: Vec<f32> = (0..dk).map(|i| pat(200 + t as u32, i)).collect();
+            let v: Vec<f32> = (0..dv).map(|i| pat(300 + t as u32, i)).collect();
+            let (alpha, beta) = (0.85f32, 0.6f32);
+            let mut out_ref = vec![0.0f32; dv];
+            crate::arch::qwen35::gdn_step_head(&mut state_ref, &q, &k, &v, alpha, beta, dk, dv, &mut out_ref);
+            let mut out_sim = vec![0.0f32; dv];
+            for col in 0..dv {
+                let row = &mut state_sim[col * dk..(col + 1) * dk];
+                // shard: lane l owns indices l, l+8, ... (r*8+l); per-lane
+                // register shards persist across mem->write (kernel s_shard).
+                let mut shards = [[0.0f32; 16]; 8]; // dk/8 = 16 (dk=128)
+                let mut mem_lanes = [0.0f32; 8];
+                for l in 0..8 {
+                    let mut acc = 0.0f32;
+                    for r in 0..16 {
+                        let idx = r * 8 + l;
+                        row[idx] *= alpha;
+                        shards[l][r] = row[idx];
+                        acc += shards[l][r] * k[idx];
+                    }
+                    mem_lanes[l] = acc;
+                }
+                let mem = tree8(mem_lanes);
+                let delta = beta * (v[col] - mem);
+                let mut o_lanes = [0.0f32; 8];
+                for l in 0..8 {
+                    let mut acc = 0.0f32;
+                    for r in 0..16 {
+                        let idx = r * 8 + l;
+                        shards[l][r] += k[idx] * delta;
+                        row[idx] = shards[l][r];
+                        acc += shards[l][r] * q[idx];
+                    }
+                    o_lanes[l] = acc;
+                }
+                out_sim[col] = tree8(o_lanes);
+            }
+            let maxdiff = out_ref.iter().zip(&out_sim).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+            assert!(maxdiff < 2e-5, "t={t} out maxdiff={maxdiff}");
+        }
+        let maxdiff = state_ref.iter().zip(&state_sim).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        assert!(maxdiff < 2e-5, "final state maxdiff={maxdiff}");
+    }
+
     #[test]
     #[ignore = "needs GPU + model file: run with --ignored"]
     fn gpu_matches_cpu_logits() {
@@ -1763,6 +1837,8 @@ mod tests {
             eprintln!("pos{pos} tok{tok} cpu_top={ac} gpu_top={ag} cpu_logit[ac]={} gpu_logit[ac]={} gpu_logit[ag]={}",
                 lc[ac as usize], lg[ac as usize], lg[ag as usize]);
             assert_eq!(ac, ag, "pos {pos} cpu {ac} gpu {ag}");
+            let md = lc.iter().zip(&lg).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+            assert!(md < 0.25, "pos {pos} token-loop maxdiff {md} (tiny-fixture measured class)");
         }
         let cfg3 = crate::config::ArchConfig::from_model(&m).unwrap();
         let cfg4 = cfg3.clone();
@@ -1773,6 +1849,9 @@ mod tests {
         let lg = gpu2.forward_prompt_cuda(&ids, 0).unwrap();
         let ac = crate::sample::argmax(&lc);
         let ag = crate::sample::argmax(&lg);
+        let maxdiff = lc.iter().zip(&lg).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        eprintln!("prompt cpu_top={ac} gpu_top={ag} maxdiff={maxdiff}");
         assert_eq!(ac, ag, "prompt argmax cpu {ac} gpu {ag}");
+        assert!(maxdiff < 0.25, "prompt maxdiff {maxdiff} (tiny-fixture band; scan2 reassociation class)");
     }
 }

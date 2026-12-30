@@ -87,11 +87,14 @@ pub fn f32_to_f16_bits(x: f32) -> u16 {
         return sign | 0x7c00 | if frac != 0 { 0x0200 } else { 0 };
     }
     if exp < -14 {
-        // f16 subnormal (or zero): result = round(significand * 2^(exp+24))… computed in u64.
+        // f16 subnormal (or zero): value in units of 2^-24 is
+        // significand * 2^(exp+1) (significand = m / 2^23), rounded
+        // ties-to-even. (Pre-fix shift was 14-exp, flushing every
+        // subnormal scale to 0 — found by the Q lane roundtrip test.)
         if exp < -25 { return sign; }
-        let shift = (14 - exp) as u32; // 29..=39
+        let shift = (-exp - 1) as u32; // 14..=24 for exp in -15..=-25
         let m = (frac | 0x800000) as u64;
-        let rounded = (m + (1u64 << (shift - 1))) >> shift;
+        let rounded = (m + ((1u64 << (shift - 1)) - 1) + ((m >> shift) & 1)) >> shift;
         return sign | rounded as u16;
     }
     // normal f16: biased exp = exp+15 in [1,31]
@@ -110,7 +113,9 @@ pub fn quantize_q8_0_block(x: &[f32], codes: &mut [i8]) -> u16 {
     }
     let scale = amax / 127.0;
     for (c, v) in codes.iter_mut().zip(x) {
-        *c = (v / scale).round().clamp(-127.0, 127.0) as i8;
+        // ggml quantize_row_q8_0 uses rintf (ties-to-even), matching here
+        // keeps CPU KV bytes identical to the CUDA quantize kernels.
+        *c = (v / scale).round_ties_even().clamp(-127.0, 127.0) as i8;
     }
     f32_to_f16_bits(scale)
 }
@@ -1261,6 +1266,50 @@ mod tests {
         let scale = f16_to_f32(sb);
         for (i, &v) in x.iter().enumerate() {
             assert!((codes[i] as f32 * scale - v).abs() < scale * 0.51, "i{i}");
+        }
+    }
+    #[test]
+    fn q8_kv_block_roundtrip_randomized() {
+        // KV-store path (quantize_q8_0_block -> dequant Q8_0 row): scale
+        // must be f16(amax/127) exactly and every element within half a
+        // code step (plus scale's own f16 rounding) — value-level bound
+        // over randomized/spike/zero blocks (final-quality lane Q).
+        let mut seed = 12345u32;
+        let mut rnd = move || {
+            seed ^= seed << 13; seed ^= seed >> 17; seed ^= seed << 5;
+            ((seed >> 8) as f32) / 16777216.0 - 0.5
+        };
+        for trial in 0..64u32 {
+            let mut x: Vec<f32> = (0..32).map(|_| rnd() * match trial % 4 { 0 => 0.0, 1 => 0.001, 2 => 30.0, _ => 3.0 }).collect();
+            if trial % 4 == 2 { x[(trial % 32) as usize] = 25.0; } // single spike: amax at one elem
+            if trial % 4 == 0 { x = vec![0.0; 32]; }
+            let amax = x.iter().map(|v| v.abs()).fold(0.0f32, f32::max);
+            let mut codes = [0i8; 32];
+            let sb = quantize_q8_0_block(&x, &mut codes);
+            let scale = f16_to_f32(sb);
+            if amax == 0.0 {
+                assert_eq!(sb, 0, "zero block must store scale 0");
+                assert!(codes.iter().all(|&c| c == 0));
+                continue;
+            }
+            let expect_sb = f32_to_f16_bits(amax / 127.0);
+            assert_eq!(sb, expect_sb, "trial {trial}: scale bits {sb:#x} != f16(amax/127) {expect_sb:#x}");
+            for (i, &v) in x.iter().enumerate() {
+                let back = codes[i] as f32 * scale;
+                // half code step + f16 scale-rounding slack (relative
+                // scale error grows for subnormal scales: up to ~3% at
+                // the smallest magnitudes exercised here).
+                let tol = scale * 1.51 + v.abs() * 0.03;
+                assert!((back - v).abs() <= tol, "trial {trial} i{i}: {back} vs {v} (scale {scale})");
+            }
+            // codes are the nearest grid points to x/scale_f32 (the
+            // quantizer divides by the UNROUNDED scale, ggml-style; the
+            // stored f16 scale only affects readback, bounded above).
+            let scale_f32 = amax / 127.0;
+            for (i, &v) in x.iter().enumerate() {
+                let want = (v / scale_f32).round_ties_even().clamp(-127.0, 127.0) as i32;
+                assert_eq!(codes[i] as i32, want, "trial {trial} i{i} code");
+            }
         }
     }
     #[test]
