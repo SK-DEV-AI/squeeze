@@ -68,13 +68,17 @@ impl CudaGemma4 {
         let module = crate::arch::cuda_common::load_kernel_module(&ctx)?;
         let fns = crate::arch::cuda_common::load_fns(&module, &[
             "gemv_kernel", "copy_dequant_kernel", "rmsnorm_kernel", "add_bias_kernel",
-            "add_inplace_kernel", "silu_mul_kernel", "gelu_mul_kernel", "gelu_kernel", "mul_kernel", "mul_gather_kernel", "vnorm_kernel", "mul_scalar_kernel", "copy_f32_kernel", "rope_kernel",
-            "attn_kernel_q8", "attn_kernel_q8g", "attn_kernel_q8g_graph", "attn_batched_kernel_q8", "attn_batched_kernel_q8g", "attn_fa2_kernel_q8_128", "attn_fa2_kernel_q8_256", "attn_split_kernel_q8_128", "attn_split_kernel_q8_256", "attn_split_combine_kernel", "attn_kernel_q8s128", "quantize_q8_batched_kernel", "quantize_q8_kernel", "gemv_int8_kernel", "gemv_q6k_int8_kernel", "attn_split_kernel_q8_512", "attn_split_combine512_kernel",
-            "rmsnorm_batched_kernel", "rmsnorm_batched_bf16_kernel", "gelu_mul_bf16_kernel", "attn_fa2_bf16_kernel_q8_128", "attn_fa2_bf16_kernel_q8_256", "f32_to_bf16_kernel", "gemm_mma_bf16x_64x128", "gemm_tiled_kernel", "gemm_mma_kernel", "gemm_mma_128x64", "gemm_mma_64x128", "gemm_mma_128x128", "add_bias_batched_kernel", "qknorm_kernel", "gemv_q4k_int8_kernel", "attn_fa2_kernel_q8_512", "attn_fa2_bf16_kernel_q8_512",
+            "add_inplace_kernel", "gelu_mul_kernel", "gelu_kernel", "mul_kernel", "mul_gather_kernel", "vnorm_kernel", "mul_scalar_kernel", "copy_f32_kernel", "rope_kernel",
+            "attn_kernel_q8", "attn_kernel_q8g", "attn_kernel_q8g_graph", "attn_batched_kernel_q8", "attn_batched_kernel_q8g", "attn_fa2_kernel_q8_256", "attn_split_kernel_q8_256", "attn_split_combine_kernel", "quantize_q8_batched_kernel", "quantize_q8_kernel", "gemv_int8_kernel", "gemv_q6k_int8_kernel", "attn_split_kernel_q8_512", "attn_split_combine512_kernel",
+            "rmsnorm_batched_kernel", "rmsnorm_batched_bf16_kernel", "gelu_mul_bf16_kernel", "attn_fa2_bf16_kernel_q8_256", "f32_to_bf16_kernel", "gemm_mma_bf16x_64x128", "gemm_tiled_kernel", "gemm_mma_kernel", "gemm_mma_128x64", "gemm_mma_64x128", "gemm_mma_128x128", "add_bias_batched_kernel", "qknorm_kernel", "gemv_q4k_int8_kernel", "attn_fa2_kernel_q8_512", "attn_fa2_bf16_kernel_q8_512",
             "rope_batched_kernel", "copy_rows_dequant_kernel",
             "q35_rope_partial_kernel", "q35_rope_partial_batched_kernel", "q35_rope_partial_kernel_graph",
             "copy_dequant_token_graph_kernel", "rope_kernel_graph",
-            "quantize_q8_kv_graph_kernel", "attn_kernel_q8_graph", "attn_kernel_q8s128_graph"])?;
+            "quantize_q8_kv_graph_kernel", "attn_kernel_q8_graph"])?;
+        // (final-pass A2: removed never-launched loads — silu_mul_kernel,
+        // attn_fa2{,_bf16}_kernel_q8_128, attn_split_kernel_q8_128,
+        // attn_kernel_q8s128{,_graph}; grep-verified zero launch sites
+        // in this module. Kernels remain in the cubin for other modules.)
         let nl0 = cfg.block_count as usize;
         let tensors_dev = crate::arch::cuda_common::upload_tensors(&stream, m, &(0..nl0), nl0)?;
         let common = CudaCommon::new(stream.clone(), module, fns, tensors_dev,

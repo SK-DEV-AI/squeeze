@@ -171,6 +171,11 @@ pub struct Gemma4<'m> {
     rope_cos_full: Vec<f32>, rope_sin_full: Vec<f32>,
     ws: quant::Workspace,
     logits: Vec<f32>,
+    // Persistent prompt-inner block buffers (take/putback per call, qwen35
+    // pattern): previously q/k/v/a/g/u were allocated per layer per call
+    // (final-pass A2 alloc hot spot). Dropped on early error, like qwen35.
+    pbuf_q: Vec<f32>, pbuf_k: Vec<f32>, pbuf_v: Vec<f32>, pbuf_a: Vec<f32>,
+    pbuf_g: Vec<f32>, pbuf_u: Vec<f32>,
     /// Effective SWA rope base: metadata `rope.freq_base_swa`, else the
     /// llama.cpp hparams default 10000 (audit3 M2 — previously a missing
     /// key left the SWA rope tables zero-filled = silent Q/K zeroing).
@@ -290,6 +295,8 @@ impl<'m> Gemma4<'m> {
             rope_cos_full: vec![0.0; rope_dim_full / 2], rope_sin_full: vec![0.0; rope_dim_full / 2],
             ws: quant::Workspace::new(),
             logits: vec![0.0; vocab],
+            pbuf_q: Vec::new(), pbuf_k: Vec::new(), pbuf_v: Vec::new(), pbuf_a: Vec::new(),
+            pbuf_g: Vec::new(), pbuf_u: Vec::new(),
             swa_rope_base,
         })
     }
@@ -600,6 +607,14 @@ impl<'m> Gemma4<'m> {
             }
         }
         let mut ple_gate_buf = vec![0.0f32; t_count * ple_dim];
+        // Persistent per-layer buffers (taken out, resized per layer,
+        // put back at fn exit; dropped on early error like qwen35 pbufs).
+        let mut qbuf = std::mem::take(&mut self.pbuf_q);
+        let mut kbuf = std::mem::take(&mut self.pbuf_k);
+        let mut vbuf = std::mem::take(&mut self.pbuf_v);
+        let mut abuf = std::mem::take(&mut self.pbuf_a);
+        let mut gbuf = std::mem::take(&mut self.pbuf_g);
+        let mut ubuf = std::mem::take(&mut self.pbuf_u);
         for li in 0..nl {
             let l = self.layers[li];
             let hd = cfg.head_dim_for(li) as usize;
@@ -612,16 +627,19 @@ impl<'m> Gemma4<'m> {
                 do_rmsnorm(self.m, l.attn_norm, eps, &x[t * embd..(t + 1) * embd],
                            &mut h[t * embd..(t + 1) * embd], &mut self.norm_w)?;
             }
-            let mut q = vec![0.0f32; t_count * q_dim];
-            let mut k: Vec<f32> = Vec::new();
-            let mut v: Vec<f32> = Vec::new();
-            do_matmat_or_rows(self.m, l.attn_q, &h, t_count, &mut q, &mut self.ws)?;
+            qbuf.resize(t_count * q_dim, 0.0);
+            let q: &mut [f32] = &mut qbuf[..t_count * q_dim];
+            do_matmat_or_rows(self.m, l.attn_q, &h, t_count, &mut *q, &mut self.ws)?;
             if cfg.has_kv(li) {
-                k = vec![0.0f32; t_count * kv_dim];
-                v = vec![0.0f32; t_count * kv_dim];
-                do_matmat_or_rows(self.m, l.attn_k.unwrap(), &h, t_count, &mut k, &mut self.ws)?;
-                do_matmat_or_rows(self.m, l.attn_v.unwrap(), &h, t_count, &mut v, &mut self.ws)?;
+                kbuf.resize(t_count * kv_dim, 0.0);
+                vbuf.resize(t_count * kv_dim, 0.0);
+                do_matmat_or_rows(self.m, l.attn_k.unwrap(), &h, t_count, &mut kbuf[..t_count * kv_dim], &mut self.ws)?;
+                do_matmat_or_rows(self.m, l.attn_v.unwrap(), &h, t_count, &mut vbuf[..t_count * kv_dim], &mut self.ws)?;
             }
+            kbuf.resize(t_count * kv_dim, 0.0);
+            vbuf.resize(t_count * kv_dim, 0.0);
+            let k: &mut [f32] = &mut kbuf[..t_count * kv_dim];
+            let v: &mut [f32] = &mut vbuf[..t_count * kv_dim];
             let qnw: Option<Vec<f32>> = match l.attn_q_norm {
                 Some(ti) => {
                     let tref = &self.m.tensors()[ti];
@@ -686,7 +704,9 @@ impl<'m> Gemma4<'m> {
                 }
             }
             // attention (own slot rows, or shared source slot rows)
-            let mut a = vec![0.0f32; t_count * q_dim];
+            abuf.resize(t_count * q_dim, 0.0);
+            let a: &mut [f32] = &mut abuf[..t_count * q_dim];
+            a.fill(0.0); // reused buffer: kv_accum adds into every head slice
             {
                 let slot = &self.slots[slot_idx];
                 debug_assert_eq!(slot.kv_dim, kv_dim);
@@ -721,7 +741,7 @@ impl<'m> Gemma4<'m> {
                     }
                 }
             }
-            do_matmat_or_rows(self.m, l.attn_out, &a, t_count, &mut h, &mut self.ws)?;
+            do_matmat_or_rows(self.m, l.attn_out, a, t_count, &mut h, &mut self.ws)?;
             for t in 0..t_count {
                 do_rmsnorm(self.m, l.attn_post_norm, eps, &h[t * embd..(t + 1) * embd],
                            &mut p[t * embd..(t + 1) * embd], &mut self.norm_w)?;
@@ -732,14 +752,16 @@ impl<'m> Gemma4<'m> {
                 do_rmsnorm(self.m, l.ffn_norm, eps, &x[t * embd..(t + 1) * embd],
                            &mut h[t * embd..(t + 1) * embd], &mut self.norm_w)?;
             }
-            let mut g = vec![0.0f32; t_count * ff];
-            let mut u = vec![0.0f32; t_count * ff];
-            do_matmat_or_rows(self.m, l.ffn_gate, &h, t_count, &mut g, &mut self.ws)?;
-            do_matmat_or_rows(self.m, l.ffn_up, &h, t_count, &mut u, &mut self.ws)?;
+            gbuf.resize(t_count * ff, 0.0);
+            ubuf.resize(t_count * ff, 0.0);
+            let g: &mut [f32] = &mut gbuf[..t_count * ff];
+            let u: &mut [f32] = &mut ubuf[..t_count * ff];
+            do_matmat_or_rows(self.m, l.ffn_gate, &h, t_count, &mut *g, &mut self.ws)?;
+            do_matmat_or_rows(self.m, l.ffn_up, &h, t_count, &mut *u, &mut self.ws)?;
             for i in 0..t_count * ff {
                 g[i] = gelu_tanh(g[i]) * u[i];
             }
-            do_matmat_or_rows(self.m, l.ffn_down, &g, t_count, &mut h, &mut self.ws)?;
+            do_matmat_or_rows(self.m, l.ffn_down, g, t_count, &mut h, &mut self.ws)?;
             for t in 0..t_count {
                 do_rmsnorm(self.m, l.ffn_post_norm, eps, &h[t * embd..(t + 1) * embd],
                            &mut p[t * embd..(t + 1) * embd], &mut self.norm_w)?;
@@ -788,6 +810,8 @@ impl<'m> Gemma4<'m> {
                     }
                 }
             }
+            self.pbuf_q = qbuf; self.pbuf_k = kbuf; self.pbuf_v = vbuf; self.pbuf_a = abuf;
+            self.pbuf_g = gbuf; self.pbuf_u = ubuf;
             return Ok(all);
         }
         let last = (t_count - 1) * embd;
@@ -801,6 +825,8 @@ impl<'m> Gemma4<'m> {
                 for l in logits.iter_mut() { *l = sc * (*l / sc).tanh(); }
             }
         }
+        self.pbuf_q = qbuf; self.pbuf_k = kbuf; self.pbuf_v = vbuf; self.pbuf_a = abuf;
+        self.pbuf_g = gbuf; self.pbuf_u = ubuf;
         Ok(logits)
     }
 

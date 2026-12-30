@@ -326,7 +326,6 @@ __device__ __forceinline__ float block_reduce_sum_128(float v, float* ss) {
 extern "C" __global__ void quantize_q8_batched_kernel(const float* __restrict__ src, int8_t* __restrict__ codes,
                                                       float* __restrict__ scales, int t_count, int kv_dim) {
     int blk = blockIdx.x, lane = threadIdx.x;
-    int nb = kv_dim / 32;
     float v = src[(size_t)blk * 32 + lane];
     float amax = fabsf(v);
     for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_down_sync(0xffffffffu, amax, o));
@@ -338,7 +337,7 @@ extern "C" __global__ void quantize_q8_batched_kernel(const float* __restrict__ 
         q = max(-127, min(127, q));
     }
     codes[(size_t)blk * 32 + lane] = (int8_t)q;
-    (void)t_count; (void)nb;
+    (void)t_count;
 }
 
 // Online-softmax attention over Q8_0 KV (single pass, 128-position tiles;

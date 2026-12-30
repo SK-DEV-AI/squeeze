@@ -207,16 +207,31 @@ fn generate_loop(
     print!("{}", tok.decode(prompt_ids));
     let stdout = std::io::stdout();
     let mut pos = prompt_ids.len();
+    // Stop set: the GGUF eos_token_id PLUS Gemma-family turn-end specials
+    // (`<end_of_turn>` gemma2/3, `<turn|>` gemma4) that llama.cpp treats
+    // as EOG but the GGUF eos field does not list (final-pass A2: CLI
+    // previously printed repeated turn tokens past the true stop).
+    // Turn tokens stop WITHOUT printing (llama behavior); the true
+    // eos_id keeps each style's historical print-then-break (cpu) /
+    // break-before-print (cuda) behavior.
+    let is_eos = |id: u32, text: &str| -> (bool, bool) {
+        let e = Some(id) == tok.eos_id;
+        (e, !e && matches!(text, "<end_of_turn>" | "<turn|>"))
+    };
     for _ in 0..max_tokens {
         if cpu_style {
             let text = tok.decode(&[next_id]);
+            let (eos, turn) = is_eos(next_id, &text);
+            generated += 1;
+            if turn { break; }
             print!("{text}");
             stdout.lock().flush().ok();
-            generated += 1;
-            if Some(next_id) == tok.eos_id { break; }
+            if eos { break; }
         } else {
-            if Some(next_id) == tok.eos_id { generated += 1; break; }
-            print!("{}", tok.decode(&[next_id]));
+            let text = tok.decode(&[next_id]);
+            let (eos, turn) = is_eos(next_id, &text);
+            if eos || turn { generated += 1; break; }
+            print!("{text}");
             stdout.lock().flush().ok();
             generated += 1;
             if generated >= max_tokens { break; }
@@ -243,14 +258,15 @@ fn run_generate(path: &std::path::Path, prompt: &str, max_tokens: usize,
                 image_path: Option<&std::path::Path>, mmproj_path: Option<&std::path::Path>)
     -> Result<(), Box<dyn std::error::Error>>
 {
-    let mut cuda = std::env::var_os("SQUEEZE_CUDA").is_some_and(|v| v != "0");
+    let cuda = std::env::var_os("SQUEEZE_CUDA").is_some_and(|v| v != "0");
     let t0 = Instant::now();
     let m = gguf::Model::open(path)?;
     let cfg = ArchConfig::from_model(&m).map_err(|e| e.to_string())?;
     let mut tok = Tokenizer::from_model(&m)?;
     // Multimodal: Gemma3 chat shape with one image span, expanded to soft
-    // tokens and overridden with projector embeddings (CPU Gemma only —
-    // the CUDA tower has no embedding-override hook yet).
+    // tokens and overridden with projector embeddings. Both backends
+    // support the override (CPU Gemma + CudaGemma forward_prompt_embd,
+    // vision-opt lane); other archs fail loudly via the trait default.
     let mmproj_model;
     let vision;
     let encoded_img: Vec<f32>;
@@ -260,10 +276,8 @@ fn run_generate(path: &std::path::Path, prompt: &str, max_tokens: usize,
         let mp = mmproj_path.map(|p| p.to_path_buf())
             .or_else(|| std::env::var("SQUEEZE_MMPROJ").ok().map(std::path::PathBuf::from))
             .ok_or("--image requires --mmproj <mmproj.gguf> (or SQUEEZE_MMPROJ)")?;
-        if cuda {
-            eprintln!("warning: --image forces the CPU backend (no CUDA embedding-override hook yet)");
-            cuda = false;
-        }
+        // CUDA image path wired (final-pass A2): CudaGemma implements
+        // forward_prompt_embd (vision-opt); no CPU forcing anymore.
         mmproj_model = gguf::Model::open(&mp)?;
         vision = squeeze::arch::multimodal::VisionTower::new(&mmproj_model)
             .map_err(|e| e.to_string())?;
