@@ -190,10 +190,33 @@ fn generate_loop(
     let t_pre = Instant::now();
     let mut next_id: u32;
     {
-        let logits = if embd_overrides.is_empty() {
-            model.forward_prompt(prompt_ids, 0)?
+        // Chunked prefill (A3): a single-shot 16K prompt OOMs on 4 GiB
+        // because CUDA activation buffers scale with the whole prompt.
+        // Feed the prompt in <=chunk-token slices via the same
+        // start_pos-incremental API the server uses for prefix reuse;
+        // only the last slice's logits are kept. Prompts within one
+        // chunk take the exact pre-existing single-call path.
+        // SQUEEZE_CLI_PREFILL_CHUNK overrides the chunk size (A/B checks).
+        let chunk_max = if embd_overrides.is_empty() {
+            std::env::var("SQUEEZE_CLI_PREFILL_CHUNK").ok()
+                .and_then(|v| v.parse::<usize>().ok()).filter(|&n| n > 0)
+                .unwrap_or(2048)
+        } else { usize::MAX };
+        let logits = if prompt_ids.len() <= chunk_max {
+            if embd_overrides.is_empty() {
+                model.forward_prompt(prompt_ids, 0)?
+            } else {
+                model.forward_prompt_embd(prompt_ids, 0, embd_overrides)?
+            }
         } else {
-            model.forward_prompt_embd(prompt_ids, 0, embd_overrides)?
+            let mut last = Vec::new();
+            let mut pos = 0usize;
+            while pos < prompt_ids.len() {
+                let end = (pos + chunk_max).min(prompt_ids.len());
+                last = model.forward_prompt(&prompt_ids[pos..end], pos)?;
+                pos = end;
+            }
+            last
         };
         if extras && !cpu_style && std::env::var_os("SQUEEZE_DEBUG_LOGITS").is_some() {
             eprintln!("prompt logits[0..3]={:?} argmax={}", &logits[..3], argmax(&logits));
