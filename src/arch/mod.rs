@@ -37,6 +37,7 @@ pub mod gemma;
 pub mod gemma4;
 pub mod gemma4vision;
 pub mod multimodal;
+pub mod phi3;
 pub mod qwen2;
 pub mod qwen35;
 pub mod qwen3moe;
@@ -117,7 +118,7 @@ pub fn make_decoder<'m>(
     // Unknown archs are a loud error in both arms — no silent dense
     // fallback (a new family must add its arm here deliberately).
     let unsupported = |arch: &str| -> String {
-        format!("unsupported arch '{arch}' (supported: qwen2, qwen3, llama, gemma2, gemma3, gemma4, qwen35, qwen3moe)")
+        format!("unsupported arch '{arch}' (supported: qwen2, qwen3, llama, smollm3 [CPU], phi3 [CPU], gemma2, gemma3, gemma4, qwen35, qwen3moe)")
     };
     Ok(match backend {
         Backend::Cpu => match cfg.arch.as_str() {
@@ -125,7 +126,8 @@ pub fn make_decoder<'m>(
             "gemma2" | "gemma3" => Box::new(gemma::Gemma::new(m, cfg, kv_cap)?),
             "qwen35" => Box::new(qwen35::Qwen35::new(m, cfg, kv_cap)?),
             "qwen3moe" => Box::new(qwen3moe::Qwen3Moe::new(m, cfg, kv_cap)?),
-            "qwen2" | "qwen3" | "llama" => Box::new(qwen2::Qwen2::new(m, cfg, kv_cap)?),
+            "qwen2" | "qwen3" | "llama" | "smollm3" => Box::new(qwen2::Qwen2::new(m, cfg, kv_cap)?),
+            "phi3" => Box::new(phi3::Phi3::new(m, cfg, kv_cap)?),
             other => return Err(unsupported(other)),
         },
         Backend::Cuda => {
