@@ -47,6 +47,13 @@ __device__ __forceinline__ float dequant_elem(const uint8_t* __restrict__ row, i
         case 1: return half_at(row, idx * 2);
         case 30: return bf16_at(row, idx * 2);
         case 8: { int b = idx / 32, j = idx % 32; return (float)(int8_t)row[b * 34 + 2 + j] * half_at(row, b * 34); }
+        case 9: { int b = idx / 32, j = idx % 32; return (float)(int8_t)row[b * 36 + 4 + j] * half_at(row, b * 36); }
+        case 35: { // tq2_0: 66B [qs*64][d]; elem e: chunk=e/128, l=(e%128)/32, m=e%32; mirrors CPU dequant_tq2_0
+            int b = idx / 256, e = idx % 256;
+            int c = e / 128, l = (e % 128) / 32, mm = e % 32;
+            int code = (row[b * 66 + c * 32 + mm] >> (2 * l)) & 3;
+            return (float)(code - 1) * half_at(row, b * 66 + 64);
+        }
         case 2: case 3: {
             int bs = (ty == 2) ? 18 : 20;
             int b = idx / 32, j = idx % 32;

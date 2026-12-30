@@ -407,6 +407,7 @@ impl CudaQwen2 {
         let kv_dim = (self.cfg.head_count_kv * self.cfg.head_dim()) as usize;
         let heads = self.cfg.head_count as usize;
         let kv_heads = self.cfg.head_count_kv as usize;
+        let q_dim = heads * hd; // may differ from embd (explicit head_dim)
         let group = (heads / kv_heads.max(1)) as i32;
         let eps = self.cfg.norm_rms_eps as f32;
         let _ = eps;
@@ -457,18 +458,18 @@ impl CudaQwen2 {
                  l.attn_out, l.ffn_norm, l.ffn_gate, l.ffn_up, l.ffn_down, l.attn_q_norm, l.attn_k_norm)
             };
             self.common.rmsnorm(&self.x, l_attn_norm, &self.h, embd)?;
-            self.common.gemv(l_q, &self.h, &self.q, embd, embd)?;
+            self.common.gemv(l_q, &self.h, &self.q, q_dim, embd)?;
             if !graph_mode && li == 0 && std::env::var_os("SQUEEZE_DEBUG_LOGITS").is_some() {
                 let hh: Vec<f32> = self.common.stream.clone_dtoh(&self.h).map_err(|e| e.to_string())?;
                 let qq: Vec<f32> = self.common.stream.clone_dtoh(&self.q).map_err(|e| e.to_string())?;
                 eprintln!("L0 h[0..4]={:?} q[0..4]={:?}", &hh[..4], &qq[..4]);
             }
-            self.common.bias(l_qb, &self.q, embd)?;
+            self.common.bias(l_qb, &self.q, q_dim)?;
             self.common.gemv(l_k, &self.h, &self.k, kv_dim, embd)?;
             self.common.bias(l_kb, &self.k, kv_dim)?;
             self.common.gemv(l_v, &self.h, &self.v, kv_dim, embd)?;
             self.common.bias(l_vb, &self.v, kv_dim)?;
-            self.common.qknorm(l_qn, &self.q, heads, hd, embd, 1)?;
+            self.common.qknorm(l_qn, &self.q, heads, hd, q_dim, 1)?;
             self.common.qknorm(l_kn, &self.k, kv_heads, hd, kv_dim, 1)?;
             // rope q,k
             {
@@ -644,7 +645,7 @@ impl CudaQwen2 {
                              &pos_i, &hd_i, &group, &kvd_i, &cap_i, &scale, &swin, &softcap0]);
                 }
             }
-            self.common.gemv(l_out, &self.attn, &self.tmp, embd, embd)?;
+            self.common.gemv(l_out, &self.attn, &self.tmp, embd, q_dim)?;
             self.common.add_inplace(&self.x, &self.tmp, embd)?;
             self.common.rmsnorm(&self.x, l_fn, &self.h, embd)?;
             self.common.gemv(l_gate, &self.h, &self.gate, ff, embd)?;
@@ -716,6 +717,7 @@ impl CudaQwen2 {
         let heads = self.cfg.head_count as usize;
         let kv_heads = self.cfg.head_count_kv as usize;
         let group = (heads / kv_heads.max(1)) as i32;
+        let q_dim = heads * hd; // may differ from embd (explicit head_dim)
         let eps = self.cfg.norm_rms_eps as f32;
         let ring = self.kv_window;
         // Compute chunk <= ring so fused store+demote launches stay
@@ -724,17 +726,17 @@ impl CudaQwen2 {
         let alloc = |n: usize| self.common.stream.alloc_zeros::<f32>(n).map_err(|e| e.to_string());
         let mut xbuf = alloc(chunk_max * embd)?;
         let mut hbuf = alloc(chunk_max * embd)?;
-        let mut qbuf = alloc(chunk_max * embd)?;
+        let mut qbuf = alloc(chunk_max * q_dim)?;
         let mut kbuf = alloc(chunk_max * kv_dim)?;
         let vbuf = alloc(chunk_max * kv_dim)?;
-        let mut abuf = alloc(chunk_max * embd)?;
+        let mut abuf = alloc(chunk_max * q_dim)?;
         let gbuf = alloc(chunk_max * ff)?;
         let ubuf = alloc(chunk_max * ff)?;
         let mut mbuf = alloc(chunk_max * ff)?;
         let bf16act = bf16act_enabled();
         let alloc16 = |n: usize| self.common.stream.alloc_zeros::<u16>(n).map_err(|e| e.to_string());
         let mut hbf16 = if bf16act { alloc16(chunk_max * embd)? } else { alloc16(0)? };
-        let mut abf16 = if bf16act { alloc16(chunk_max * embd)? } else { alloc16(0)? };
+        let mut abf16 = if bf16act { alloc16(chunk_max * q_dim)? } else { alloc16(0)? };
         let mut mbf16 = if bf16act { alloc16(chunk_max * ff)? } else { alloc16(0)? };
         let fa2_ok = (hd == 128 || hd == 256) && std::env::var_os("SQUEEZE_NO_FA2").is_none();
         let fa2_bf16 = bf16act && fa2_ok;
@@ -775,21 +777,21 @@ impl CudaQwen2 {
                     }
                 }
                 if bf16act {
-                    self.gemm_bf16_maybe_swz(l.attn_q, &hbf16, &qbuf, embd, embd, ct)?;
+                    self.gemm_bf16_maybe_swz(l.attn_q, &hbf16, &qbuf, q_dim, embd, ct)?;
                     self.gemm_bf16_maybe_swz(l.attn_k, &hbf16, &kbuf, kv_dim, embd, ct)?;
                     self.gemm_bf16_maybe_swz(l.attn_v, &hbf16, &vbuf, kv_dim, embd, ct)?;
                 } else {
-                    self.common.gemm_batched(l.attn_q, &hbuf, &qbuf, embd, embd, ct)?;
+                    self.common.gemm_batched(l.attn_q, &hbuf, &qbuf, q_dim, embd, ct)?;
                     self.common.gemm_batched(l.attn_k, &hbuf, &kbuf, kv_dim, embd, ct)?;
                     self.common.gemm_batched(l.attn_v, &hbuf, &vbuf, kv_dim, embd, ct)?;
                 }
-                self.common.bias_batched(l.attn_q_b, &qbuf, embd, ct)?;
+                self.common.bias_batched(l.attn_q_b, &qbuf, q_dim, ct)?;
                 self.common.bias_batched(l.attn_k_b, &kbuf, kv_dim, ct)?;
                 self.common.bias_batched(l.attn_v_b, &vbuf, kv_dim, ct)?;
-                self.common.qknorm(l.attn_q_norm, &qbuf, heads, hd, embd, ct)?;
+                self.common.qknorm(l.attn_q_norm, &qbuf, heads, hd, q_dim, ct)?;
                 self.common.qknorm(l.attn_k_norm, &kbuf, kv_heads, hd, kv_dim, ct)?;
                 {
-                    let (h_i, hd_i, pos_i, stride_q) = (heads as i32, hd as i32, cpos as i32, embd as i32);
+                    let (h_i, hd_i, pos_i, stride_q) = (heads as i32, hd as i32, cpos as i32, q_dim as i32);
                     let pairs = (ct * heads * hd / 2) as u32;
                     let pairs_i = pairs as i32;
                     crate::launch!(self.common, "rope_batched_kernel", ((pairs + BLOCK - 1) / BLOCK, 1, 1), BLOCK, 0,
@@ -852,7 +854,7 @@ impl CudaQwen2 {
                     let vv = self.kv_v_codes.slice(loff..loff + ring * kv_dim);
                     let vs = self.kv_v_scales.slice(soff..soff + ring * (kv_dim / 32));
                     let (pos_i, hd_i, kvd_i, cap_i, embd_i) =
-                        (cpos as i32, hd as i32, kv_dim as i32, self.kv_cap as i32, embd as i32);
+                        (cpos as i32, hd as i32, kv_dim as i32, self.kv_cap as i32, q_dim as i32);
                     let scale = (hd as f32).sqrt().recip();
                     let swin = self.cfg.layer_window(li).map(|w| w as i32).unwrap_or(0);
                     let softcap0 = 0.0f32;
@@ -923,9 +925,9 @@ impl CudaQwen2 {
                             [&vbuf, &mut vc, &mut vs, &mut vlo, &t_i, &kvd_i, &ring_i, &spos_i, &v_row]);
                 }
                 if used_fa2_bf16 {
-                    self.gemm_bf16_maybe_swz(l.attn_out, &abf16, &hbuf, embd, embd, ct)?;
+                    self.gemm_bf16_maybe_swz(l.attn_out, &abf16, &hbuf, embd, q_dim, ct)?;
                 } else {
-                    self.common.gemm_batched(l.attn_out, &abuf, &hbuf, embd, embd, ct)?;
+                    self.common.gemm_batched(l.attn_out, &abuf, &hbuf, embd, q_dim, ct)?;
                 }
                 self.common.add_inplace(&xbuf, &hbuf, ct * embd)?;
                 {
@@ -1018,14 +1020,15 @@ impl CudaQwen2 {
         let heads = self.cfg.head_count as usize;
         let kv_heads = self.cfg.head_count_kv as usize;
         let group = (heads / kv_heads.max(1)) as i32;
+        let q_dim = heads * hd; // may differ from embd (explicit head_dim)
         let eps = self.cfg.norm_rms_eps as f32;
         let alloc = |n: usize| self.common.stream.alloc_zeros::<f32>(n).map_err(|e| e.to_string());
         let mut xbuf = alloc(t_count * embd)?;
         let mut hbuf = alloc(t_count * embd)?;
-        let mut qbuf = alloc(t_count * embd)?;
+        let mut qbuf = alloc(t_count * q_dim)?;
         let mut kbuf = alloc(t_count * kv_dim)?;
         let vbuf = alloc(t_count * kv_dim)?;
-        let mut abuf = alloc(t_count * embd)?;
+        let mut abuf = alloc(t_count * q_dim)?;
         let gbuf = alloc(t_count * ff)?;
         let ubuf = alloc(t_count * ff)?;
         let mut mbuf = alloc(t_count * ff)?;
@@ -1036,7 +1039,7 @@ impl CudaQwen2 {
         let bf16act = bf16act_enabled();
         let alloc16 = |n: usize| self.common.stream.alloc_zeros::<u16>(n).map_err(|e| e.to_string());
         let mut hbf16 = if bf16act { alloc16(t_count * embd)? } else { alloc16(0)? };
-        let mut abf16 = if bf16act { alloc16(t_count * embd)? } else { alloc16(0)? };
+        let mut abf16 = if bf16act { alloc16(t_count * q_dim)? } else { alloc16(0)? };
         let mut mbf16 = if bf16act { alloc16(t_count * ff)? } else { alloc16(0)? };
         let fa2_ok = (hd == 128 || hd == 256) && std::env::var_os("SQUEEZE_NO_FA2").is_none();
         let fa2_bf16 = bf16act && fa2_ok;
@@ -1073,22 +1076,22 @@ impl CudaQwen2 {
                 }
             }
             if bf16act {
-                self.gemm_bf16_maybe_swz(l.attn_q, &hbf16, &qbuf, embd, embd, t_count)?;
+                self.gemm_bf16_maybe_swz(l.attn_q, &hbf16, &qbuf, q_dim, embd, t_count)?;
                 self.gemm_bf16_maybe_swz(l.attn_k, &hbf16, &kbuf, kv_dim, embd, t_count)?;
                 self.gemm_bf16_maybe_swz(l.attn_v, &hbf16, &vbuf, kv_dim, embd, t_count)?;
             } else {
-                self.common.gemm_batched(l.attn_q, &hbuf, &qbuf, embd, embd, t_count)?;
+                self.common.gemm_batched(l.attn_q, &hbuf, &qbuf, q_dim, embd, t_count)?;
                 self.common.gemm_batched(l.attn_k, &hbuf, &kbuf, kv_dim, embd, t_count)?;
                 self.common.gemm_batched(l.attn_v, &hbuf, &vbuf, kv_dim, embd, t_count)?;
             }
-            self.common.bias_batched(l.attn_q_b, &qbuf, embd, t_count)?;
+            self.common.bias_batched(l.attn_q_b, &qbuf, q_dim, t_count)?;
             self.common.bias_batched(l.attn_k_b, &kbuf, kv_dim, t_count)?;
             self.common.bias_batched(l.attn_v_b, &vbuf, kv_dim, t_count)?;
-            self.common.qknorm(l.attn_q_norm, &qbuf, heads, hd, embd, t_count)?;
+            self.common.qknorm(l.attn_q_norm, &qbuf, heads, hd, q_dim, t_count)?;
             self.common.qknorm(l.attn_k_norm, &kbuf, kv_heads, hd, kv_dim, t_count)?;
             // rope batched q,k
             {
-                let (h_i, hd_i, pos_i, stride_q) = (heads as i32, hd as i32, start_pos as i32, embd as i32);
+                let (h_i, hd_i, pos_i, stride_q) = (heads as i32, hd as i32, start_pos as i32, q_dim as i32);
                 let pairs = (t_count * heads * hd / 2) as u32;
                 let pairs_i = pairs as i32;
                 crate::launch!(self.common, "rope_batched_kernel", ((pairs + BLOCK - 1) / BLOCK, 1, 1), BLOCK, 0,
@@ -1123,7 +1126,7 @@ impl CudaQwen2 {
                 let vv = self.kv_v_codes.slice(loff..loff + self.kv_cap * kv_dim);
                 let vs = self.kv_v_scales.slice(soff..soff + self.kv_cap * (kv_dim / 32));
                 let (pos_i, hd_i, kvd_i, cap_i, embd_i) =
-                    (start_pos as i32, hd as i32, kv_dim as i32, self.kv_cap as i32, embd as i32);
+                    (start_pos as i32, hd as i32, kv_dim as i32, self.kv_cap as i32, q_dim as i32);
                 let scale = (hd as f32).sqrt().recip();
                 // Batched (prefill) attention: FA2 query-blocked kernel for
                 // hd 128/256 (KV tiles staged once per 16-query block); direct
@@ -1170,10 +1173,10 @@ impl CudaQwen2 {
                 }
             }
             if fa2_bf16 {
-                self.gemm_bf16_maybe_swz(l.attn_out, &abf16, &hbuf, embd, embd, t_count)?;
+                self.gemm_bf16_maybe_swz(l.attn_out, &abf16, &hbuf, embd, q_dim, t_count)?;
             } else {
                 // f32 abuf: gemm_batched's internal convert handles bf16act.
-                self.common.gemm_batched(l.attn_out, &abuf, &hbuf, embd, embd, t_count)?;
+                self.common.gemm_batched(l.attn_out, &abuf, &hbuf, embd, q_dim, t_count)?;
             }
             self.common.add_inplace(&xbuf, &hbuf, t_count * embd)?;
             // ffn
@@ -1518,6 +1521,40 @@ mod tests {
         }
     }
 
+    /// Geometry regression: q_dim (heads*head_dim) != embd files
+    /// (Qwen3-Embedding-0.6B: embd 1024, q_dim 2048) must run the CUDA
+    /// trunk correctly — prompt/decode GEMM rows and Q strides use
+    /// q_dim, not embd. Pre-fix CUDA output was garbage bytes.
+    #[test]
+    #[ignore = "needs GPU + embedding model: run with --ignored"]
+    fn gpu_qdim_ne_embd_matches_cpu() {
+        let path = "/home/sk/inference-research/models/Qwen3-Embedding-0.6B-Q8_0.gguf";
+        let m = crate::gguf::Model::open(std::path::Path::new(path)).unwrap();
+        let cfg = crate::config::ArchConfig::from_model(&m).unwrap();
+        assert_ne!(cfg.head_count as usize * cfg.head_dim() as usize,
+                   cfg.embedding_length as usize,
+                   "fixture must exercise q_dim != embd geometry");
+        let cfg2 = cfg.clone();
+        let mut cpu = crate::arch::qwen2::Qwen2::new(&m, cfg, 64).unwrap();
+        let mut gpu = CudaQwen2::new(&m, cfg2, 64).unwrap();
+        let ids = [785u32, 6722, 315, 9625, 374];
+        let mut pos = 0usize;
+        for &tok in &ids {
+            let lc = cpu.forward_token(tok, pos).unwrap().to_vec();
+            let lg = gpu.forward_token(tok, pos).unwrap();
+            assert_eq!(crate::sample::argmax(&lc), crate::sample::argmax(&lg),
+                       "decode argmax diverge at pos {pos}");
+            pos += 1;
+        }
+        let cfg3 = crate::config::ArchConfig::from_model(&m).unwrap();
+        let cfg4 = cfg3.clone();
+        let mut cpu2 = crate::arch::qwen2::Qwen2::new(&m, cfg3, 64).unwrap();
+        let mut gpu2 = CudaQwen2::new(&m, cfg4, 64).unwrap();
+        let lc = cpu2.forward_prompt(&ids, 0).unwrap().to_vec();
+        let lg = gpu2.forward_prompt_cuda(&ids, 0).unwrap();
+        assert_eq!(crate::sample::argmax(&lc), crate::sample::argmax(&lg),
+                   "prompt argmax diverge (q_dim geometry)");
+    }
     #[test]
     #[ignore = "needs GPU: run with --ignored"]
     fn rmsnorm_gpu() {
