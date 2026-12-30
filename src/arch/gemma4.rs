@@ -66,7 +66,7 @@ fn do_matmat_or_rows(m: &Model, ti: usize, x: &[f32], t_count: usize, dst: &mut 
         // order as matvec_scalar's generic path -> bitwise identical,
         // but each weight row is dequantized once for all tokens.
         // Other fallback types keep literal per-token matvec.
-        matmat_seq_rows(m, ti, x, t_count, dst, ws)
+        matmat_seq_rows(m, ti, x, t_count, dst)
     } else {
         for tok in 0..t_count {
             do_matvec(m, ti, &x[tok * cols..(tok + 1) * cols],
@@ -81,16 +81,61 @@ fn do_matmat_or_rows(m: &Model, ti: usize, x: &[f32], t_count: usize, dst: &mut 
 /// accumulate in the matvec_scalar generic order (strictly sequential
 /// over columns — any reassociation would change bits). Parallel over
 /// output rows only; each output element's order is unchanged.
-fn matmat_seq_rows(m: &Model, ti: usize, x: &[f32], t_count: usize, dst: &mut [f32], ws: &mut quant::Workspace) -> Res<()> {
+fn matmat_seq_rows(m: &Model, ti: usize, x: &[f32], t_count: usize, dst: &mut [f32]) -> Res<()> {
     let t = &m.tensors()[ti];
     let cols = t.dims[0] as usize;
     let rows = if t.n_dims > 1 { t.dims[1] as usize } else { 1 };
-    // A3 item 12: pinned-pool row ranges (Job::SeqRows) instead of
-    // per-call scoped-thread spawns. Same per-element sequential
-    // accumulation order -> bitwise identical; workers are pinned to
-    // P-cores (scoped threads could land on E-cores).
-    quant::matmat_seq_rows_pool(t.ty, m.tensor_bytes(t), cols, rows, x, t_count, dst, ws)
-        .map_err(|e| format!("matmat_seq_rows {}: {e}", t.name))
+    // C-lane SeqRows A/B (2026-12-30): pinned-pool variant measured no
+    // >=3% win in interleaved pairs (rates tracked host load, not
+    // variant) — caller reverted to scoped threads per the lane rule;
+    // pool plumbing (Job::SeqRows, quant::matmat_seq_rows_pool) kept.
+    let (per, bb, _) = crate::gguf::type_block(t.ty).ok_or_else(|| format!("matmat_seq_rows {}: bad type", t.name))?;
+    let row_bytes = cols / per as usize * bb as usize;
+    let weight = m.tensor_bytes(t);
+    let work = (rows as u64) * (cols as u64) * (t_count as u64);
+    let nthreads = crate::pool::prefill_threads().max(1).min(rows.max(1));
+    if nthreads <= 1 || work < (1 << 20) {
+        let mut buf = Vec::new();
+        return run_range_on(weight, t.ty, &t.name, cols, row_bytes, x, t_count, rows, 0, rows, dst, &mut buf);
+    }
+    let dst_ptr = dst.as_mut_ptr() as usize;
+    let per_rows = rows.div_ceil(nthreads);
+    let mut result: Res<()> = Ok(());
+    std::thread::scope(|scope| {
+        let mut handles = Vec::new();
+        let mut r0 = 0usize;
+        while r0 < rows {
+            let r1 = (r0 + per_rows).min(rows);
+            handles.push(scope.spawn(move || {
+                let mut buf = Vec::new();
+                let dst_slice = unsafe { std::slice::from_raw_parts_mut(dst_ptr as *mut f32, t_count * rows) };
+                run_range_on(weight, t.ty, &t.name, cols, row_bytes, x, t_count, rows, r0, r1, dst_slice, &mut buf)
+            }));
+            r0 = r1;
+        }
+        for h in handles {
+            if let Ok(Err(e)) = h.join() { if result.is_ok() { result = Err(e); } }
+        }
+    });
+    result
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_range_on(weight: &[u8], ty: u32, name: &str, cols: usize, row_bytes: usize,
+                x: &[f32], t_count: usize, rows: usize, r0: usize, r1: usize,
+                dst: &mut [f32], buf: &mut Vec<f32>) -> Res<()> {
+    buf.resize(cols, 0.0);
+    for r in r0..r1 {
+        let row = &weight[r * row_bytes..(r + 1) * row_bytes];
+        quant::dequant_row(ty, row, buf).map_err(|e| format!("matmat_seq_rows {name}: {e}"))?;
+        for tok in 0..t_count {
+            let xs = &x[tok * cols..(tok + 1) * cols];
+            let mut acc = 0f32;
+            for j in 0..cols { acc += buf[j] * xs[j]; }
+            dst[tok * rows + r] = acc;
+        }
+    }
+    Ok(())
 }
 
 struct KvSlot {
