@@ -190,10 +190,33 @@ fn generate_loop(
     let t_pre = Instant::now();
     let mut next_id: u32;
     {
-        let logits = if embd_overrides.is_empty() {
-            model.forward_prompt(prompt_ids, 0)?
+        // Chunked prefill (A3): a single-shot 16K prompt OOMs on 4 GiB
+        // because CUDA activation buffers scale with the whole prompt.
+        // Feed the prompt in <=chunk-token slices via the same
+        // start_pos-incremental API the server uses for prefix reuse;
+        // only the last slice's logits are kept. Prompts within one
+        // chunk take the exact pre-existing single-call path.
+        // SQUEEZE_CLI_PREFILL_CHUNK overrides the chunk size (A/B checks).
+        let chunk_max = if embd_overrides.is_empty() {
+            std::env::var("SQUEEZE_CLI_PREFILL_CHUNK").ok()
+                .and_then(|v| v.parse::<usize>().ok()).filter(|&n| n > 0)
+                .unwrap_or(2048)
+        } else { usize::MAX };
+        let logits = if prompt_ids.len() <= chunk_max {
+            if embd_overrides.is_empty() {
+                model.forward_prompt(prompt_ids, 0)?
+            } else {
+                model.forward_prompt_embd(prompt_ids, 0, embd_overrides)?
+            }
         } else {
-            model.forward_prompt_embd(prompt_ids, 0, embd_overrides)?
+            let mut last = Vec::new();
+            let mut pos = 0usize;
+            while pos < prompt_ids.len() {
+                let end = (pos + chunk_max).min(prompt_ids.len());
+                last = model.forward_prompt(&prompt_ids[pos..end], pos)?;
+                pos = end;
+            }
+            last
         };
         if extras && !cpu_style && std::env::var_os("SQUEEZE_DEBUG_LOGITS").is_some() {
             eprintln!("prompt logits[0..3]={:?} argmax={}", &logits[..3], argmax(&logits));
@@ -207,16 +230,31 @@ fn generate_loop(
     print!("{}", tok.decode(prompt_ids));
     let stdout = std::io::stdout();
     let mut pos = prompt_ids.len();
+    // Stop set: the GGUF eos_token_id PLUS Gemma-family turn-end specials
+    // (`<end_of_turn>` gemma2/3, `<turn|>` gemma4) that llama.cpp treats
+    // as EOG but the GGUF eos field does not list (final-pass A2: CLI
+    // previously printed repeated turn tokens past the true stop).
+    // Turn tokens stop WITHOUT printing (llama behavior); the true
+    // eos_id keeps each style's historical print-then-break (cpu) /
+    // break-before-print (cuda) behavior.
+    let is_eos = |id: u32, text: &str| -> (bool, bool) {
+        let e = Some(id) == tok.eos_id;
+        (e, !e && matches!(text, "<end_of_turn>" | "<turn|>"))
+    };
     for _ in 0..max_tokens {
         if cpu_style {
             let text = tok.decode(&[next_id]);
+            let (eos, turn) = is_eos(next_id, &text);
+            generated += 1;
+            if turn { break; }
             print!("{text}");
             stdout.lock().flush().ok();
-            generated += 1;
-            if Some(next_id) == tok.eos_id { break; }
+            if eos { break; }
         } else {
-            if Some(next_id) == tok.eos_id { generated += 1; break; }
-            print!("{}", tok.decode(&[next_id]));
+            let text = tok.decode(&[next_id]);
+            let (eos, turn) = is_eos(next_id, &text);
+            if eos || turn { generated += 1; break; }
+            print!("{text}");
             stdout.lock().flush().ok();
             generated += 1;
             if generated >= max_tokens { break; }
@@ -243,16 +281,20 @@ fn run_generate(path: &std::path::Path, prompt: &str, max_tokens: usize,
                 image_path: Option<&std::path::Path>, mmproj_path: Option<&std::path::Path>)
     -> Result<(), Box<dyn std::error::Error>>
 {
-    let mut cuda = std::env::var_os("SQUEEZE_CUDA").is_some_and(|v| v != "0");
+    let cuda = std::env::var_os("SQUEEZE_CUDA").is_some_and(|v| v != "0");
     let t0 = Instant::now();
     let m = gguf::Model::open(path)?;
     let cfg = ArchConfig::from_model(&m).map_err(|e| e.to_string())?;
     let mut tok = Tokenizer::from_model(&m)?;
-    // Multimodal: Gemma3 chat shape with one image span, expanded to soft
-    // tokens and overridden with projector embeddings (CPU Gemma only —
-    // the CUDA tower has no embedding-override hook yet).
+    // Multimodal: one image span in the family chat shape, expanded to soft
+    // tokens and overridden with projector embeddings. Both backends
+    // support the override (CPU Gemma/Gemma4 + CudaGemma/CudaGemma4
+    // forward_prompt_embd); other archs fail loudly via the trait default.
+    // Gemma3: <start_of_image><end_of_image> pair, fixed soft-token count.
+    // Gemma4v: <|turn>user shape, <|image|> expanded to
+    // <|image> + soft tokens + <image|> (HF replace_image_token), dynamic
+    // per-image soft-token count from the encoded rows.
     let mmproj_model;
-    let vision;
     let encoded_img: Vec<f32>;
     let mut embd_overrides: Vec<(usize, Vec<f32>)> = Vec::new();
     let prompt_ids: Vec<u32>;
@@ -260,32 +302,61 @@ fn run_generate(path: &std::path::Path, prompt: &str, max_tokens: usize,
         let mp = mmproj_path.map(|p| p.to_path_buf())
             .or_else(|| std::env::var("SQUEEZE_MMPROJ").ok().map(std::path::PathBuf::from))
             .ok_or("--image requires --mmproj <mmproj.gguf> (or SQUEEZE_MMPROJ)")?;
-        if cuda {
-            eprintln!("warning: --image forces the CPU backend (no CUDA embedding-override hook yet)");
-            cuda = false;
-        }
         mmproj_model = gguf::Model::open(&mp)?;
-        vision = squeeze::arch::multimodal::VisionTower::new(&mmproj_model)
-            .map_err(|e| e.to_string())?;
-        let text = format!("<start_of_turn>user\n<start_of_image><end_of_image>{prompt}<end_of_turn>\n<start_of_turn>model\n");
-        let base_ids = tok.encode(&text, true);
-        let tok_id = |name: &str| tok.tokens.iter().position(|t| *t == name.as_bytes()).map(|i| i as u32);
-        let (Some(start_id), Some(end_id)) = (tok_id("<start_of_image>"), tok_id("<end_of_image>")) else {
-            return Err("tokenizer lacks <start_of_image>/<end_of_image>".into());
-        };
-        let n_soft = vision.n_soft_tokens();
-        let (expanded, spans) = squeeze::arch::multimodal::expand_image_spans(
-            &base_ids, start_id, end_id, tok.bos_id.unwrap_or(0), n_soft).map_err(|e| e.to_string())?;
-        if spans.len() != 1 { return Err(format!("expected 1 image span, got {}", spans.len()).into()); }
         let bytes = std::fs::read(img_path)?;
-        let t_enc = Instant::now();
-        encoded_img = vision.encode_image(&bytes).map_err(|e| e.to_string())?;
-        eprintln!("vision encode: {:.2}s ({} soft tokens)", t_enc.elapsed().as_secs_f64(), n_soft);
-        let dim = vision.proj_dim();
-        for r in 0..n_soft {
-            embd_overrides.push((spans[0] + r, encoded_img[r * dim..(r + 1) * dim].to_vec()));
+        let is_gemma4v = mmproj_model.get_str("clip.vision.projector_type")
+            .or_else(|| mmproj_model.get_str("clip.projector_type"))
+            .unwrap_or("") == "gemma4v";
+        if is_gemma4v {
+            let tower = squeeze::arch::gemma4vision::Gemma4VisionTower::new(&mmproj_model)
+                .map_err(|e| e.to_string())?;
+            let text = format!("<|turn>user\n<|image|>{}<turn|>\n<|turn>model\n", prompt.trim());
+            let base_ids = tok.encode(&text, true);
+            let tok_id = |name: &str| tok.tokens.iter().position(|t| *t == name.as_bytes()).map(|i| i as u32);
+            let (Some(boi), Some(img_tok), Some(eoi)) =
+                (tok_id("<|image>"), tok_id("<|image|>"), tok_id("<image|>")) else {
+                return Err("tokenizer lacks <|image>/<|image|>/<image|> tokens".into());
+            };
+            let t_enc = Instant::now();
+            encoded_img = tower.encode_image(&bytes).map_err(|e| e.to_string())?;
+            let dim = tower.proj_dim();
+            if encoded_img.len() % dim != 0 {
+                return Err("gemma4v tower returned misaligned embedding rows".into());
+            }
+            let n_soft = encoded_img.len() / dim;
+            eprintln!("vision encode: {:.2}s ({} soft tokens)", t_enc.elapsed().as_secs_f64(), n_soft);
+            let (expanded, spans) = squeeze::arch::gemma4vision::expand_gemma4_spans(
+                &base_ids, boi, img_tok, eoi, &[n_soft]).map_err(|e| e.to_string())?;
+            if spans.len() != 1 { return Err(format!("expected 1 image span, got {}", spans.len()).into()); }
+            for r in 0..n_soft {
+                embd_overrides.push((spans[0] + r, encoded_img[r * dim..(r + 1) * dim].to_vec()));
+            }
+            prompt_ids = expanded;
+        } else {
+            // Gemma3 path (VisionTower rejects other projector types loudly).
+            // CUDA image path wired (final-pass A2): CudaGemma implements
+            // forward_prompt_embd (vision-opt); no CPU forcing anymore.
+            let vision = squeeze::arch::multimodal::VisionTower::new(&mmproj_model)
+                .map_err(|e| e.to_string())?;
+            let text = format!("<start_of_turn>user\n<start_of_image><end_of_image>{prompt}<end_of_turn>\n<start_of_turn>model\n");
+            let base_ids = tok.encode(&text, true);
+            let tok_id = |name: &str| tok.tokens.iter().position(|t| *t == name.as_bytes()).map(|i| i as u32);
+            let (Some(start_id), Some(end_id)) = (tok_id("<start_of_image>"), tok_id("<end_of_image>")) else {
+                return Err("tokenizer lacks <start_of_image>/<end_of_image>".into());
+            };
+            let n_soft = vision.n_soft_tokens();
+            let (expanded, spans) = squeeze::arch::multimodal::expand_image_spans(
+                &base_ids, start_id, end_id, tok.bos_id.unwrap_or(0), n_soft).map_err(|e| e.to_string())?;
+            if spans.len() != 1 { return Err(format!("expected 1 image span, got {}", spans.len()).into()); }
+            let t_enc = Instant::now();
+            encoded_img = vision.encode_image(&bytes).map_err(|e| e.to_string())?;
+            eprintln!("vision encode: {:.2}s ({} soft tokens)", t_enc.elapsed().as_secs_f64(), n_soft);
+            let dim = vision.proj_dim();
+            for r in 0..n_soft {
+                embd_overrides.push((spans[0] + r, encoded_img[r * dim..(r + 1) * dim].to_vec()));
+            }
+            prompt_ids = expanded;
         }
-        prompt_ids = expanded;
     } else {
         prompt_ids = tok.encode(prompt, true);
         encoded_img = Vec::new();

@@ -28,6 +28,12 @@ pub enum Job {
     MatVec { ty: u32, weight: usize, wlen: usize, rows: usize, cols: usize, x: usize, y: usize },
     MatMat { ty: u32, weight: usize, rows: usize, cols: usize, x: usize, t: usize,
              y: usize, row_start: usize, row_count: usize },
+    /// Sequential-accumulation GEMM row range (gemma4 generic-path tensors):
+    /// same per-element accumulation order as the scoped-thread code it
+    /// replaces, so results are bitwise identical; counted as prefill
+    /// work for the phase limit.
+    SeqRows { ty: u32, weight: usize, cols: usize, row_bytes: usize, x: usize,
+              t: usize, rows: usize, y: usize, row_start: usize, row_count: usize },
 }
 
 thread_local! {
@@ -48,6 +54,10 @@ fn execute(job: Job) -> Result<(), &'static str> {
                 crate::quant::matmat_inner(ty, weight as *const u8, rows, cols,
                                            x as *const f32, t, y as *mut f32, &mut ws,
                                            row_start, row_count),
+            Job::SeqRows { ty, weight, cols, row_bytes, x, t, rows, y, row_start, row_count } =>
+                crate::quant::matmat_seq_range(ty, weight as *const u8, cols, row_bytes,
+                                               x as *const f32, t, rows, y as *mut f32,
+                                               &mut ws, row_start, row_count),
         }
     })
 }
@@ -95,7 +105,7 @@ impl Pool {
         for j in jobs {
             match j {
                 Job::MatVec { .. } => has_mv = true,
-                Job::MatMat { .. } => has_mm = true,
+                Job::MatMat { .. } | Job::SeqRows { .. } => has_mm = true,
             }
         }
         let limit = match (has_mv, has_mm) {

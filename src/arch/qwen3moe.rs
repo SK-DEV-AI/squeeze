@@ -339,14 +339,17 @@ impl<'m> Qwen3Moe<'m> {
         if let Some(moe) = l.moe {
             do_matvec(self.m, moe.gate_inp, &self.h, &mut self.router_logits, &mut self.ws)?;
             do_add_bias(self.m, moe.gate_inp_b, &mut self.router_logits, &mut self.ws.scratch)?;
-            moe_route(&self.router_logits.clone(), self.topk, self.cfg.expert_gating,
+            // Disjoint-field borrows: router_logits read while topk vecs
+            // are written (no per-token clones — final-pass A2). The
+            // expert loop copies (idx, weight) scalars out before calls.
+            moe_route(&self.router_logits, self.topk, self.cfg.expert_gating,
                       self.cfg.expert_weights_norm_eps as f32, self.cfg.expert_weights_scale,
                       &mut self.topk_idx, &mut self.topk_w);
-            let idxs = self.topk_idx.clone();
-            let ws_ = self.topk_w.clone();
             let ff = self.ff_exp;
-            for (j, &e) in idxs.iter().enumerate() {
-                let e = e as usize;
+            let n_top = self.topk_idx.len();
+            for j in 0..n_top {
+                let e = self.topk_idx[j] as usize;
+                let wgt = self.topk_w[j];
                 do_matvec_expert(self.m, moe.gate_exps, e, self.n_expert, ff, embd,
                                  &self.h, &mut self.e_gate[..ff], &mut self.ws)?;
                 do_matvec_expert(self.m, moe.up_exps, e, self.n_expert, ff, embd,
@@ -357,8 +360,7 @@ impl<'m> Qwen3Moe<'m> {
                 }
                 do_matvec_expert(self.m, moe.down_exps, e, self.n_expert, embd, ff,
                                  &self.e_mid[..ff], &mut self.tmp, &mut self.ws)?;
-                let w = ws_[j];
-                for i in 0..embd { self.acc[i] += w * self.tmp[i]; }
+                for i in 0..embd { self.acc[i] += wgt * self.tmp[i]; }
             }
         } else if let Some((g, u, d)) = l.dense {
             let ff = self.m.tensors()[g].dims[1] as usize;
@@ -388,6 +390,100 @@ impl<'m> Qwen3Moe<'m> {
             }
             do_matvec(self.m, sh.down_shexp, &self.e_mid[..sff], &mut self.tmp, &mut self.ws)?;
             for i in 0..embd { self.acc[i] += gate_s * self.tmp[i]; }
+        }
+        Ok(())
+    }
+
+    /// Grouped-by-expert FFN for prompt prefill (final-pass A2): tokens
+    /// are processed in blocks; each expert's weights are read once per
+    /// block instead of once per token. Per-token arithmetic is identical
+    /// to moe_block (same matvecs; combine in topk order into the same
+    /// accumulator sequence) so results are bitwise vs per-token dispatch.
+    /// `hh` holds the ff-normed rows for all tokens; x is updated in place.
+    fn moe_grouped_ffn(&mut self, li: usize, moe: MoeTensors, x: &mut [f32], hh: &[f32],
+                       t_count: usize, embd: usize) -> Res<()> {
+        let l = self.layers[li];
+        let ff = self.ff_exp;
+        let topk = self.topk;
+        const BLOCK: usize = 256;
+        let mut outbuf = vec![0.0f32; BLOCK * topk * embd];
+        let mut ridx = vec![0u32; BLOCK * topk];
+        let mut rw = vec![0.0f32; BLOCK * topk];
+        let mut slots: Vec<(usize, usize)> = Vec::new();
+        let mut boff = 0usize;
+        while boff < t_count {
+            let bt = BLOCK.min(t_count - boff);
+            // Route the block's tokens (same router math as moe_block).
+            for lt in 0..bt {
+                let t = boff + lt;
+                do_matvec(self.m, moe.gate_inp, &hh[t * embd..(t + 1) * embd],
+                          &mut self.router_logits, &mut self.ws)?;
+                do_add_bias(self.m, moe.gate_inp_b, &mut self.router_logits, &mut self.ws.scratch)?;
+                moe_route(&self.router_logits, topk, self.cfg.expert_gating,
+                          self.cfg.expert_weights_norm_eps as f32, self.cfg.expert_weights_scale,
+                          &mut self.topk_idx, &mut self.topk_w);
+                ridx[lt * topk..lt * topk + topk].copy_from_slice(&self.topk_idx[..topk]);
+                rw[lt * topk..lt * topk + topk].copy_from_slice(&self.topk_w[..topk]);
+            }
+            // Expert-outer compute: each expert's slices read once per block.
+            for e in 0..self.n_expert {
+                slots.clear();
+                for lt in 0..bt {
+                    for j in 0..topk {
+                        if ridx[lt * topk + j] as usize == e {
+                            slots.push((lt, j));
+                        }
+                    }
+                }
+                for &(lt, j) in &slots {
+                    let t = boff + lt;
+                    let hrow = &hh[t * embd..(t + 1) * embd];
+                    do_matvec_expert(self.m, moe.gate_exps, e, self.n_expert, ff, embd,
+                                     hrow, &mut self.e_gate[..ff], &mut self.ws)?;
+                    do_matvec_expert(self.m, moe.up_exps, e, self.n_expert, ff, embd,
+                                     hrow, &mut self.e_up[..ff], &mut self.ws)?;
+                    for i in 0..ff {
+                        let g = self.e_gate[i];
+                        self.e_mid[i] = (g / (1.0 + (-g).exp())) * self.e_up[i];
+                    }
+                    do_matvec_expert(self.m, moe.down_exps, e, self.n_expert, embd, ff,
+                                     &self.e_mid[..ff], &mut self.tmp, &mut self.ws)?;
+                    outbuf[(lt * topk + j) * embd..(lt * topk + j + 1) * embd]
+                        .copy_from_slice(&self.tmp[..embd]);
+                }
+            }
+            // Combine in topk order (identical accumulation sequence to
+            // moe_block's per-token loop), then shared expert if present.
+            for lt in 0..bt {
+                let t = boff + lt;
+                self.acc.fill(0.0);
+                for j in 0..topk {
+                    let w = rw[lt * topk + j];
+                    let o = &outbuf[(lt * topk + j) * embd..(lt * topk + j + 1) * embd];
+                    for i in 0..embd { self.acc[i] += w * o[i]; }
+                }
+                if let Some(sh) = l.shared {
+                    let sff = self.shared_ff;
+                    let hrow = &hh[t * embd..(t + 1) * embd];
+                    let gate_s = match sh.gate_inp_shexp {
+                        Some(gi) => {
+                            do_matvec(self.m, gi, hrow, &mut self.router_logits[..1], &mut self.ws)?;
+                            sigmoid(self.router_logits[0])
+                        }
+                        None => 1.0,
+                    };
+                    do_matvec(self.m, sh.gate_shexp, hrow, &mut self.e_gate[..sff], &mut self.ws)?;
+                    do_matvec(self.m, sh.up_shexp, hrow, &mut self.e_up[..sff], &mut self.ws)?;
+                    for i in 0..sff {
+                        let g = self.e_gate[i];
+                        self.e_mid[i] = (g / (1.0 + (-g).exp())) * self.e_up[i];
+                    }
+                    do_matvec(self.m, sh.down_shexp, &self.e_mid[..sff], &mut self.tmp, &mut self.ws)?;
+                    for i in 0..embd { self.acc[i] += gate_s * self.tmp[i]; }
+                }
+                for i in 0..embd { x[t * embd + i] += self.acc[i]; }
+            }
+            boff += bt;
         }
         Ok(())
     }
@@ -665,12 +761,27 @@ impl<'m> Qwen3Moe<'m> {
             }
             do_matmat(self.m, l.attn_out, &a, t_count, &mut hh, &mut self.ws)?;
             for i in 0..t_count * embd { x[i] += hh[i]; }
-            // FFN: per-token dispatch (v1).
-            for t in 0..t_count {
-                do_rmsnorm(self.m, l.ffn_norm, eps, &x[t * embd..(t + 1) * embd],
-                           &mut self.h, &mut self.norm_w)?;
-                self.moe_block(li)?;
-                for i in 0..embd { x[t * embd + i] += self.acc[i]; }
+            // FFN: grouped-by-expert dispatch for MoE layers (final-pass
+            // A2; was per-token v1 at 5.1 tok/s prefill on Franken-MoE).
+            // Expert weights are read once per (block, expert) instead of
+            // once per token; per-token arithmetic is identical to
+            // moe_block (same matvecs, same topk-order combine) so the
+            // grouped path is bitwise vs per-token dispatch.
+            if l.moe.is_some() {
+                let moe = l.moe.unwrap();
+                // ff-norm rows into hh (free after the attn residual add)
+                for t in 0..t_count {
+                    do_rmsnorm(self.m, l.ffn_norm, eps, &x[t * embd..(t + 1) * embd],
+                               &mut hh[t * embd..(t + 1) * embd], &mut self.norm_w)?;
+                }
+                self.moe_grouped_ffn(li, moe, &mut x, &hh, t_count, embd)?;
+            } else {
+                for t in 0..t_count {
+                    do_rmsnorm(self.m, l.ffn_norm, eps, &x[t * embd..(t + 1) * embd],
+                               &mut self.h, &mut self.norm_w)?;
+                    self.moe_block(li)?;
+                    for i in 0..embd { x[t * embd + i] += self.acc[i]; }
+                }
             }
         }
         if all_logits {

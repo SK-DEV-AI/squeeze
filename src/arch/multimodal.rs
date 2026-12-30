@@ -60,6 +60,9 @@ pub struct VisionTower<'m> {
     soft_norm_w_v: Vec<f32>,
     // Patch-embed weight repacked [oc][ic*patch*patch] for one GEMM.
     patch_gemm_w: Vec<f32>,
+    // Position embeddings dequantized once at load (final-pass A2:
+    // previously re-dequantized 18 MB on every encode).
+    pos_v: Vec<f32>,
 }
 
 struct LayerSmall {
@@ -151,6 +154,7 @@ impl<'m> VisionTower<'m> {
             patch_bias_v: Vec::new(),
             soft_norm_w_v: Vec::new(),
             patch_gemm_w: Vec::new(),
+            pos_v: Vec::new(),
         };
         // Dequantize small vectors once; repack patch weight for GEMM.
         let mut small = Vec::with_capacity(n_layer);
@@ -187,6 +191,7 @@ impl<'m> VisionTower<'m> {
             post_ln_b_v: tower.vec_row(tower.post_ln_b, embd)?,
             patch_bias_v: tower.vec_row(tower.patch_b, embd)?,
             soft_norm_w_v: tower.vec_row(tower.soft_norm_w, embd)?,
+            pos_v: tower.vec_row(tower.pos_w, (image_size / patch).pow(2) * embd)?,
             patch_gemm_w,
             ..tower
         })
@@ -253,7 +258,7 @@ impl<'m> VisionTower<'m> {
             quant::matmat(0, f32_bytes(&self.patch_gemm_w), embd, kk, &cols, n_tok, &mut x,
                           &mut quant::Workspace::new())
                 .map_err(|e| format!("patch-embed GEMM: {e}"))?;
-            let pos = self.vec_row(self.pos_w, n_tok * embd)?;
+            let pos = &self.pos_v;
             for p in 0..n_tok {
                 let dst = &mut x[p * embd..(p + 1) * embd];
                 let pb = &pos[p * embd..(p + 1) * embd];
@@ -450,18 +455,18 @@ impl<'m> VisionTower<'m> {
     }
 }
 
-fn dump_f32(path: &str, v: &[f32]) -> Res<()> {
+pub(crate) fn dump_f32(path: &str, v: &[f32]) -> Res<()> {
     std::fs::write(path, f32_bytes(v)).map_err(|e| format!("dump {path}: {e}"))
 }
 
-fn bytemuck_f32(b: &[u8]) -> &[f32] {
+pub(crate) fn bytemuck_f32(b: &[u8]) -> &[f32] {
     // SAFETY: GGUF f32 tensor bytes are 4-byte aligned in the mmap (tensor
     // offsets are alignment multiples) and the byte length is a multiple of 4.
     debug_assert_eq!(b.len() % 4, 0);
     unsafe { std::slice::from_raw_parts(b.as_ptr() as *const f32, b.len() / 4) }
 }
 
-fn f32_bytes(v: &[f32]) -> &[u8] {
+pub(crate) fn f32_bytes(v: &[f32]) -> &[u8] {
     // SAFETY: f32 has no padding; the byte view covers exactly the elements.
     unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, v.len() * 4) }
 }
@@ -610,7 +615,7 @@ unsafe fn gemm_f16_avx2(w16: &[u16], rows: usize, cols: usize, x: &[f32], t_coun
 
 /// GEMM dispatch: f16 weights -> AVX2 kernel when available, else
 /// quant::matmat (generic). Non-f16 weights always take the generic path.
-fn gemm_w(m: &Model, ti: usize, x: &[f32], t_count: usize, dst: &mut [f32]) -> Res<()> {
+pub(crate) fn gemm_w(m: &Model, ti: usize, x: &[f32], t_count: usize, dst: &mut [f32]) -> Res<()> {
     let t = &m.tensors()[ti];
     if t.ty != 1 {
         return do_matmat(m, ti, x, t_count, dst, &mut quant::Workspace::new());
@@ -793,7 +798,7 @@ unsafe fn pv72_avx2(acc: &mut [f32], vv: &[f32], s0: usize, embd: usize, off: us
 /// blocks of 64, jobs = (head, qblock) pulled from an atomic counter by
 /// scoped threads. `attn` rows are written disjointly per job (raw pointer,
 /// same pattern as quant::matmat pool jobs).
-fn attn_all_heads(q: &[f32], k: &[f32], v: &[f32], attn: &mut [f32],
+pub(crate) fn attn_all_heads(q: &[f32], k: &[f32], v: &[f32], attn: &mut [f32],
                   n_tok: usize, embd: usize, n_head: usize, hd: usize, scale: f32) {
     #[cfg(target_arch = "x86_64")]
     {
@@ -1073,7 +1078,7 @@ fn exp_slice(v: &mut [f32]) {
 /// gelu(x) = 0.5x(1 + tanh(z)), z = 0.79788456x(1 + 0.044715x^2),
 /// tanh(z) = 1 - 2/(exp(2z) + 1) for z in [-10, 10], saturated outside
 /// (matches gelu_tanh to ~1e-6 rel; scalar reference stays for tests).
-fn gelu_slice(v: &mut [f32]) {
+pub(crate) fn gelu_slice(v: &mut [f32]) {
     let mut scratch = vec![0.0f32; v.len().min(8192)];
     for chunk in v.chunks_mut(8192) {
         let s = &mut scratch[..chunk.len()];

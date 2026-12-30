@@ -1,4 +1,5 @@
-//! Gemma4 dense forward (CPU), text-only. Equations derived independently
+//! Gemma4 dense forward (CPU) + multimodal embedding-override seam.
+//! Equations derived independently
 //! from vendored llama.cpp src/models/gemma4.cpp and HF
 //! transformers modeling_gemma4.py (cross-checked 2026-12-27):
 //! - Per-layer-type head dims: SWA layers use key_length_swa (256),
@@ -84,6 +85,10 @@ fn matmat_seq_rows(m: &Model, ti: usize, x: &[f32], t_count: usize, dst: &mut [f
     let t = &m.tensors()[ti];
     let cols = t.dims[0] as usize;
     let rows = if t.n_dims > 1 { t.dims[1] as usize } else { 1 };
+    // C-lane SeqRows A/B (2026-12-30): pinned-pool variant measured no
+    // >=3% win in interleaved pairs (rates tracked host load, not
+    // variant) — caller reverted to scoped threads per the lane rule;
+    // pool plumbing (Job::SeqRows, quant::matmat_seq_rows_pool) kept.
     let (per, bb, _) = crate::gguf::type_block(t.ty).ok_or_else(|| format!("matmat_seq_rows {}: bad type", t.name))?;
     let row_bytes = cols / per as usize * bb as usize;
     let weight = m.tensor_bytes(t);
@@ -93,8 +98,6 @@ fn matmat_seq_rows(m: &Model, ti: usize, x: &[f32], t_count: usize, dst: &mut [f
         let mut buf = Vec::new();
         return run_range_on(weight, t.ty, &t.name, cols, row_bytes, x, t_count, rows, 0, rows, dst, &mut buf);
     }
-    // Scoped threads over disjoint row ranges; dst written via raw pointer
-    // (each thread touches only its own rows, mirroring pool Job::MatMat).
     let dst_ptr = dst.as_mut_ptr() as usize;
     let per_rows = rows.div_ceil(nthreads);
     let mut result: Res<()> = Ok(());
@@ -105,8 +108,6 @@ fn matmat_seq_rows(m: &Model, ti: usize, x: &[f32], t_count: usize, dst: &mut [f
             let r1 = (r0 + per_rows).min(rows);
             handles.push(scope.spawn(move || {
                 let mut buf = Vec::new();
-                // SAFETY of dst: this thread writes dst[tok*rows + r] only
-                // for r in [r0, r1); ranges are disjoint across threads.
                 let dst_slice = unsafe { std::slice::from_raw_parts_mut(dst_ptr as *mut f32, t_count * rows) };
                 run_range_on(weight, t.ty, &t.name, cols, row_bytes, x, t_count, rows, r0, r1, dst_slice, &mut buf)
             }));
@@ -171,6 +172,11 @@ pub struct Gemma4<'m> {
     rope_cos_full: Vec<f32>, rope_sin_full: Vec<f32>,
     ws: quant::Workspace,
     logits: Vec<f32>,
+    // Persistent prompt-inner block buffers (take/putback per call, qwen35
+    // pattern): previously q/k/v/a/g/u were allocated per layer per call
+    // (final-pass A2 alloc hot spot). Dropped on early error, like qwen35.
+    pbuf_q: Vec<f32>, pbuf_k: Vec<f32>, pbuf_v: Vec<f32>, pbuf_a: Vec<f32>,
+    pbuf_g: Vec<f32>, pbuf_u: Vec<f32>,
     /// Effective SWA rope base: metadata `rope.freq_base_swa`, else the
     /// llama.cpp hparams default 10000 (audit3 M2 — previously a missing
     /// key left the SWA rope tables zero-filled = silent Q/K zeroing).
@@ -290,6 +296,8 @@ impl<'m> Gemma4<'m> {
             rope_cos_full: vec![0.0; rope_dim_full / 2], rope_sin_full: vec![0.0; rope_dim_full / 2],
             ws: quant::Workspace::new(),
             logits: vec![0.0; vocab],
+            pbuf_q: Vec::new(), pbuf_k: Vec::new(), pbuf_v: Vec::new(), pbuf_a: Vec::new(),
+            pbuf_g: Vec::new(), pbuf_u: Vec::new(),
             swa_rope_base,
         })
     }
@@ -512,9 +520,23 @@ impl<'m> Gemma4<'m> {
     /// with token-loop-identical arithmetic per row. Shared-KV layers skip
     /// K/V compute+store and attend over the source slot, whose rows for
     /// every prompt position were written by the earlier source layer.
-    fn forward_prompt_inner(&mut self, ids: &[u32], start_pos: usize, all_logits: bool) -> Res<Vec<f32>> {
+    fn forward_prompt_inner(&mut self, ids: &[u32], start_pos: usize, all_logits: bool,
+                            embd_overrides: &[(usize, &[f32])]) -> Res<Vec<f32>> {
         if ids.is_empty() { return Err("empty prompt".into()); }
         let t_count = ids.len();
+        for w in embd_overrides.windows(2) {
+            if w[0].0 >= w[1].0 { return Err("image embedding overrides not strictly increasing".into()); }
+        }
+        if let Some(&(last, _)) = embd_overrides.last() {
+            if last >= t_count { return Err("image embedding override index out of prompt".into()); }
+        }
+        let mut is_override = vec![false; t_count];
+        for &(idx, row) in embd_overrides {
+            if row.len() != self.cfg.embedding_length as usize {
+                return Err(format!("image embedding row {idx}: {} dims, want {}", row.len(), self.cfg.embedding_length));
+            }
+            is_override[idx] = true;
+        }
         if start_pos + t_count > self.kv_cap { return Err("kv cache capacity exceeded".into()); }
         let cfg = &self.cfg;
         let embd = cfg.embedding_length as usize;
@@ -536,8 +558,17 @@ impl<'m> Gemma4<'m> {
             let (per, bb, _) = crate::gguf::type_block(t.ty).unwrap();
             let rb = embd / per as usize * bb as usize;
             let bytes = self.m.tensor_bytes(t);
+            let mut ov = embd_overrides.iter();
             for (idx, &id) in ids.iter().enumerate() {
                 if id as usize >= self.vocab { return Err("token id out of vocab".into()); }
+                // Multimodal override rows (projector output) replace the token
+                // embedding verbatim — no sqrt(embd) scaling (llama.cpp
+                // build_inp_embd bypass for encoded image embeddings).
+                if ov.clone().next().is_some_and(|(oi, _)| *oi == idx) {
+                    let (_, orow) = ov.next().unwrap();
+                    x[idx * embd..(idx + 1) * embd].copy_from_slice(orow);
+                    continue;
+                }
                 let row = &bytes[id as usize * rb..(id as usize + 1) * rb];
                 quant::dequant_row(t.ty, row, &mut x[idx * embd..(idx + 1) * embd])
                     .map_err(|e| e.to_string())?;
@@ -556,7 +587,13 @@ impl<'m> Gemma4<'m> {
             let rb = nl * ple_dim / per as usize * bb as usize;
             let bytes = self.m.tensor_bytes(rt);
             for (idx, &id) in ids.iter().enumerate() {
-                let row = &bytes[id as usize * rb..(id as usize + 1) * rb];
+                // Image positions have no token identity: llama.cpp feeds
+                // multimodal ubatches token id 0 for the per-layer raw rows
+                // (gemma4.cpp build_inp_per_layer, TAG_GEMMA4_IMG_PADDING);
+                // the proj term still uses the actual (override) embedding
+                // row via the matmat over x above.
+                let pid = if is_override[idx] { 0 } else { id };
+                let row = &bytes[pid as usize * rb..(pid as usize + 1) * rb];
                 quant::dequant_row(rt.ty, row, &mut ple_raw[idx * nl * ple_dim..(idx + 1) * nl * ple_dim])
                     .map_err(|e| e.to_string())?;
             }
@@ -600,6 +637,14 @@ impl<'m> Gemma4<'m> {
             }
         }
         let mut ple_gate_buf = vec![0.0f32; t_count * ple_dim];
+        // Persistent per-layer buffers (taken out, resized per layer,
+        // put back at fn exit; dropped on early error like qwen35 pbufs).
+        let mut qbuf = std::mem::take(&mut self.pbuf_q);
+        let mut kbuf = std::mem::take(&mut self.pbuf_k);
+        let mut vbuf = std::mem::take(&mut self.pbuf_v);
+        let mut abuf = std::mem::take(&mut self.pbuf_a);
+        let mut gbuf = std::mem::take(&mut self.pbuf_g);
+        let mut ubuf = std::mem::take(&mut self.pbuf_u);
         for li in 0..nl {
             let l = self.layers[li];
             let hd = cfg.head_dim_for(li) as usize;
@@ -612,16 +657,19 @@ impl<'m> Gemma4<'m> {
                 do_rmsnorm(self.m, l.attn_norm, eps, &x[t * embd..(t + 1) * embd],
                            &mut h[t * embd..(t + 1) * embd], &mut self.norm_w)?;
             }
-            let mut q = vec![0.0f32; t_count * q_dim];
-            let mut k: Vec<f32> = Vec::new();
-            let mut v: Vec<f32> = Vec::new();
-            do_matmat_or_rows(self.m, l.attn_q, &h, t_count, &mut q, &mut self.ws)?;
+            qbuf.resize(t_count * q_dim, 0.0);
+            let q: &mut [f32] = &mut qbuf[..t_count * q_dim];
+            do_matmat_or_rows(self.m, l.attn_q, &h, t_count, &mut *q, &mut self.ws)?;
             if cfg.has_kv(li) {
-                k = vec![0.0f32; t_count * kv_dim];
-                v = vec![0.0f32; t_count * kv_dim];
-                do_matmat_or_rows(self.m, l.attn_k.unwrap(), &h, t_count, &mut k, &mut self.ws)?;
-                do_matmat_or_rows(self.m, l.attn_v.unwrap(), &h, t_count, &mut v, &mut self.ws)?;
+                kbuf.resize(t_count * kv_dim, 0.0);
+                vbuf.resize(t_count * kv_dim, 0.0);
+                do_matmat_or_rows(self.m, l.attn_k.unwrap(), &h, t_count, &mut kbuf[..t_count * kv_dim], &mut self.ws)?;
+                do_matmat_or_rows(self.m, l.attn_v.unwrap(), &h, t_count, &mut vbuf[..t_count * kv_dim], &mut self.ws)?;
             }
+            kbuf.resize(t_count * kv_dim, 0.0);
+            vbuf.resize(t_count * kv_dim, 0.0);
+            let k: &mut [f32] = &mut kbuf[..t_count * kv_dim];
+            let v: &mut [f32] = &mut vbuf[..t_count * kv_dim];
             let qnw: Option<Vec<f32>> = match l.attn_q_norm {
                 Some(ti) => {
                     let tref = &self.m.tensors()[ti];
@@ -686,7 +734,9 @@ impl<'m> Gemma4<'m> {
                 }
             }
             // attention (own slot rows, or shared source slot rows)
-            let mut a = vec![0.0f32; t_count * q_dim];
+            abuf.resize(t_count * q_dim, 0.0);
+            let a: &mut [f32] = &mut abuf[..t_count * q_dim];
+            a.fill(0.0); // reused buffer: kv_accum adds into every head slice
             {
                 let slot = &self.slots[slot_idx];
                 debug_assert_eq!(slot.kv_dim, kv_dim);
@@ -721,7 +771,7 @@ impl<'m> Gemma4<'m> {
                     }
                 }
             }
-            do_matmat_or_rows(self.m, l.attn_out, &a, t_count, &mut h, &mut self.ws)?;
+            do_matmat_or_rows(self.m, l.attn_out, a, t_count, &mut h, &mut self.ws)?;
             for t in 0..t_count {
                 do_rmsnorm(self.m, l.attn_post_norm, eps, &h[t * embd..(t + 1) * embd],
                            &mut p[t * embd..(t + 1) * embd], &mut self.norm_w)?;
@@ -732,14 +782,16 @@ impl<'m> Gemma4<'m> {
                 do_rmsnorm(self.m, l.ffn_norm, eps, &x[t * embd..(t + 1) * embd],
                            &mut h[t * embd..(t + 1) * embd], &mut self.norm_w)?;
             }
-            let mut g = vec![0.0f32; t_count * ff];
-            let mut u = vec![0.0f32; t_count * ff];
-            do_matmat_or_rows(self.m, l.ffn_gate, &h, t_count, &mut g, &mut self.ws)?;
-            do_matmat_or_rows(self.m, l.ffn_up, &h, t_count, &mut u, &mut self.ws)?;
+            gbuf.resize(t_count * ff, 0.0);
+            ubuf.resize(t_count * ff, 0.0);
+            let g: &mut [f32] = &mut gbuf[..t_count * ff];
+            let u: &mut [f32] = &mut ubuf[..t_count * ff];
+            do_matmat_or_rows(self.m, l.ffn_gate, &h, t_count, &mut *g, &mut self.ws)?;
+            do_matmat_or_rows(self.m, l.ffn_up, &h, t_count, &mut *u, &mut self.ws)?;
             for i in 0..t_count * ff {
                 g[i] = gelu_tanh(g[i]) * u[i];
             }
-            do_matmat_or_rows(self.m, l.ffn_down, &g, t_count, &mut h, &mut self.ws)?;
+            do_matmat_or_rows(self.m, l.ffn_down, g, t_count, &mut h, &mut self.ws)?;
             for t in 0..t_count {
                 do_rmsnorm(self.m, l.ffn_post_norm, eps, &h[t * embd..(t + 1) * embd],
                            &mut p[t * embd..(t + 1) * embd], &mut self.norm_w)?;
@@ -788,6 +840,8 @@ impl<'m> Gemma4<'m> {
                     }
                 }
             }
+            self.pbuf_q = qbuf; self.pbuf_k = kbuf; self.pbuf_v = vbuf; self.pbuf_a = abuf;
+            self.pbuf_g = gbuf; self.pbuf_u = ubuf;
             return Ok(all);
         }
         let last = (t_count - 1) * embd;
@@ -801,16 +855,27 @@ impl<'m> Gemma4<'m> {
                 for l in logits.iter_mut() { *l = sc * (*l / sc).tanh(); }
             }
         }
+        self.pbuf_q = qbuf; self.pbuf_k = kbuf; self.pbuf_v = vbuf; self.pbuf_a = abuf;
+        self.pbuf_g = gbuf; self.pbuf_u = ubuf;
         Ok(logits)
     }
 
     pub fn forward_prompt(&mut self, ids: &[u32], start_pos: usize) -> Res<&[f32]> {
-        self.logits = self.forward_prompt_inner(ids, start_pos, false)?;
+        self.logits = self.forward_prompt_inner(ids, start_pos, false, &[])?;
         Ok(&self.logits)
     }
 
+    /// Multimodal prefill: `overrides` maps prompt-relative positions to
+    /// projector embedding rows (copied verbatim, unscaled; per-layer
+    /// embedding raw rows use token 0 there, llama.cpp semantics).
+    pub fn forward_prompt_embd(&mut self, ids: &[u32], start_pos: usize,
+                               overrides: &[(usize, &[f32])]) -> Res<Vec<f32>> {
+        self.logits = self.forward_prompt_inner(ids, start_pos, false, overrides)?;
+        Ok(self.logits.clone())
+    }
+
     pub fn forward_prompt_all(&mut self, ids: &[u32], start_pos: usize) -> Res<Vec<f32>> {
-        self.forward_prompt_inner(ids, start_pos, true)
+        self.forward_prompt_inner(ids, start_pos, true, &[])
     }
 }
 

@@ -906,6 +906,64 @@ pub fn matmat(ty: u32, weight: &[u8], rows: usize, cols: usize, x: &[f32], t_cou
     matmat_inner(ty, weight.as_ptr(), rows, cols, x.as_ptr(), t_count, y.as_mut_ptr(), ws, 0, rows)
 }
 
+/// Sequential-accumulation GEMM row range (A3 item 12): dequantize each
+/// weight row once, then per token accumulate strictly sequentially over
+/// columns — the exact order of gemma4's former scoped-thread
+/// `run_range_on`, so results are bitwise identical regardless of which
+/// physical rows a worker takes. Uses the caller/worker Workspace scratch.
+#[allow(clippy::too_many_arguments)]
+pub fn matmat_seq_range(ty: u32, weight: *const u8, cols: usize, row_bytes: usize,
+                        x: *const f32, t_count: usize, rows: usize, dst: *mut f32,
+                        ws: &mut Workspace, row_start: usize, row_count: usize)
+    -> Result<(), &'static str> {
+    ws.deq.resize(cols, 0.0);
+    let x_all: &[f32] = unsafe { std::slice::from_raw_parts(x, t_count * cols) };
+    let dst_all: &mut [f32] = unsafe { std::slice::from_raw_parts_mut(dst, t_count * rows) };
+    for r in row_start..row_start + row_count {
+        let row: &[u8] = unsafe { std::slice::from_raw_parts(weight.add(r * row_bytes), row_bytes) };
+        dequant_row(ty, row, &mut ws.deq)?;
+        for tok in 0..t_count {
+            let xs = &x_all[tok * cols..(tok + 1) * cols];
+            let mut acc = 0f32;
+            for j in 0..cols { acc += ws.deq[j] * xs[j]; }
+            dst_all[tok * rows + r] = acc;
+        }
+    }
+    Ok(())
+}
+
+/// Pool-submitted wrapper for `matmat_seq_range` (A3 item 12): row-split
+/// across the pinned prefill pool instead of per-call scoped-thread
+/// spawns. Same shape/work thresholds as `matmat`'s pool path and
+/// gemma4's former scoped path (work >= 2^20), so scheduling changes
+/// only in thread placement/reuse, never in arithmetic order.
+pub fn matmat_seq_rows_pool(ty: u32, weight: &[u8], cols: usize, rows: usize,
+                            x: &[f32], t_count: usize, y: &mut [f32], ws: &mut Workspace)
+    -> Result<(), &'static str> {
+    if x.len() != t_count * cols || y.len() != t_count * rows { return Err("matmat_seq shape mismatch"); }
+    if t_count == 0 { return Ok(()); }
+    let (_, bb, _) = crate::gguf::type_block(ty).ok_or(ERR)?;
+    let row_bytes = cols / crate::gguf::type_block(ty).unwrap().0 as usize * bb as usize;
+    let n = crate::pool::prefill_threads();
+    let work = (rows as u64) * (cols as u64) * (t_count as u64);
+    if n > 1 && rows >= n && work >= (1 << 20) {
+        let per = rows.div_ceil(n);
+        let mut jobs = Vec::with_capacity(n);
+        for ci in 0..n {
+            let start = ci * per;
+            if start >= rows { break; }
+            jobs.push(crate::pool::Job::SeqRows {
+                ty, weight: weight.as_ptr() as usize, cols, row_bytes,
+                x: x.as_ptr() as usize, t: t_count, rows, y: y.as_mut_ptr() as usize,
+                row_start: start, row_count: per.min(rows - start),
+            });
+        }
+        return crate::pool::pool().submit(&jobs);
+    }
+    matmat_seq_range(ty, weight.as_ptr(), cols, row_bytes, x.as_ptr(), t_count, rows,
+                     y.as_mut_ptr(), ws, 0, rows)
+}
+
 #[allow(clippy::too_many_arguments)]
 /// Unpack one packed row to signed i8 values (tile materialisation).
 /// Scales are PER BLOCK for q8/q5/q4 (each 32-block has its own f16 d) —

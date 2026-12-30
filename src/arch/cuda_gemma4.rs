@@ -68,13 +68,17 @@ impl CudaGemma4 {
         let module = crate::arch::cuda_common::load_kernel_module(&ctx)?;
         let fns = crate::arch::cuda_common::load_fns(&module, &[
             "gemv_kernel", "copy_dequant_kernel", "rmsnorm_kernel", "add_bias_kernel",
-            "add_inplace_kernel", "silu_mul_kernel", "gelu_mul_kernel", "gelu_kernel", "mul_kernel", "mul_gather_kernel", "vnorm_kernel", "mul_scalar_kernel", "copy_f32_kernel", "rope_kernel",
-            "attn_kernel_q8", "attn_kernel_q8g", "attn_kernel_q8g_graph", "attn_batched_kernel_q8", "attn_batched_kernel_q8g", "attn_fa2_kernel_q8_128", "attn_fa2_kernel_q8_256", "attn_split_kernel_q8_128", "attn_split_kernel_q8_256", "attn_split_combine_kernel", "attn_kernel_q8s128", "quantize_q8_batched_kernel", "quantize_q8_kernel", "gemv_int8_kernel", "gemv_q6k_int8_kernel", "attn_split_kernel_q8_512", "attn_split_combine512_kernel",
-            "rmsnorm_batched_kernel", "rmsnorm_batched_bf16_kernel", "gelu_mul_bf16_kernel", "attn_fa2_bf16_kernel_q8_128", "attn_fa2_bf16_kernel_q8_256", "f32_to_bf16_kernel", "gemm_mma_bf16x_64x128", "gemm_tiled_kernel", "gemm_mma_kernel", "gemm_mma_128x64", "gemm_mma_64x128", "gemm_mma_128x128", "add_bias_batched_kernel", "qknorm_kernel", "gemv_q4k_int8_kernel", "attn_fa2_kernel_q8_512", "attn_fa2_bf16_kernel_q8_512",
+            "add_inplace_kernel", "gelu_mul_kernel", "gelu_kernel", "mul_kernel", "mul_gather_kernel", "vnorm_kernel", "mul_scalar_kernel", "copy_f32_kernel", "rope_kernel",
+            "attn_kernel_q8", "attn_kernel_q8g", "attn_kernel_q8g_graph", "attn_batched_kernel_q8", "attn_batched_kernel_q8g", "attn_fa2_kernel_q8_256", "attn_split_kernel_q8_256", "attn_split_combine_kernel", "quantize_q8_batched_kernel", "quantize_q8_kernel", "gemv_int8_kernel", "gemv_q6k_int8_kernel", "attn_split_kernel_q8_512", "attn_split_combine512_kernel",
+            "rmsnorm_batched_kernel", "rmsnorm_batched_bf16_kernel", "gelu_mul_bf16_kernel", "attn_fa2_bf16_kernel_q8_256", "f32_to_bf16_kernel", "gemm_mma_bf16x_64x128", "gemm_tiled_kernel", "gemm_mma_kernel", "gemm_mma_128x64", "gemm_mma_64x128", "gemm_mma_128x128", "add_bias_batched_kernel", "qknorm_kernel", "gemv_q4k_int8_kernel", "attn_fa2_kernel_q8_512", "attn_fa2_bf16_kernel_q8_512",
             "rope_batched_kernel", "copy_rows_dequant_kernel",
             "q35_rope_partial_kernel", "q35_rope_partial_batched_kernel", "q35_rope_partial_kernel_graph",
             "copy_dequant_token_graph_kernel", "rope_kernel_graph",
-            "quantize_q8_kv_graph_kernel", "attn_kernel_q8_graph", "attn_kernel_q8s128_graph"])?;
+            "quantize_q8_kv_graph_kernel", "attn_kernel_q8_graph"])?;
+        // (final-pass A2: removed never-launched loads — silu_mul_kernel,
+        // attn_fa2{,_bf16}_kernel_q8_128, attn_split_kernel_q8_128,
+        // attn_kernel_q8s128{,_graph}; grep-verified zero launch sites
+        // in this module. Kernels remain in the cubin for other modules.)
         let nl0 = cfg.block_count as usize;
         let tensors_dev = crate::arch::cuda_common::upload_tensors(&stream, m, &(0..nl0), nl0)?;
         let common = CudaCommon::new(stream.clone(), module, fns, tensors_dev,
@@ -511,15 +515,41 @@ impl CudaGemma4 {
     }
 
     pub fn forward_prompt_cuda(&mut self, ids: &[u32], start_pos: usize) -> Res<Vec<f32>> {
-        self.forward_prompt_cuda_inner(ids, start_pos, false)
+        self.forward_prompt_cuda_inner(ids, start_pos, false, &[])
     }
     pub fn forward_prompt_cuda_all(&mut self, ids: &[u32], start_pos: usize) -> Res<Vec<f32>> {
-        self.forward_prompt_cuda_inner(ids, start_pos, true)
+        self.forward_prompt_cuda_inner(ids, start_pos, true, &[])
     }
-    fn forward_prompt_cuda_inner(&mut self, ids: &[u32], start_pos: usize, all_logits: bool) -> Res<Vec<f32>> {
+    /// Multimodal prefill (gemma4 vision lane): override rows replace token
+    /// embeddings verbatim (no sqrt(embd) scale), mirroring the CPU Gemma4
+    /// path and llama.cpp's build_inp_embd bypass. Implemented as extra
+    /// copy_rows_dequant launches over the scaled embedding buffer — no
+    /// new kernel (same pattern as CudaGemma's forward_prompt_cuda_embd).
+    /// PLE raw rows at override positions use token 0 (llama.cpp
+    /// build_inp_per_layer multimodal path); the PLE proj GEMM reads the
+    /// overwritten xbuf, so it uses the projector rows automatically.
+    pub fn forward_prompt_cuda_embd(&mut self, ids: &[u32], start_pos: usize,
+                                   overrides: &[(usize, &[f32])]) -> Res<Vec<f32>> {
+        self.forward_prompt_cuda_inner(ids, start_pos, false, overrides)
+    }
+    fn forward_prompt_cuda_inner(&mut self, ids: &[u32], start_pos: usize, all_logits: bool,
+                                 embd_overrides: &[(usize, &[f32])]) -> Res<Vec<f32>> {
         let t_count = ids.len();
         if t_count == 0 { return Err("empty prompt".into()); }
         if start_pos + t_count > self.kv_cap { return Err("kv cap exceeded".into()); }
+        for w in embd_overrides.windows(2) {
+            if w[0].0 >= w[1].0 { return Err("image embedding overrides not strictly increasing".into()); }
+        }
+        if let Some(&(last, _)) = embd_overrides.last() {
+            if last >= t_count { return Err("image embedding override index out of prompt".into()); }
+        }
+        let mut is_override = vec![false; t_count];
+        for &(idx, row) in embd_overrides {
+            if row.len() != self.cfg.embedding_length as usize {
+                return Err(format!("image embedding row {idx}: {} dims, want {}", row.len(), self.cfg.embedding_length));
+            }
+            is_override[idx] = true;
+        }
         let cfg = &self.cfg;
         let embd = cfg.embedding_length as usize;
         let nl = cfg.block_count as usize;
@@ -568,6 +598,34 @@ impl CudaGemma4 {
             crate::launch!(self.common, "mul_scalar_kernel", (grid, 1, 1), BLOCK, 0,
                     [&mut xbuf, &emb_scale, &total_i]);
         }
+        // Multimodal overrides: overwrite span rows with projector rows
+        // (unscaled). Runs of consecutive positions upload as one table.
+        // Must run before PLE assembly: the proj GEMM reads xbuf.
+        if !embd_overrides.is_empty() {
+            let mut runs: Vec<(usize, usize)> = Vec::new(); // (start, end_exclusive)
+            for &(pos, _row) in embd_overrides {
+                match runs.last_mut() {
+                    Some(last) if last.1 == pos => last.1 = pos + 1,
+                    _ => runs.push((pos, pos + 1)),
+                }
+            }
+            for (a, b) in runs {
+                let mut rows: Vec<f32> = Vec::with_capacity((b - a) * embd);
+                for &(pos, row) in embd_overrides.iter().filter(|&&(p, _)| p >= a && p < b) {
+                    rows.extend_from_slice(row);
+                }
+                let rows_dev = self.common.stream.clone_htod(&rows[..]).map_err(|e| e.to_string())?;
+                let idx: Vec<i32> = (0..(b - a) as i32).collect();
+                let idx_dev = self.common.stream.clone_htod(&idx[..]).map_err(|e| e.to_string())?;
+                let ty0 = 0i32;
+                let rb = (embd * 4) as i32;
+                let (t_i, cols_i) = ((b - a) as i32, embd as i32);
+                let grid = ((((b - a) * embd) as u32) + BLOCK - 1) / BLOCK;
+                let mut dst = xbuf.slice_mut(a * embd..b * embd);
+                crate::launch!(self.common, "copy_rows_dequant_kernel", (grid, 1, 1), BLOCK, 0,
+                        [&rows_dev, &idx_dev, &mut dst, &ty0, &rb, &t_i, &cols_i]);
+            }
+        }
         // PLE assembly (prefill): proj over scaled embeddings, segment
         // RMSNorm, raw rows, then proj += raw*scale.
         if ple_dim > 0 {
@@ -591,7 +649,10 @@ impl CudaGemma4 {
             let ti = self.globals.per_layer_tok_embd.unwrap();
             let ty = self.common.ty_of(ti) as i32;
             let rb = self.common.row_bytes(ti, nl * ple_dim) as i32;
-            let ids_i32: Vec<i32> = ids.iter().map(|&i| i as i32).collect();
+            // Image positions use token 0 raw rows (llama.cpp multimodal
+            // PLE path); placeholder ids there are overridden anyway.
+            let ids_i32: Vec<i32> = ids.iter().enumerate()
+                .map(|(idx, &i)| if is_override[idx] { 0 } else { i as i32 }).collect();
             let ids_dev = self.common.stream.clone_htod(&ids_i32[..]).map_err(|e| e.to_string())?;
             let total = (t_count * nl * ple_dim) as u32;
             let grid = (total + BLOCK - 1) / BLOCK;

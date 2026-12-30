@@ -4,7 +4,7 @@ Single checklist answering: **"optimization X — does it apply to family Y,
 and has anyone measured it there?"** Exists so no optimization is forgotten
 when a new model family is added (user concern, 2026-12-28).
 
-**Rule (standing):** when a new family/modality lane lands, the coordinator
+**Rule (standing):** when a new family/modality lane lands, the maintainer
 fills that family's column for EVERY row below before merge — ✅ applied +
 measured / ✗ measured null here / — not applicable (reason) / ⬜ untested
 (owning lane + trigger). A new-family lane's brief must point at this file.
@@ -36,7 +36,7 @@ Legend: ✅ applied+measured · 🟡 partial/env-only · ✗ measured null/rejec
 | FA2 prefill attention | ✅ | ✅ | ✅ (was stale ⬜; 2039 vs 1219 tok/s) | 🟡 implemented, ~1.00× expert-bound | ✅ hd256+512 (FA2-512 built) | ✅ | ✅ via text tower | ⬜ |
 | CUDA graphs decode | ✅ | ✅ | ✅ | ✅ Softmax/Sigmoid default-on | ✅ +1.5% | ✅ | ✅ via text tower | ⬜ |
 | Split-KV decode (≥4096 pos) | ✅ | ✅ measured 52.9 vs 33.0 tok/s @5587 (1.60×), byte-identical | ✅ | ✅ | ✅ +hd512 built | ✅ | ✅ via text tower (gemma cell) | — |
-| Windowed low-bit KV (K6/K7 cold) | 🟡 env-gated: decode beats Q8-split, VRAM realized −26.1% @32K (fits); prefill 0.37× caveat | ⬜ (+V-outlier caution) | ⬜ | ⬜ | ⬜ | ⬜ | — | — |
+| Windowed low-bit KV (K6/K7 cold) | ✅ DEFAULT ON (2048/K7; =0 escapes): decode 1.05×, prefill 0.89× @8701 unlocked, VRAM −26.1% @32K realized; graphs off when on | ⬜ (+V-outlier caution) | ⬜ | ⬜ | ⬜ | ⬜ | — | — |
 | SWA clamp (config-driven) | ✅ | ✅ | — | ✅ | ✅ per-layer-type | ✅ | ✅ via text tower | 🟡 code-present, unexercised (use_sliding_window=false) |
 
 ## Arch-specific (exist only where the architecture has the structure)
@@ -49,6 +49,7 @@ Legend: ✅ applied+measured · 🟡 partial/env-only · ✗ measured null/rejec
 | Device router + faithful glibc expf port | qwen3moe only | Softmax/Sigmoid only; SqrtSoftplus opt-in (dropped trigger) |
 | Gemma softcap / sandwich-norm / shared-KV / PLE paths | gemma2/3/4 modules | per-Gemma-generation; verify per checkpoint |
 | Vision SigLIP+projector (CPU encode ~42s post-hardening; CUDA embd hook landed — override rows via copy_rows_dequant launches, server CUDA answer byte-identical to CPU) | gemma3-4b only | new VLM = new tower research; remaining: token-prefix parity is inherent class (STATUS multimodal bullet) |
+| Gemma4 vision tower (dyn-res bicubic, ClippableLinear projector; encode 2.6s; CPU+CUDA hooks) | gemma4 E2B (E4B untested — no mmproj on disk) | audio tower = separate streaming-conformer lane (design in finalready) |
 | Embedding pooling (last-token ✅ measured / mean+CLS 🟡 unit-tested, ⬜ real-file) | embed.rs; RANK decoder head ✅ (Qwen3-Reranker) | BERT-family encoders (mean/CLS) = v2 candidate (nomic/minilm/bge) |
 | Bidirectional attention encoder | ⬜ none | BERT/XLM-R families need new encoder module; pooling code ready |
 | Recall@k harness (embeddings yardstick) | ✅ bench/recall.py (FiQA subset; default ≡ HF recall) | standing eval for any future embedder change |
