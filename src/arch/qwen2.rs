@@ -69,7 +69,7 @@ pub(crate) fn do_rmsnorm(m: &Model, ti: usize, eps: f32, x: &[f32], dst: &mut [f
 
 impl<'m> Qwen2<'m> {
     pub fn new(m: &'m Model, cfg: ArchConfig, kv_cap: usize) -> Res<Self> {
-        if cfg.arch != "qwen2" && cfg.arch != "qwen3" && cfg.arch != "llama" {
+        if !matches!(cfg.arch.as_str(), "qwen2" | "qwen3" | "llama" | "smollm3") {
             return Err(format!("qwen2 module: unsupported arch {}", cfg.arch));
         }
         let idx = |name: &str| -> Res<usize> {
@@ -114,15 +114,16 @@ impl<'m> Qwen2<'m> {
     pub fn config(&self) -> &ArchConfig { &self.cfg }
     pub fn vocab(&self) -> usize { self.vocab }
 
-    fn rope_rotate(v: &mut [f32], heads: usize, hd: usize, cos: &[f32], sin: &[f32]) {
+    fn rope_rotate(v: &mut [f32], heads: usize, hd: usize, cos: &[f32], sin: &[f32], interleaved: bool) {
         let half = hd / 2;
         for h in 0..heads {
             let base = h * hd;
             for i in 0..half {
-                let (a, b) = (v[base + i], v[base + i + half]);
+                let (ia, ib) = if interleaved { (base + 2 * i, base + 2 * i + 1) } else { (base + i, base + i + half) };
+                let (a, b) = (v[ia], v[ib]);
                 let (c, s) = (cos[i], sin[i]);
-                v[base + i] = a * c - b * s;
-                v[base + i + half] = b * c + a * s;
+                v[ia] = a * c - b * s;
+                v[ib] = b * c + a * s;
             }
         }
     }
@@ -209,12 +210,14 @@ impl<'m> Qwen2<'m> {
                 let w: Vec<f32> = self.norm_w[..hd].to_vec();
                 for h in 0..kv_heads { qk_norm_inplace(&mut self.k[h * hd..(h + 1) * hd], &w, eps); }
             }
-            if need_swa_rope && self.cfg.is_swa(li) {
-                Self::rope_rotate(&mut self.q, heads, hd, &self.rope_cos_swa, &self.rope_sin_swa);
-                Self::rope_rotate(&mut self.k, kv_heads, hd, &self.rope_cos_swa, &self.rope_sin_swa);
-            } else {
-                Self::rope_rotate(&mut self.q, heads, hd, &self.rope_cos, &self.rope_sin);
-                Self::rope_rotate(&mut self.k, kv_heads, hd, &self.rope_cos, &self.rope_sin);
+            if !self.cfg.is_no_rope_layer(li) {
+                if need_swa_rope && self.cfg.is_swa(li) {
+                    Self::rope_rotate(&mut self.q, heads, hd, &self.rope_cos_swa, &self.rope_sin_swa, self.cfg.rope_interleaved);
+                    Self::rope_rotate(&mut self.k, kv_heads, hd, &self.rope_cos_swa, &self.rope_sin_swa, self.cfg.rope_interleaved);
+                } else {
+                    Self::rope_rotate(&mut self.q, heads, hd, &self.rope_cos, &self.rope_sin, self.cfg.rope_interleaved);
+                    Self::rope_rotate(&mut self.k, kv_heads, hd, &self.rope_cos, &self.rope_sin, self.cfg.rope_interleaved);
+                }
             }
             let kv_off = (li * self.kv_cap + pos) * kv_dim;
             let kv_soff = (li * self.kv_cap + pos) * (kv_dim / 32);
@@ -398,16 +401,18 @@ impl<'m> Qwen2<'m> {
                         qk_norm_inplace(&mut k[t * kv_dim + hh * hd..t * kv_dim + (hh + 1) * hd], w, eps);
                     }
                 }
-                if need_swa_rope && self.cfg.is_swa(li) {
-                    Self::rope_rotate(&mut q[t * q_dim..(t + 1) * q_dim], heads, hd,
-                                      &cos_swa[t * half..(t + 1) * half], &sin_swa[t * half..(t + 1) * half]);
-                    Self::rope_rotate(&mut k[t * kv_dim..(t + 1) * kv_dim], kv_heads, hd,
-                                      &cos_swa[t * half..(t + 1) * half], &sin_swa[t * half..(t + 1) * half]);
-                } else {
-                    Self::rope_rotate(&mut q[t * q_dim..(t + 1) * q_dim], heads, hd,
-                                      &cos[t * half..(t + 1) * half], &sin[t * half..(t + 1) * half]);
-                    Self::rope_rotate(&mut k[t * kv_dim..(t + 1) * kv_dim], kv_heads, hd,
-                                      &cos[t * half..(t + 1) * half], &sin[t * half..(t + 1) * half]);
+                if !self.cfg.is_no_rope_layer(li) {
+                    if need_swa_rope && self.cfg.is_swa(li) {
+                        Self::rope_rotate(&mut q[t * q_dim..(t + 1) * q_dim], heads, hd,
+                                          &cos_swa[t * half..(t + 1) * half], &sin_swa[t * half..(t + 1) * half], self.cfg.rope_interleaved);
+                        Self::rope_rotate(&mut k[t * kv_dim..(t + 1) * kv_dim], kv_heads, hd,
+                                          &cos_swa[t * half..(t + 1) * half], &sin_swa[t * half..(t + 1) * half], self.cfg.rope_interleaved);
+                    } else {
+                        Self::rope_rotate(&mut q[t * q_dim..(t + 1) * q_dim], heads, hd,
+                                          &cos[t * half..(t + 1) * half], &sin[t * half..(t + 1) * half], self.cfg.rope_interleaved);
+                        Self::rope_rotate(&mut k[t * kv_dim..(t + 1) * kv_dim], kv_heads, hd,
+                                          &cos[t * half..(t + 1) * half], &sin[t * half..(t + 1) * half], self.cfg.rope_interleaved);
+                    }
                 }
                 let off = (li * self.kv_cap + start_pos + t) * kv_dim;
                 let soff = (li * self.kv_cap + start_pos + t) * (kv_dim / 32);
@@ -593,7 +598,13 @@ mod tests {
     fn rope_rotation_formula() {
         // hd=4, halves [1,2]|[3,4], cos=0.5 sin=0.866 per pair
         let mut v = [1.0f32, 2.0, 3.0, 4.0];
-        Qwen2::rope_rotate(&mut v, 1, 4, &[0.5, 0.5], &[0.8660254, 0.8660254]);
+        Qwen2::rope_rotate(&mut v, 1, 4, &[0.5, 0.5], &[0.8660254, 0.8660254], false);
+        // Interleaved (llama/smollm3 GGUF layout): pairs (0,1),(2,3)
+        let mut vi = [1.0f32, 2.0, 3.0, 4.0];
+        Qwen2::rope_rotate(&mut vi, 1, 4, &[0.5, 0.5], &[0.8660254, 0.8660254], true);
+        assert!((vi[0] - (0.5 - 2.0 * 0.8660254)).abs() < 1e-6);
+        assert!((vi[1] - (2.0 * 0.5 + 0.8660254)).abs() < 1e-6);
+        assert!((vi[2] - (3.0 * 0.5 - 4.0 * 0.8660254)).abs() < 1e-6);
         assert!((v[0] - (0.5 - 3.0 * 0.8660254)).abs() < 1e-6);
         assert!((v[2] - (1.5 + 0.8660254)).abs() < 1e-6);
     }

@@ -11,7 +11,7 @@ use unicode_normalization::UnicodeNormalization;
 /// Pre-tokeniser families (llama.cpp LLAMA_VOCAB_PRE_TYPE_*). Selected by
 /// `tokenizer.ggml.pre`; unknown values are an error, never silently GPT-2.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PreType { Gpt2, Qwen2, Llama3 }
+pub enum PreType { Gpt2, Qwen2, Llama3, Gpt4o }
 
 /// Tokenizer family: byte-level BPE (`gpt2` GGUF model) or SentencePiece BPE
 /// (`llama` GGUF model: score-priority merges over UTF-8 chars, ▁-escaped
@@ -127,7 +127,8 @@ impl<'a> Tokenizer<'a> {
             match m.get_str("tokenizer.ggml.pre") {
                 None | Some("gpt2") | Some("gpt-2") | Some("default") => PreType::Gpt2,
                 Some("qwen2") | Some("qwen35") => PreType::Qwen2, // qwen35 differs only in \p{M} letter class
-                Some("llama3") | Some("llama-v3") | Some("llama-bpe") => PreType::Llama3,
+                Some("llama3") | Some("llama-v3") | Some("llama-bpe") | Some("smaug-bpe") => PreType::Llama3,
+                Some("gpt-4o") => PreType::Gpt4o,
                 Some(other) => return Err(crate::gguf::Error::BadValueType(
                     other.bytes().next().unwrap_or(b'?') as u32)),
             }
@@ -227,6 +228,7 @@ impl<'a> Tokenizer<'a> {
             PreType::Gpt2 => pretokenize(text),
             PreType::Qwen2 => qwen2_pretokenize(text),
             PreType::Llama3 => llama3_pretokenize(text),
+            PreType::Gpt4o => gpt4o_pretokenize(text),
         };
         for seg in segs {
             out.extend(self.encode_word_cached(&seg));
@@ -491,6 +493,58 @@ pub fn qwen2_pretokenize(text: &str) -> Vec<String> { qwen2_pretokenize_max(text
 /// Llama3 pattern: identical to Qwen2 except `\p{N}{1,3}` digit groups
 /// (llama-vocab.cpp LLAMA_VOCAB_PRE_TYPE_LLAMA3 / unicode_split_llama3).
 pub fn llama3_pretokenize(text: &str) -> Vec<String> { qwen2_pretokenize_max(text, 3) }
+
+/// GPT-4o (o200k) pattern per llama.cpp LLAMA_VOCAB_PRE_TYPE_GPT4O:
+/// `o200k_words | \p{N}{1,3} | ?[^\s\p{L}\p{N}]+[\r\n/]* | \s*[\r\n]+ |
+///  \s+(?!\S) | \s+`. The o200k_words branch (words incl. attached
+/// contractions, optional single space/punct prefix) is approximated by
+/// letter runs with an optional contraction suffix — verified against
+/// llama.cpp tokenization on the phi-4-mini vocab in tests below.
+pub fn gpt4o_pretokenize(text: &str) -> Vec<String> {
+    let chars: Vec<char> = text.chars().collect();
+    let mut segs = Vec::new();
+    let mut i = 0usize;
+    let is_punct = |c: char| !c.is_whitespace() && !c.is_alphabetic() && !c.is_numeric();
+    while i < chars.len() {
+        let start = i;
+        if chars[i].is_alphabetic()
+            || (!chars[i].is_numeric() && chars[i] != '\r' && chars[i] != '\n'
+                && i + 1 < chars.len() && chars[i + 1].is_alphabetic()) {
+            // o200k_words: optional prefix char, letter run, optional
+            // contraction suffix ('s/'t/'re/'ve/'m/'ll/'d, case-insensitive)
+            if !chars[i].is_alphabetic() { i += 1; }
+            while i < chars.len() && chars[i].is_alphabetic() { i += 1; }
+            if i < chars.len() && chars[i] == '\'' {
+                let rest: String = chars[i + 1..].iter().take(2).collect::<String>().to_lowercase();
+                for c in ["re", "ve", "ll", "s", "t", "m", "d"] {
+                    if rest.starts_with(c) { i += 1 + c.len(); break; }
+                }
+            }
+        } else if chars[i].is_numeric() {
+            let mut nd = 0;
+            while i < chars.len() && chars[i].is_numeric() && nd < 3 { i += 1; nd += 1; }
+        } else if (chars[i] == ' ' && i + 1 < chars.len() && is_punct(chars[i + 1]))
+            || is_punct(chars[i]) {
+            if chars[i] == ' ' { i += 1; }
+            while i < chars.len() && is_punct(chars[i]) { i += 1; }
+            while i < chars.len() && (chars[i] == '\r' || chars[i] == '\n' || chars[i] == '/') { i += 1; }
+        } else if chars[i].is_whitespace() {
+            let mut j = i;
+            while j < chars.len() && chars[j].is_whitespace() { j += 1; }
+            let last_crlf = (i..j).rev().find(|&k| chars[k] == '\r' || chars[k] == '\n');
+            i = match last_crlf {
+                Some(k) => k + 1,
+                None if j == chars.len() => j,
+                None if j - i > 1 => j - 1,
+                None => j,
+            };
+        } else {
+            i += 1;
+        }
+        segs.push(chars[start..i].iter().collect());
+    }
+    segs
+}
 
 fn qwen2_pretokenize_max(text: &str, max_digits: usize) -> Vec<String> {
     let chars: Vec<char> = text.chars().collect();

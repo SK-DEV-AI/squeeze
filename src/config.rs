@@ -72,12 +72,18 @@ pub fn resolve_layers(m: &Model, block_count: u64) -> Result<Vec<LayerTensors>, 
 
 /// RoPE frequency scaling (`{arch}.rope.scaling.*` GGUF keys). Formulas
 /// follow HF transformers modeling_rope_utils (linear/yarn/llama3).
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum RopeScaling {
     None,
     Linear { factor: f64 },
     Yarn { factor: f64, orig_ctx: u64, attn_factor: f64, beta_fast: f64, beta_slow: f64 },
     Llama3 { factor: f64, low: f64, high: f64, orig_ctx: u64 },
+    /// Longrope (Phi-3/Phi-4-mini): per-pair frequency divisors stored as
+    /// GGUF tensors rope_factors_short/long.weight; short set applies at
+    /// seq_len ≤ orig_ctx, long set above (HF _compute_longrope_parameters;
+    /// llama.cpp selects by allocated ctx instead — consumers that need
+    /// llama.cpp parity pass the allocated ctx as seq_len).
+    Longrope { short_factors: Vec<f32>, long_factors: Vec<f32>, orig_ctx: u64, attn_factor: f32 },
 }
 
 /// Router gating function (`{arch}.expert_gating_func` GGUF U32 enum,
@@ -200,6 +206,20 @@ pub struct ArchConfig {
     /// emit `{arch}.feed_forward_length` as a scalar normally, but Gemma4
     /// shared-KV tail layers are double-wide (per-layer array).
     pub ff_lengths: Vec<u64>,
+    /// Per-pair rope frequency divisors from a `rope_freqs.weight` tensor
+    /// (llama3-style scaled GGUFs carry scaling in the tensor, not in
+    /// metadata keys — llama.cpp consumes it via get_rope_factors).
+    /// Applied in rope_freqs() when scaling is None. None = no tensor.
+    pub rope_freq_divisors: Option<Vec<f32>>,
+    /// NoPE layer step (SmolLM3: every Nth layer skips RoPE entirely);
+    /// 0 = RoPE on every layer. From `{arch}.rope.no_rope_layer_step`
+    /// metadata, else arch default (smollm3 = 4, mirroring llama.cpp).
+    pub no_rope_layer_step: u64,
+    /// RoPE pairing layout: llama/smollm3 GGUFs store Q/K interleaved
+    /// (adjacent pairs, ggml LLAMA_ROPE_TYPE_NORM); qwen2/qwen3/phi3 store
+    /// NeoX halves (LLAMA_ROPE_TYPE_NEOX). Arch-derived (llama.cpp switch
+    /// in llama-model.cpp get_rope_type equivalent).
+    pub rope_interleaved: bool,
 }
 
 /// Resolve per-layer SWA flags. Sources, in priority order:
@@ -835,6 +855,65 @@ impl ArchConfig {
             },
             other => return Err(format!("unsupported rope scaling type: {other}")),
         };
+        // Longrope (Phi-3/Phi-4-mini): GGUFs carry rope_factors_short/long
+        // tensors (per rotary-pair divisors) instead of a scaling.type key.
+        // Presence of both tensors selects Longrope (mirrors llama.cpp
+        // phi3 loader + HF _compute_longrope_parameters).
+        let read_f32_tensor = |name: &str| -> Result<Option<Vec<f32>>, String> {
+            match m.tensor(name) {
+                None => Ok(None),
+                Some(t) => {
+                    let n = t.dims[0] as usize;
+                    let mut v = vec![0.0f32; n];
+                    crate::quant::dequant_row(t.ty, m.tensor_bytes(t), &mut v)
+                        .map_err(|e| format!("{name}: {e}"))?;
+                    Ok(Some(v))
+                }
+            }
+        };
+        let rope_scaling = match (read_f32_tensor("rope_factors_short.weight")?,
+                                  read_f32_tensor("rope_factors_long.weight")?) {
+            (Some(short_factors), Some(long_factors)) => {
+                let orig_ctx = scaling_orig.max(1);
+                let attn_factor = m.get_f64(&format!("{arch}.rope.scaling.attn_factor"))
+                    .map(|a| a as f32)
+                    .unwrap_or_else(|| {
+                        let f = context_length as f64 / orig_ctx as f64;
+                        if f <= 1.0 { 1.0 } else { (1.0 + f.ln() / (orig_ctx as f64).ln()).sqrt() as f32 }
+                    });
+                if short_factors.len() != long_factors.len() || short_factors.is_empty() {
+                    return Err("rope_factors_short/long length mismatch".into());
+                }
+                if short_factors.iter().chain(long_factors.iter())
+                    .any(|x| !x.is_finite() || *x <= 0.0) {
+                    return Err("rope_factors must be finite and positive".into());
+                }
+                RopeScaling::Longrope { short_factors, long_factors, orig_ctx, attn_factor }
+            }
+            (s, l) if s.is_some() || l.is_some() => {
+                return Err("rope_factors_short/long must both be present for longrope".into());
+            }
+            _ => rope_scaling,
+        };
+        // rope_freqs.weight divisors (llama3-style tensor scaling; only for
+        // dense llama-family archs — gemma4 consumes its tensor separately
+        // via gemma4_rope_dim_full and must not be double-applied).
+        let rope_freq_divisors: Option<Vec<f32>> =
+            if matches!(rope_scaling, RopeScaling::None)
+                && matches!(arch.as_str(), "llama" | "qwen2" | "qwen3" | "smollm3" | "phi3") {
+                match read_f32_tensor("rope_freqs.weight")? {
+                    Some(v) => {
+                        if v.iter().any(|x| !x.is_finite() || *x <= 0.0) {
+                            return Err("rope_freqs.weight must be finite and positive".into());
+                        }
+                        Some(v)
+                    }
+                    None => None,
+                }
+            } else { None };
+        let no_rope_layer_step: u64 = get("rope.no_rope_layer_step")
+            .or_else(|| get("attention.no_rope_layer_step"))
+            .unwrap_or(if arch == "smollm3" { 4 } else { 0 });
         let nextn_predict_layers = get("nextn_predict_layers").unwrap_or(0);
         let trunk_layers = block_count.saturating_sub(nextn_predict_layers);
         let (layer_kinds, rope_dim_count, rope_sections, full_attention_interval, gdn) = if arch == "qwen35" {
@@ -928,7 +1007,14 @@ impl ArchConfig {
             shared_kv_layers: get("attention.shared_kv_layers").unwrap_or(0),
             embd_per_layer: get("embedding_length_per_layer_input").unwrap_or(0),
             ff_lengths: ff_lengths_for(m, &arch, block_count)?,
+            rope_freq_divisors,
+            no_rope_layer_step,
+            rope_interleaved: matches!(arch.as_str(), "llama" | "smollm3"),
         })
+    }
+    /// Is layer `li` a NoPE layer (RoPE skipped entirely)?
+    pub fn is_no_rope_layer(&self, li: usize) -> bool {
+        self.no_rope_layer_step > 0 && (li as u64 + 1) % self.no_rope_layer_step == 0
     }
     pub fn head_dim(&self) -> u64 {
         self.head_dim_override.unwrap_or(self.embedding_length / self.head_count.max(1))
@@ -974,44 +1060,66 @@ impl ArchConfig {
     /// factor for a given freq base, per self.rope_scaling. Formulas follow
     /// HF modeling_rope_utils (linear/yarn/llama3), cross-checked numerically.
     pub fn rope_freqs(&self, base: f64, rotary_dim: usize) -> (Vec<f32>, f32) {
+        self.rope_freqs_for_seq(base, rotary_dim, 0)
+    }
+    /// rope_freqs with sequence-length selection (Longrope short/long
+    /// factors; llama.cpp selects by allocated ctx — callers pass the
+    /// allocated context length for llama.cpp parity, or the true
+    /// sequence length for HF parity).
+    pub fn rope_freqs_for_seq(&self, base: f64, rotary_dim: usize, seq_len: usize) -> (Vec<f32>, f32) {
         let dim = rotary_dim as f64;
         let half = rotary_dim / 2;
         let inv: Vec<f64> = (0..half).map(|i| base.powf(-((2 * i) as f64) / dim)).collect();
-        match self.rope_scaling {
-            RopeScaling::None => (inv.iter().map(|&v| v as f32).collect(), 1.0),
+        match &self.rope_scaling {
+            RopeScaling::None => {
+                let out: Vec<f32> = inv.iter().enumerate().map(|(i, &v)| {
+                    let d = self.rope_freq_divisors.as_ref()
+                        .and_then(|ds| ds.get(i)).copied().unwrap_or(1.0);
+                    (v / d as f64) as f32
+                }).collect();
+                (out, 1.0)
+            }
+            RopeScaling::Longrope { short_factors, long_factors, orig_ctx, attn_factor } => {
+                let factors = if (seq_len as u64) > *orig_ctx { long_factors } else { short_factors };
+                let out: Vec<f32> = inv.iter().enumerate().map(|(i, &v)| {
+                    let f = factors.get(i).copied().unwrap_or(1.0);
+                    (v / f as f64) as f32
+                }).collect();
+                (out, *attn_factor)
+            }
             RopeScaling::Linear { factor } => {
-                (inv.iter().map(|&v| (v / factor) as f32).collect(), 1.0)
+                (inv.iter().map(|&v| (v / *factor) as f32).collect(), 1.0)
             }
             RopeScaling::Yarn { factor, orig_ctx, attn_factor, beta_fast, beta_slow } => {
                 let corr_dim = |rot: f64| -> f64 {
-                    (dim * (orig_ctx as f64 / (rot * 2.0 * std::f64::consts::PI)).ln()) / (2.0 * base.ln())
+                    (dim * (*orig_ctx as f64 / (rot * 2.0 * std::f64::consts::PI)).ln()) / (2.0 * base.ln())
                 };
-                let mut low = corr_dim(beta_fast).floor().max(0.0);
-                let mut high = corr_dim(beta_slow).ceil().min(dim - 1.0);
+                let mut low = corr_dim(*beta_fast).floor().max(0.0);
+                let mut high = corr_dim(*beta_slow).ceil().min(dim - 1.0);
                 if high == low { high += 0.001; }
                 let mut out = Vec::with_capacity(half);
                 for i in 0..half {
                     let pos_freq = base.powf((2 * i) as f64 / dim);
                     let inv_extra = 1.0 / pos_freq;
-                    let inv_interp = 1.0 / (factor * pos_freq);
+                    let inv_interp = 1.0 / (*factor * pos_freq);
                     let ramp = ((i as f64 - low) / (high - low)).clamp(0.0, 1.0);
                     out.push((inv_interp * ramp + inv_extra * (1.0 - ramp)) as f32);
                 }
-                (out, attn_factor as f32)
+                (out, *attn_factor as f32)
             }
             RopeScaling::Llama3 { factor, low, high, orig_ctx } => {
-                let low_wl = orig_ctx as f64 / low;
-                let high_wl = orig_ctx as f64 / high;
+                let low_wl = *orig_ctx as f64 / *low;
+                let high_wl = *orig_ctx as f64 / *high;
                 let mut out = Vec::with_capacity(half);
                 for &f in &inv {
                     let wavelen = 2.0 * std::f64::consts::PI / f;
                     let v = if wavelen > low_wl {
-                        f / factor
+                        f / *factor
                     } else if wavelen < high_wl {
                         f
                     } else {
-                        let sm = (orig_ctx as f64 / wavelen - low) / (high - low);
-                        (1.0 - sm) * (f / factor) + sm * f
+                        let sm = (*orig_ctx as f64 / wavelen - *low) / (*high - *low);
+                        (1.0 - sm) * (f / *factor) + sm * f
                     };
                     out.push(v as f32);
                 }
@@ -1038,6 +1146,7 @@ mod tests {
             rope_sections: None, full_attention_interval: None, gdn: None,
             head_dim_swa: None, rope_dim_count_swa: None, shared_kv_layers: 0,
             embd_per_layer: 0, ff_lengths: vec![1024; 4],
+            rope_freq_divisors: None, no_rope_layer_step: 0, rope_interleaved: false,
         }
     }
     #[test]
@@ -1061,6 +1170,35 @@ mod tests {
         let (f, a) = cfg_with(RopeScaling::None).rope_freqs(10000.0, 128);
         assert_eq!(a, 1.0);
         assert!((f[0] - 1.0).abs() < 1e-6 && (f[1] - 0.86596432).abs() < 1e-6, "{f:?}");
+        // Longrope (HF _compute_longrope_parameters): dim=96 (partial rotary),
+        // short factors all 1, long factors 1+i*0.5; expected values computed
+        // independently in Python: inv = 1/(factor_i * base^(2i/dim)).
+        let short = vec![1.0f32; 48];
+        let long: Vec<f32> = (0..48).map(|i| 1.0 + 0.5 * i as f32).collect();
+        let cfg = cfg_with(RopeScaling::Longrope {
+            short_factors: short, long_factors: long, orig_ctx: 4096, attn_factor: 1.1902381,
+        });
+        let (fs, a) = cfg.rope_freqs_for_seq(10000.0, 96, 4096);
+        assert!((a - 1.1902381).abs() < 1e-6, "{a}");
+        assert!((fs[0] - 1.0).abs() < 1e-6 && (fs[1] - 0.8254042).abs() < 1e-6, "{fs:?}");
+        let (fl, _) = cfg.rope_freqs_for_seq(10000.0, 96, 8192);
+        assert!((fl[0] - 1.0).abs() < 1e-6 && (fl[10] - 0.02446332).abs() < 1e-7, "{fl:?}");
+        assert!((fl[47] - 4.9450108e-6).abs() < 1e-9, "{fl:?}");
+        // rope_freqs.weight divisors: plain scaling divided per-pair.
+        let mut cfg2 = cfg_with(RopeScaling::None);
+        let mut divs = vec![1.0f32; 32];
+        for d in divs.iter_mut().skip(20) { *d = 32.0; }
+        cfg2.rope_freq_divisors = Some(divs);
+        let (fd, _) = cfg2.rope_freqs(500000.0, 64);
+        assert!((fd[0] - 1.0).abs() < 1e-6, "{fd:?}");
+        assert!((fd[20] - 8.5702555e-6).abs() < 1e-10, "{fd:?}");
+        assert!((fd[31] - 9.4183067e-8).abs() < 1e-11, "{fd:?}");
+        // NoPE step predicate (SmolLM3: layers 3,7,11... 0-indexed skip).
+        let mut cfg3 = cfg_with(RopeScaling::None);
+        cfg3.no_rope_layer_step = 4;
+        assert!(!cfg3.is_no_rope_layer(0) && !cfg3.is_no_rope_layer(2)
+            && cfg3.is_no_rope_layer(3) && cfg3.is_no_rope_layer(7)
+            && !cfg3.is_no_rope_layer(8));
     }
     use super::*;
     #[test]
