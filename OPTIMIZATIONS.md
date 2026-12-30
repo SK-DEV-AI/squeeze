@@ -4,7 +4,7 @@ Single checklist answering: **"optimization X — does it apply to family Y,
 and has anyone measured it there?"** Exists so no optimization is forgotten
 when a new model family is added (user concern, 2026-12-28).
 
-**Rule (standing):** when a new family/modality lane lands, the coordinator
+**Rule (standing):** when a new family/modality lane lands, the maintainer
 fills that family's column for EVERY row below before merge — ✅ applied +
 measured / ✗ measured null here / — not applicable (reason) / ⬜ untested
 (owning lane + trigger). A new-family lane's brief must point at this file.

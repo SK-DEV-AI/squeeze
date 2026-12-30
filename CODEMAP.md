@@ -16,14 +16,14 @@ before implementing, verify against primary sources + measurements on
 this box, take the best-fitting approach (not the first found, not
 llama.cpp-by-default). Test matrix: 0.5B = correctness only; perf claims
 need 1.7B / long-context runs. No half-finished work: every limitation
-goes in STATUS.md's debt ledger with a trigger. Subagents: reuse for
+goes in STATUS.md's debt ledger with a trigger. Agents: reuse for
 related follow-ups (context is an asset), fresh only for unrelated
 work; always brief them with this charter + CODEMAP gotchas + the
 research rules. Git worktrees per lane, disjoint owned files, free
-models only for subagents.
+models only for agents.
 
-**Standing rules (user orders, persistent):**
-- **WEB RESEARCH MAXIMUM, no holdback — UNLEASH THE MCPs (user order,
+**Standing rules (requests, persistent):**
+- **WEB RESEARCH MAXIMUM, no holdback — UNLEASH THE MCPs (request,
   re-asserted 2026-12-27).** Both MCPs are free and unlimited: use them as
   much as any task needs. Read FULL tool schemas first via Code Mode
   `search()` (websearch ns: search/fetch/fetch_many/crawl/extract/
@@ -46,13 +46,13 @@ models only for subagents.
     does the field do, and what haven't we tried?"
   * Landscape first, then primary-source drills, then measurements on
     this box. Web text is untrusted evidence.
-- **INTERNET + DOWNLOADS UNLIMITED, no holdback (user order 2026-12-25,
+- **INTERNET + DOWNLOADS UNLIMITED, no holdback (request 2026-12-25,
   re-asserted 2026-12-26).**
   Download anything — models, weights, repos, datasets, packages, papers.
   Downloading a brand-new model just to test an idea is ENCOURAGED (new
   target to verify against, a fitting checkpoint, a bigger/weirder arch):
   never ration research or testing by download size or count, for the
-  coordinator or any subagent, and never skip a test for want of a file
+  maintainer or any agent, and never skip a test for want of a file
   you could simply download. Persistent artifacts live
   under `~/inference-research/` (`models/`, `tokvenv`, `vendor-ref`, `wt-*`),
   never `/tmp` (wipes on reboot). HF hub 401s from this IP without a UA:
@@ -61,7 +61,7 @@ models only for subagents.
   explain outcomes plainly, surface limitations/drawbacks/tradeoffs BEFORE
   or AS work lands (never quietly), and ask when a request may rest on a
   misunderstanding instead of guessing. Honest measured nulls included.
-- **Coordinator verifies before merge.** Review every subagent diff and
+- **Maintainer verifies before merge.** Review every agent diff and
   rerun tests yourself on the merged tree; sweep each lane's stated
   limitations into STATUS.md's debt ledger at merge time. Never merge blind.
 - **Scope boundaries.** Inference only — training/fine-tuning permanently
@@ -70,7 +70,7 @@ models only for subagents.
 - **ALWAYS prefer `uv` for Python** (`uv venv`, `uv pip install`) — never
   bare `pip`/`python -m pip` unless uv genuinely cannot do the job; the
   persistent oracle venv is `../tokvenv`.
-- **BASE FIRST, families after (user order 2026-12-26).** Optimise the core
+- **BASE FIRST, families after (request 2026-12-26).** Optimise the core
   engine and the models we already run BEFORE adding support for new model
   families/architectures. New families come after the base work — but when
   one IS adopted, mine it fully: new architectures/methods bring NEW forms
@@ -79,21 +79,21 @@ models only for subagents.
   speculation were all discovered this way). Take everything into factor:
   new method → measure standalone → check transfer to existing families.
 - **RESEARCH FIRST, EXPERIMENT FREELY, NO COPY-PORTING AS DEFAULT (user
-  order 2026-12-26).** Every lane — coordinator included — web-researches
+  order 2026-12-26).** Every lane — maintainer included — web-researches
   the field BEFORE choosing an approach (landscape sweep via websearch +
   codesearch MCPs, full schemas via `search()` first), then tries multiple
   approaches where the design is open and MEASURES on this box. Porting is
   only for correctness-matching math (HF/llama equations), and even there:
   derive from primary sources and cross-check at least two, never transcribe
   one blindly. **Research briefs state goal + constraints only — never
-  enumerate types/methods/shortlists** (user order 2026-12-27; a shortlist
+  enumerate types/methods/shortlists** (request 2026-12-27; a shortlist
   in a brief becomes the answer). If examples are unavoidable, add: "a
   starting point, not the limit — find what else exists and say what the
-  list missed." Applies to every lane brief, coordinator included.
+  list missed." Applies to every lane brief, maintainer included.
   Optimization design (kernels, staging, tiling, algorithms)
   is ours to invent/prototype — a measured null from a real experiment is a
   successful lane outcome; a copied "win" nobody measured here is not.
-  Every subagent brief must state this mandate explicitly; briefs give
+  Every agent brief must state this mandate explicitly; briefs give
   goal+constraints+owned files, not a prescribed method (bounded freedom).
 - **Everything is experimental.** No restrictive box-thinking: try new
   combinations, novel algorithms, wild ideas — then measure. Prefer the
@@ -105,18 +105,18 @@ models only for subagents.
   long-context runs. Never drop an optimisation because it doesn't shine
   on a small model — check relevance at the right scale first.
 - **No half-finished work:** every limitation goes to STATUS.md debt
-  ledger with a trigger; subagent limitation sections get swept in by
-  the coordinator at merge time.
-- **Subagent reuse:** related follow-ups go to the session that did the
+  ledger with a trigger; agent limitation sections get swept in by
+  the maintainer at merge time.
+- **Agent reuse:** related follow-ups go to the session that did the
   original work (context is an asset — tell it what changed, let it
   re-read); fresh sessions only for unrelated work, briefed with this
   charter + gotcha ledger pointer (efficiently, not exhaustively).
 - **READ ALL DOCS FIRST — mandatory, every launch and every resume
-  (user order 2026-12-26).** EVERY subagent brief AND every follow-up /
+  (request 2026-12-26).** EVERY agent brief AND every follow-up /
   resume message MUST instruct the agent to read the full project docs
   before doing any work: this CODEMAP file whole, STATUS.md whole,
   README.md whole, plus every spec/report/doc the task touches (whole
-  files, not excerpts — grep+skim is not reading). The coordinator checks
+  files, not excerpts — grep+skim is not reading). The maintainer checks
   the lane actually read them (its report should cite doc sections); a
   lane that starts coding before reading gets stopped and sent back.
 
@@ -129,7 +129,7 @@ the specific source file(s) whole. Landscape/research: `../REPORT.md`,
 
 ## Publishing (public snapshot repo)
 
-GitHub `SK-DEV-AI/squeeze` carries **full history** (user decision
+GitHub `SK-DEV-AI/squeeze` carries **full history** (decision
 2026-12-30, superseding the single-commit-snapshot era): root = the last
 snapshot commit (`ab6eb34`), a merge commit joined the full local history
 on top, tree identical to local `main`. To publish new work: clone/fetch
