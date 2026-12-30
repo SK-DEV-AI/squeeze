@@ -274,7 +274,7 @@ fn generate(
             }
             model.forward_prompt_embd(prefill, start_pos, embd_overrides)?
         };
-        pending = sampler.sample_penalized(&logits, prompt_ids);
+        pending = sampler.sample_penalized(&logits, prompt_ids, &[]);
     }
     // Invariants: seq = logical tokens (prompt + generated so far);
     // pos = KV-filled count (tokens seq[..pos] are in KV); pending is the
@@ -423,7 +423,7 @@ fn generate(
             let logits = model.forward_token(pending, pos)?;
             pos += 1;
             *kv_len = pos;
-            pending = sampler.sample_penalized(&logits, &seq);
+            pending = sampler.sample_penalized(&logits, &seq, &generated);
             continue;
         }
         // --- verify [pending] + draft as one batched forward ---
@@ -541,7 +541,24 @@ fn write_response(w: &mut impl Write, status: u16, content_type: &str, body: &st
 }
 
 fn err_response(w: &mut impl Write, status: u16, msg: &str) -> Result<(), String> {
-    let body = format!("{{\"error\":{{\"message\":{},\"type\":\"squeeze_error\"}}}}", json_escape(msg));
+    let code = if status == 404 && msg.starts_with("model not found") {
+        "model_not_found"
+    } else {
+        match status {
+            413 => "payload_too_large",
+            431 => "headers_too_large",
+            503 => "too_many_connections",
+            _ => "invalid_request",
+        }
+    };
+    err_response_code(w, status, msg, code)
+}
+
+/// OpenAI-shaped error body: {"error":{"message","type","code"}}.
+fn err_response_code(w: &mut impl Write, status: u16, msg: &str, code: &str) -> Result<(), String> {
+    let ty = if status >= 500 { "server_error" } else { "invalid_request_error" };
+    let body = format!("{{\"error\":{{\"message\":{},\"type\":{},\"code\":{}}}}}",
+        json_escape(msg), json_escape(ty), json_escape(code));
     write_response(w, status, "application/json", &body)
 }
 
@@ -603,7 +620,9 @@ fn handle_chat(
         if let Some(c) = m.get("content") { extract_images(c, &mut images)?; }
         let content = m.get("content").map(|c| content_to_string(c)).transpose()?.unwrap_or_default();
         let tool_calls = m.get("tool_calls").cloned();
-        messages.push(Message { role, content, tool_calls });
+        let name = m.get("name").and_then(|v| v.as_str()).map(|s| s.to_string());
+        let tool_call_id = m.get("tool_call_id").and_then(|v| v.as_str()).map(|s| s.to_string());
+        messages.push(Message { role, content, tool_calls, name, tool_call_id });
     }
     let tools = body.get("tools");
     let cctx = chat::build_context(&messages, tools, true);
@@ -621,7 +640,7 @@ fn handle_chat(
     let vision = ctx.vision.clone()
         .ok_or("image input but no vision tower configured (set SQUEEZE_MMPROJ to an mmproj GGUF)")?;
     if !ctx.model.supports_image_embd() {
-        return Err("image input not supported by this backend (CPU Gemma only in the base lane)".into());
+        return Err("image input not supported by this model/backend (requires a Gemma-family model with image-embedding support)".into());
     }
     let tok_id = |name: &str| ctx.tok.tokens.iter().position(|t| *t == name.as_bytes()).map(|i| i as u32);
     let (Some(start_id), Some(end_id)) = (tok_id("<start_of_image>"), tok_id("<end_of_image>")) else {
@@ -661,20 +680,102 @@ fn finish_request(
         return err_response(w, 400, &format!(
             "prompt+max_tokens ({}+{}) exceeds --ctx {}", prompt_ids.len(), max_tokens, ctx.kv_cap));
     }
-    let temp = body.get("temperature").and_then(|v| v.as_f64()).unwrap_or(1.0) as f32;
-    let top_p = body.get("top_p").and_then(|v| v.as_f64()).unwrap_or(1.0) as f32;
-    let top_k = body.get("top_k").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
-    let seed = body.get("seed").and_then(|v| v.as_u64()).unwrap_or(0);
-    let repeat_penalty = body.get("repeat_penalty").and_then(|v| v.as_f64()).unwrap_or(1.0) as f32;
+    // --- Client-visible knobs: honored correctly or rejected loudly
+    // (400) — never silently ignored (final-pass audit). `repeat_penalty`
+    // and `top_k` are squeeze extensions kept for llama.cpp-style clients.
+    for name in ["temperature", "top_p", "presence_penalty", "frequency_penalty", "repeat_penalty"] {
+        if let Some(v) = body.get(name) {
+            if v.as_f64().is_none() {
+                return err_response_code(w, 400, &format!("{name} must be a number"), "invalid_request");
+            }
+        }
+    }
+    let temp_f = body.get("temperature").and_then(|v| v.as_f64()).unwrap_or(1.0);
+    if !temp_f.is_finite() || !(0.0..=2.0).contains(&temp_f) {
+        return err_response_code(w, 400, "temperature must be in [0, 2]", "invalid_request");
+    }
+    let top_p_f = body.get("top_p").and_then(|v| v.as_f64()).unwrap_or(1.0);
+    if !top_p_f.is_finite() || !(top_p_f > 0.0 && top_p_f <= 1.0) {
+        return err_response_code(w, 400, "top_p must be in (0, 1]", "invalid_request");
+    }
+    let presence_penalty_f = body.get("presence_penalty").and_then(|v| v.as_f64()).unwrap_or(0.0);
+    let frequency_penalty_f = body.get("frequency_penalty").and_then(|v| v.as_f64()).unwrap_or(0.0);
+    for (name, v) in [("presence_penalty", presence_penalty_f), ("frequency_penalty", frequency_penalty_f)] {
+        if !v.is_finite() || !(-2.0..=2.0).contains(&v) {
+            return err_response_code(w, 400, &format!("{name} must be in [-2, 2]"), "invalid_request");
+        }
+    }
+    let repeat_penalty_f = body.get("repeat_penalty").and_then(|v| v.as_f64()).unwrap_or(1.0);
+    if !repeat_penalty_f.is_finite() || repeat_penalty_f <= 0.0 {
+        return err_response_code(w, 400, "repeat_penalty must be > 0", "invalid_request");
+    }
+    let temp = temp_f as f32;
+    let top_p = top_p_f as f32;
+    let repeat_penalty = repeat_penalty_f as f32;
+    let top_k = match body.get("top_k") {
+        None => 0,
+        Some(v) => match v.as_u64() {
+            Some(n) => n as usize,
+            None => return err_response_code(w, 400, "top_k must be a non-negative integer", "invalid_request"),
+        },
+    };
+    let seed: u64 = match body.get("seed") {
+        None => 0,
+        Some(Json::Num(n)) if n.fract() == 0.0 && n.is_finite() => *n as i64 as u64,
+        Some(_) => return err_response_code(w, 400, "seed must be an integer", "invalid_request"),
+    };
+    // logprobs / n: not implemented — loud rejection, never silent drop.
+    let logprobs_on = matches!(body.get("logprobs"), Some(Json::Bool(true)))
+        || body.get("logprobs").and_then(|v| v.as_f64()).map(|n| n > 0.0).unwrap_or(false);
+    if logprobs_on {
+        return err_response_code(w, 400, "logprobs is not supported by this server", "unsupported_parameter");
+    }
+    if let Some(v) = body.get("n") {
+        if v.as_u64() != Some(1) {
+            return err_response_code(w, 400, "n>1 is not supported (single choice only)", "unsupported_parameter");
+        }
+    }
+    // stop sequences (audit M1): string or ≤4 non-empty strings.
+    let mut stop_seqs: Vec<String> = Vec::new();
+    match body.get("stop") {
+        None => {}
+        Some(Json::Str(s)) => {
+            if s.is_empty() {
+                return err_response_code(w, 400, "stop sequences must be non-empty", "invalid_request");
+            }
+            stop_seqs.push(s.clone());
+        }
+        Some(Json::Arr(a)) => {
+            if a.len() > 4 {
+                return err_response_code(w, 400, "at most 4 stop sequences allowed", "invalid_request");
+            }
+            for item in a {
+                match item.as_str() {
+                    Some(s) if !s.is_empty() => stop_seqs.push(s.to_string()),
+                    _ => return err_response_code(w, 400, "stop sequences must be non-empty strings", "invalid_request"),
+                }
+            }
+        }
+        Some(_) => return err_response_code(w, 400, "stop must be a string or array of strings", "invalid_request"),
+    }
+    let include_usage = match body.get("stream_options") {
+        None => false,
+        Some(Json::Obj(_)) => body.get("stream_options")
+            .and_then(|o| o.get("include_usage")).and_then(|v| v.as_bool()).unwrap_or(false),
+        Some(_) => return err_response_code(w, 400, "stream_options must be an object", "invalid_request"),
+    };
     let mut sampler = Sampler::new(temp, top_k, top_p, seed, repeat_penalty);
+    sampler.set_penalties(presence_penalty_f as f32, frequency_penalty_f as f32);
     let id = format!("chatcmpl-{}", unix_now());
     let created = unix_now();
     let model_name = ctx.model_name.clone();
     let prompt_len = prompt_ids.len();
 
-    let mut utf8_buf: Vec<u8> = Vec::new();
-    let mut text_accum = String::new();
-    let mut sent_role = false;
+    // Unified generation sink state: accumulated decoded text, bytes
+    // already streamed, stop-match offset (see sink below).
+    let mut gen_text = String::new();
+    let mut emitted = 0usize;
+    let mut stop_hit: Option<usize> = None;
     if stream {
         if write!(w, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\nCache-Control: no-cache\r\n\r\n").is_err() {
             return Ok(()); // client already gone; don't burn a generation
@@ -686,75 +787,100 @@ fn finish_request(
     let out = {
         let w_ref = &mut *w;
         let tok_ref = &ctx.tok;
-        let allow_spec = temp == 0.0 && repeat_penalty == 1.0 && std::env::var_os("SQUEEZE_NO_SPEC").is_none();
+        // Speculation verifies with raw argmax: disable it whenever a
+        // client knob (stop / presence / frequency / repeat penalties)
+        // could make accepted tokens diverge from penalized sampling.
+        let allow_spec = temp == 0.0 && repeat_penalty == 1.0 && presence_penalty_f == 0.0
+            && frequency_penalty_f == 0.0 && stop_seqs.is_empty()
+            && std::env::var_os("SQUEEZE_NO_SPEC").is_none();
         generate(&mut *ctx.model, tok_ref, &mut ctx.history, &mut ctx.history_kv_len, &prompt_ids,
                  max_tokens, &mut sampler, allow_spec, embd_overrides, |tid| {
-            // decode incrementally: emit only valid UTF-8 prefix
             let piece = tok_ref.decode(&[tid]);
-            if stream {
-                utf8_buf.extend_from_slice(piece.as_bytes());
-                let valid_up_to = match std::str::from_utf8(&utf8_buf) {
-                    Ok(_) => utf8_buf.len(),
-                    Err(e) => e.valid_up_to(),
-                };
-                if valid_up_to > 0 {
-                    let s = String::from_utf8_lossy(&utf8_buf[..valid_up_to]).into_owned();
-                    utf8_buf.drain(..valid_up_to);
-                    let delta = if is_chat {
-                        format!("{{\"role\":\"assistant\",\"content\":{}}}", json_escape(&s))
-                    } else { format!("{{\"text\":{}}}", json_escape(&s)) };
-                    let chunk = format!("data: {{\"id\":{},\"object\":{},\"created\":{},\"model\":{},\"choices\":[{{\"index\":0,\"delta\":{},\"finish_reason\":null}}]}}\n\n",
-                        json_escape(&id), json_escape(if is_chat { "chat.completion.chunk" } else { "text_completion.chunk" }),
-                        created, json_escape(&model_name), delta);
-                    if write!(w_ref, "{chunk}").is_err() || w_ref.flush().is_err() {
-                        return false; // disconnected: abort generation
+            gen_text.push_str(&piece);
+            // Stop match (earliest occurrence wins); streaming holds back
+            // any suffix that is a proper prefix of a stop sequence.
+            let hit = stop_seqs.iter().filter_map(|s| gen_text.find(s.as_str())).min();
+            let safe_end = match hit {
+                Some(i) => { stop_hit = Some(i); i }
+                None => {
+                    let mut hold = 0usize;
+                    for s in &stop_seqs {
+                        let maxk = s.len().min(gen_text.len());
+                        for k in (1..maxk).rev() {
+                            if gen_text.ends_with(&s[..k]) { hold = hold.max(k); break; }
+                        }
                     }
-                    sent_role = true;
+                    gen_text.len() - hold
                 }
-            } else {
-                text_accum.push_str(&piece);
+            };
+            if stream && safe_end > emitted {
+                let s = &gen_text[emitted..safe_end];
+                let delta = if is_chat {
+                    format!("{{\"role\":\"assistant\",\"content\":{}}}", json_escape(s))
+                } else { format!("{{\"text\":{}}}", json_escape(s)) };
+                let chunk = format!("data: {{\"id\":{},\"object\":{},\"created\":{},\"model\":{},\"choices\":[{{\"index\":0,\"delta\":{},\"finish_reason\":null}}]}}\n\n",
+                    json_escape(&id), json_escape(if is_chat { "chat.completion.chunk" } else { "text_completion.chunk" }),
+                    created, json_escape(&model_name), delta);
+                if write!(w_ref, "{chunk}").is_err() || w_ref.flush().is_err() {
+                    return false; // disconnected: abort generation
+                }
+                emitted = safe_end;
             }
-            true
+            stop_hit.is_none()
         })?
     };
-    let _ = sent_role;
-    if out.aborted { return Ok(()); } // client disconnected; nothing to send
+    let finish_reason: &str = if stop_hit.is_some() { "stop" } else { out.finish };
+    if out.aborted && stop_hit.is_none() { return Ok(()); } // client disconnected; nothing to send
     if stream {
-        if !utf8_buf.is_empty() {
-            let s = String::from_utf8_lossy(&utf8_buf).into_owned();
+        let end = stop_hit.unwrap_or(gen_text.len());
+        if end > emitted {
+            let s = &gen_text[emitted..end];
             let delta = if is_chat {
-                format!("{{\"content\":{}}}", json_escape(&s))
-            } else { format!("{{\"text\":{}}}", json_escape(&s)) };
+                format!("{{\"content\":{}}}", json_escape(s))
+            } else { format!("{{\"text\":{}}}", json_escape(s)) };
             let chunk = format!("data: {{\"id\":{},\"object\":{},\"created\":{},\"model\":{},\"choices\":[{{\"index\":0,\"delta\":{},\"finish_reason\":null}}]}}\n\n",
                 json_escape(&id), json_escape(if is_chat { "chat.completion.chunk" } else { "text_completion.chunk" }),
                 created, json_escape(&model_name), delta);
             let _ = write!(w, "{chunk}");
         }
         let delta = if is_chat { "{}".to_string() } else { format!("{{\"text\":\"\"}}") };
-        let chunk = format!("data: {{\"id\":{},\"object\":{},\"created\":{},\"model\":{},\"choices\":[{{\"index\":0,\"delta\":{},\"finish_reason\":{}}}]}}\n\ndata: [DONE]\n\n",
+        let mut tail = format!("data: {{\"id\":{},\"object\":{},\"created\":{},\"model\":{},\"choices\":[{{\"index\":0,\"delta\":{},\"finish_reason\":{}}}]}}\n\n",
             json_escape(&id), json_escape(if is_chat { "chat.completion.chunk" } else { "text_completion.chunk" }),
-            created, json_escape(&model_name), delta, json_escape(out.finish));
-        write!(w, "{chunk}").map_err(|e| e.to_string())?;
+            created, json_escape(&model_name), delta, json_escape(finish_reason));
+        if include_usage {
+            let usage = ctx.usage(prompt_len, out.ids.len(), out.cached_tokens);
+            tail.push_str(&format!("data: {{\"id\":{},\"object\":{},\"created\":{},\"model\":{},\"choices\":[],\"usage\":{}}}\n\n",
+                json_escape(&id), json_escape(if is_chat { "chat.completion.chunk" } else { "text_completion.chunk" }),
+                created, json_escape(&model_name), json::stringify(&usage)));
+        }
+        tail.push_str("data: [DONE]\n\n");
+        write!(w, "{tail}").map_err(|e| e.to_string())?;
         return Ok(());
     }
-    text_accum = ctx.tok.decode_seq(&out.ids);
-    // strip literal eos text if decoder emitted it (eos id excluded from ids
-    // text by filtering): decode excludes nothing; remove trailing special.
-    if let Some(eos) = ctx.tok.eos_id {
-        if out.ids.last() == Some(&eos) {
-            let content_ids = &out.ids[..out.ids.len() - 1];
-            text_accum = ctx.tok.decode_seq(content_ids);
+    // Stop hit: output is the sink-accumulated text before the stop
+    // sequence (ids may contain tokens past the stop point). Otherwise
+    // decode the ids, stripping a trailing literal eos.
+    let text_accum = if let Some(i) = stop_hit {
+        gen_text[..i].to_string()
+    } else {
+        let mut t = ctx.tok.decode_seq(&out.ids);
+        if let Some(eos) = ctx.tok.eos_id {
+            if out.ids.last() == Some(&eos) {
+                let content_ids = &out.ids[..out.ids.len() - 1];
+                t = ctx.tok.decode_seq(content_ids);
+            }
         }
-    }
+        t
+    };
     let usage = ctx.usage(prompt_len, out.ids.len(), out.cached_tokens);
     let body_json = if is_chat {
         format!("{{\"id\":{},\"object\":\"chat.completion\",\"created\":{},\"model\":{},\"choices\":[{{\"index\":0,\"message\":{{\"role\":\"assistant\",\"content\":{}}},\"finish_reason\":{}}}],\"usage\":{}}}",
             json_escape(&id), created, json_escape(&model_name), json_escape(&text_accum),
-            json_escape(out.finish), json::stringify(&usage))
+            json_escape(finish_reason), json::stringify(&usage))
     } else {
         format!("{{\"id\":{},\"object\":\"text_completion\",\"created\":{},\"model\":{},\"choices\":[{{\"index\":0,\"text\":{},\"finish_reason\":{}}}],\"usage\":{}}}",
             json_escape(&id), created, json_escape(&model_name), json_escape(&text_accum),
-            json_escape(out.finish), json::stringify(&usage))
+            json_escape(finish_reason), json::stringify(&usage))
     };
     write_response(w, 200, "application/json", &body_json)
 }
@@ -763,6 +889,22 @@ fn finish_request(
 /// |[int]|[int], "dimensions"?} -> {"object":"list","data":[{"object":
 /// "embedding","index":i,"embedding":[...]}],"model":...,"usage":{...}}.
 /// `dimensions` truncates + renormalises (MRL; Qwen3-Embedding supports it).
+/// Standard base64 (with padding) — OpenAI `encoding_format:"base64"`
+/// embeddings are little-endian f32 bytes in this encoding.
+fn b64_encode(data: &[u8]) -> String {
+    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity((data.len() + 2) / 3 * 4);
+    for chunk in data.chunks(3) {
+        let b = [chunk[0], *chunk.get(1).unwrap_or(&0), *chunk.get(2).unwrap_or(&0)];
+        let n = ((b[0] as u32) << 16) | ((b[1] as u32) << 8) | b[2] as u32;
+        out.push(T[(n >> 18) as usize & 63] as char);
+        out.push(T[(n >> 12) as usize & 63] as char);
+        out.push(if chunk.len() > 1 { T[(n >> 6) as usize & 63] as char } else { '=' });
+        out.push(if chunk.len() > 2 { T[n as usize & 63] as char } else { '=' });
+    }
+    out
+}
+
 fn handle_embeddings(
     lm: &mut LoadedModel, canonical: &str, w: &mut impl Write, body: &Json,
 ) -> Result<(), String> {
@@ -772,18 +914,24 @@ fn handle_embeddings(
     if emb.pooling() == Pooling::Rank || emb.is_reranker() {
         return Err(format!("model {canonical} is a reranker; use POST /v1/rerank"));
     }
+    let encoding_format = body.get("encoding_format").and_then(|v| v.as_str()).unwrap_or("float");
+    if encoding_format != "float" && encoding_format != "base64" {
+        return Err(format!("unsupported encoding_format {encoding_format:?} (float|base64)"));
+    }
     let input = body.get("input").ok_or("missing input")?;
     // Token-id inputs bypass prepare_ids (already tokenised by the client).
     let mut seqs: Vec<Vec<u32>> = Vec::new();
     let mut prompt_tokens = 0usize;
     match input {
         Json::Str(s) => {
+            if s.is_empty() { return Err("input string must not be empty".into()); }
             let ids = emb.prepare_ids(&mut lm.tok, s)?;
             prompt_tokens += ids.len();
             seqs.push(ids);
         }
         Json::Arr(a) if !a.is_empty() && a.iter().all(|v| v.as_str().is_some()) => {
             for v in a {
+                if v.as_str().unwrap().is_empty() { return Err("input string must not be empty".into()); }
                 let ids = emb.prepare_ids(&mut lm.tok, v.as_str().unwrap())?;
                 prompt_tokens += ids.len();
                 seqs.push(ids);
@@ -822,8 +970,14 @@ fn handle_embeddings(
     eprintln!("embeddings: {} input(s), {prompt_tokens} tokens in {:.3}s ({:.1} tok/s)",
         embs.len(), t0.elapsed().as_secs_f64(), prompt_tokens as f64 / t0.elapsed().as_secs_f64().max(1e-9));
     let data = embs.iter().enumerate().map(|(i, e)| {
-        let vals = e.iter().map(|v| format!("{v}")).collect::<Vec<_>>().join(",");
-        format!("{{\"object\":\"embedding\",\"index\":{i},\"embedding\":[{vals}]}}")
+        if encoding_format == "base64" {
+            let mut bytes = Vec::with_capacity(e.len() * 4);
+            for v in e.iter() { bytes.extend_from_slice(&v.to_le_bytes()); }
+            format!("{{\"object\":\"embedding\",\"index\":{i},\"embedding\":{}}}", json_escape(&b64_encode(&bytes)))
+        } else {
+            let vals = e.iter().map(|v| format!("{v}")).collect::<Vec<_>>().join(",");
+            format!("{{\"object\":\"embedding\",\"index\":{i},\"embedding\":[{vals}]}}")
+        }
     }).collect::<Vec<_>>().join(",");
     let resp = format!("{{\"object\":\"list\",\"data\":[{data}],\"model\":{},\"usage\":{{\"prompt_tokens\":{prompt_tokens},\"total_tokens\":{prompt_tokens}}}}}",
         json_escape(canonical));
@@ -860,6 +1014,17 @@ fn handle_rerank(
         _ => return Err("documents must be a string or array of strings".into()),
     }
     if docs.is_empty() { return Err("empty documents".into()); }
+    let top_n: Option<usize> = match body.get("top_n") {
+        None => None,
+        Some(v) => match v.as_u64() {
+            Some(n) if n >= 1 => Some(n as usize),
+            _ => return Err("top_n must be a positive integer".into()),
+        },
+    };
+    let return_docs = match body.get("return_documents") {
+        None => true,
+        Some(v) => v.as_bool().ok_or("return_documents must be a boolean")?,
+    };
     let prompts: Vec<String> = docs.iter().map(|d| emb.rerank_prompt(&query, d)).collect();
     let mut seqs: Vec<Vec<u32>> = Vec::with_capacity(prompts.len());
     let mut prompt_tokens = 0usize;
@@ -876,9 +1041,13 @@ fn handle_rerank(
     let mut order: Vec<usize> = (0..docs.len()).collect();
     order.sort_by(|&a, &b| scores[b].partial_cmp(&scores[a]).unwrap_or(std::cmp::Ordering::Equal)
         .then(a.cmp(&b)));
-    let results = order.iter().map(|&i| {
-        format!("{{\"index\":{i},\"relevance_score\":{},\"document\":{{\"text\":{}}}}}",
-            scores[i], json_escape(&docs[i]))
+    let results = order.iter().take(top_n.unwrap_or(usize::MAX)).map(|&i| {
+        if return_docs {
+            format!("{{\"index\":{i},\"relevance_score\":{},\"document\":{{\"text\":{}}}}}", 
+                scores[i], json_escape(&docs[i]))
+        } else {
+            format!("{{\"index\":{i},\"relevance_score\":{}}}", scores[i])
+        }
     }).collect::<Vec<_>>().join(",");
     let resp = format!("{{\"model\":{},\"object\":\"list\",\"results\":[{results}],\"usage\":{{\"prompt_tokens\":{prompt_tokens},\"total_tokens\":{prompt_tokens}}}}}",
         json_escape(canonical));
@@ -989,6 +1158,9 @@ fn load_model(model_file: &'static Model, kv_cap_req: usize, cuda: bool) -> Resu
         }
         _ => None,
     };
+    if vision.is_some() && !decoder.supports_image_embd() {
+        eprintln!("warning: SQUEEZE_MMPROJ vision tower loaded but model {model_name} does not support image embeddings; image requests to it will fail loudly");
+    }
     eprintln!("loaded model {model_name} (ctx {kv_cap})");
     Ok(LoadedModel { model: decoder, embedder, vision, tok, template, history: Vec::new(), history_kv_len: 0, model_name, kv_cap })
 }
