@@ -105,6 +105,12 @@ concrete mix proposal (optional, user-gated).
   were based on the same misreading and are superseded.
 - `bias_batched` missing type argument in cuda_qwen35 (unreachable on
   current files; fixed by CudaCommon unification).
+- `f32_to_f16_bits` subnormal shift wrong (`14-exp` vs `-exp-1`): every
+  subnormal Q8 scale flushed to 0, silently zeroing near-zero KV blocks
+  (found by final-quality randomized roundtrip test, 2026-12-29).
+- `quantize_q8_0_block` used `round()` (half-away) vs ggml `rintf`
+  (ties-to-even, as in our CUDA kernels): CPU KV bytes could differ from
+  CUDA path on exact-half codes. Fixed to `round_ties_even`.
 - Owner's `libm` `expf` vs CUDA `expf` last-ulp divergence in MoE router
   (1/3072) — solved by faithful port of this box's glibc expf (0
   mismatches over ~18M inputs vs host).
