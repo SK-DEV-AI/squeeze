@@ -1468,6 +1468,87 @@ struct OutTensor {
     size_bytes: u64,
 }
 
+/// Embedding/reranker detection (subset of llama.cpp conversion/base.py
+/// `_try_set_pooling_type` + qwen.py rerank detection): sentence-
+/// transformers `modules.json` Pooling module, `embedding_config.json`,
+/// or Qwen3-Reranker name/README/architecture hints. Undetectable
+/// pooling layouts in such dirs are loud errors, never silent
+/// generator conversion.
+struct PoolingInfo {
+    pooling_type: u32, // GGUF: 1 mean, 2 cls, 3 last, 4 rank
+    rerank: bool,
+}
+
+fn detect_pooling(hf_dir: &Path, cfg: &Json) -> Result<Option<PoolingInfo>> {
+    // Qwen3 reranker (vendored qwen.py _is_qwen3_reranker, mirrored).
+    let arch0 = cfg.get("architectures")
+        .and_then(|a| a.as_arr())
+        .and_then(|a| a.first())
+        .and_then(|a| a.as_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let mut hints: Vec<String> = vec![arch0.clone()];
+    for k in ["_name_or_path", "model_type"] {
+        if let Some(s) = opt_str(cfg, &[k]) { hints.push(s.to_ascii_lowercase()); }
+    }
+    if let Some(n) = hf_dir.file_name().map(|s| s.to_string_lossy().to_ascii_lowercase()) {
+        hints.push(n);
+    }
+    let readme = std::fs::read_to_string(hf_dir.join("README.md"))
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let is_rerank = arch0.contains("sequenceclassification")
+        || readme.contains("# qwen3-reranker")
+        || readme.contains("# qwen3-vl-reranker")
+        || hints.iter().any(|h| h.contains("qwen3-reranker") || h.contains("qwen3-vl-reranker"));
+    if is_rerank {
+        return Ok(Some(PoolingInfo { pooling_type: 4, rerank: true }));
+    }
+    // sentence-transformers layout: modules.json -> Pooling module dir.
+    let modules_path = hf_dir.join("modules.json");
+    if modules_path.is_file() {
+        let text = std::fs::read_to_string(&modules_path)
+            .map_err(|e| format!("cannot read {}: {e}", modules_path.display()))?;
+        let doc = crate::json::parse(&text)?;
+        if let Some(mods) = doc.as_arr() {
+            for m in mods {
+                let ty = opt_str(m, &["type"]).unwrap_or_default();
+                if ty.ends_with("Pooling") {
+                    let rel = opt_str(m, &["path"])
+                        .ok_or("modules.json Pooling entry without path")?;
+                    let pcfg = json_file(&hf_dir.join(&rel).join("config.json"))?;
+                    let b = |k: &str| pcfg.get(k).and_then(|v| v.as_bool()).unwrap_or(false);
+                    let pt = if b("pooling_mode_mean_tokens") { 1 }
+                        else if b("pooling_mode_cls_token") { 2 }
+                        else if b("pooling_mode_lasttoken") { 3 }
+                        else {
+                            match opt_str(&pcfg, &["pooling_mode"]).as_deref() {
+                                Some("mean") => 1,
+                                Some("cls") => 2,
+                                Some("lasttoken") => 3,
+                                other => return Err(format!(
+                                    "embedding conversion: unsupported pooling_mode {other:?} (mean/cls/lasttoken only; use official GGUF)")),
+                            }
+                        };
+                    return Ok(Some(PoolingInfo { pooling_type: pt, rerank: false }));
+                }
+            }
+            return Err("embedding conversion: modules.json present but no Pooling module found (unsupported layout; use official GGUF)".into());
+        }
+    }
+    let emb_cfg = hf_dir.join("embedding_config.json");
+    if emb_cfg.is_file() {
+        let doc = json_file(&emb_cfg)?;
+        match opt_str(&doc, &["pooling"]).as_deref() {
+            Some("last_token") => return Ok(Some(PoolingInfo { pooling_type: 3, rerank: false })),
+            Some(other) => return Err(format!(
+                "embedding conversion: unsupported embedding_config.json pooling {other:?} (use official GGUF)")),
+            None => {}
+        }
+    }
+    Ok(None)
+}
+
 /// llama.cpp generate_extra_tensors(LlamaModel): rope_freqs factors for
 /// rope_type "llama3", as f32 bytes (tensor `rope_freqs.weight`).
 fn llama3_rope_freqs(rope: &RopeCfg, theta: f64, head_dim: u64) -> Result<Vec<u8>> {
@@ -1802,6 +1883,9 @@ pub fn convert(hf_dir: &Path, out_path: &Path) -> Result<Report> {
         tok.add_space_prefix = Some(false);
     }
 
+    // Embedding/reranker detection (loud on unsupported layouts).
+    let pooling = detect_pooling(hf_dir, &cfg)?;
+
     // ---- metadata ----
     let arch = params.arch.clone();
     let get = |suffix: &str| format!("{arch}.{suffix}");
@@ -1860,6 +1944,13 @@ pub fn convert(hf_dir: &Path, out_path: &Path) -> Result<Report> {
     if let Some(sc) = params.final_logit_softcapping {
         meta.push((get("final_logit_softcapping"), Meta::F32(sc as f32)));
     }
+    if let Some(p) = &pooling {
+        meta.push((get("pooling_type"), Meta::U32(p.pooling_type)));
+        if p.rerank {
+            meta.push((get("classifier.output_labels"),
+                       Meta::StrArr(vec!["yes".into(), "no".into()])));
+        }
+    }
     // Rope scaling metadata mirrors llama.cpp base.py; the squeeze runtime
     // applies linear/yarn/llama3 scaling from these keys (config.rs
     // rope_freqs). Longrope is written but rejected at load (loud error).
@@ -1901,7 +1992,22 @@ pub fn convert(hf_dir: &Path, out_path: &Path) -> Result<Report> {
             eprintln!("warning: rope_type {rope_type_l}: written, but squeeze rejects longrope at load");
         }
         "llama3" => {
-            eprintln!("warning: rope_type llama3: rope_freqs tensor written for llama.cpp compatibility");
+            // Keys for the squeeze runtime (config.rs parses type llama3);
+            // the rope_freqs tensor below serves llama.cpp (its runtime
+            // prefers the tensor when present). Same HF params both ways.
+            meta.push((get("rope.scaling.type"), Meta::Str("llama3".into())));
+            if let Some(f) = params.rope.factor {
+                meta.push((get("rope.scaling.factor"), Meta::F32(f as f32)));
+            }
+            if let Some(x) = params.rope.low_freq_factor {
+                meta.push((get("rope.scaling.low_freq_factor"), Meta::F32(x as f32)));
+            }
+            if let Some(x) = params.rope.high_freq_factor {
+                meta.push((get("rope.scaling.high_freq_factor"), Meta::F32(x as f32)));
+            }
+            if let Some(o) = params.rope.orig_ctx {
+                meta.push((get("rope.scaling.original_context_length"), Meta::U32(o as u32)));
+            }
         }
         "" | "default" => {}
         other => eprintln!("warning: unknown rope_type {other:?}: no scaling metadata written"),
@@ -1999,6 +2105,47 @@ pub fn convert(hf_dir: &Path, out_path: &Path) -> Result<Report> {
             name: "rope_freqs.weight".into(),
             dims_ggml: vec![hd / 2],
             ty: 0,
+            data: TensorData::Generated(bytes.clone()),
+            size_bytes: bytes.len() as u64,
+        });
+    }
+
+    // Reranker cls head: "cls.output.weight" = [yes_row; no_row] stacked
+    // from lm_head (untied) or embed_tokens (tied), mirroring vendored
+    // qwen.py _get_cls_out_tensor. Runtime (embed.rs) reads rows as
+    // [yes, no] matching classifier.output_labels.
+    if pooling.as_ref().map_or(false, |p| p.rerank) {
+        let find_tok = |t: &str| tok.tokens.iter().position(|x| x == t)
+            .ok_or_else(|| format!("reranker conversion: {t:?} token not in vocab"));
+        let (yes_id, no_id) = (find_tok("yes")?, find_tok("no")?);
+        let src_name = if by_hf.contains_key("lm_head.weight") {
+            "lm_head.weight"
+        } else {
+            "model.embed_tokens.weight"
+        };
+        let s = by_hf.get(src_name)
+            .ok_or_else(|| format!("reranker conversion: missing {src_name}"))?;
+        if s.entry.shape.len() != 2 {
+            return Err(format!("reranker conversion: {src_name} expected 2-D [vocab, hidden], got {:?}", s.entry.shape));
+        }
+        let (rows, cols) = (s.entry.shape[0] as usize, s.entry.shape[1] as usize);
+        let total = (s.entry.end - s.entry.start) as usize;
+        if rows == 0 || total % rows != 0 {
+            return Err(format!("reranker conversion: {src_name} byte size {total} not divisible by rows {rows}"));
+        }
+        let row_bytes = total / rows;
+        let shard_ref = &shards[s.shard];
+        let a = shard_ref.data_start + s.entry.start as usize;
+        let slice = &shard_ref.map[a..a + total];
+        let mut bytes = Vec::with_capacity(2 * row_bytes);
+        for r in [yes_id, no_id] {
+            bytes.extend_from_slice(&slice[r * row_bytes..(r + 1) * row_bytes]);
+        }
+        let ty = out_type(&s.entry.dtype, 2, "cls.output.weight")?;
+        out_tensors.push(OutTensor {
+            name: "cls.output.weight".into(),
+            dims_ggml: vec![cols as u64, 2],
+            ty,
             data: TensorData::Generated(bytes.clone()),
             size_bytes: bytes.len() as u64,
         });
@@ -2240,6 +2387,26 @@ mod tests {
     fn header_bad_json_is_error() {
         let bytes = file_with_header("{not json", 0);
         assert!(parse_header(&bytes).is_err());
+    }
+
+    #[test]
+    fn detect_pooling_fixtures() {
+        // Fixture dirs under ../test-fixtures/finalready/pooling-* (metadata only).
+        let base = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../test-fixtures/finalready");
+        let det = |name: &str| -> Result<Option<(u32, bool)>> {
+            let dir = base.join(name);
+            let cfg = json_file(&dir.join("config.json"))?;
+            Ok(detect_pooling(&dir, &cfg)?.map(|p| (p.pooling_type, p.rerank)))
+        };
+        assert_eq!(det("pooling-lasttoken").unwrap(), Some((3, false)));
+        assert_eq!(det("pooling-mean").unwrap(), Some((1, false)));
+        assert_eq!(det("pooling-embcfg").unwrap(), Some((3, false)));
+        assert_eq!(det("pooling-rerank").unwrap(), Some((4, true)));
+        assert_eq!(det("pooling-seqcls").unwrap(), Some((4, true)));
+        assert_eq!(det("pooling-none").unwrap(), None);
+        let e = det("pooling-badmode").unwrap_err();
+        assert!(e.contains("unsupported pooling"), "badmode must fail loudly: {e}");
     }
 
     #[test]

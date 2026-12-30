@@ -219,11 +219,22 @@ pub fn dequant_row(ty: u32, bytes: &[u8], out: &mut [f32]) -> Result<(), &'stati
                 }
             }
         }
+        9 => { // q8_1: blocks of 32, [f16 d][f16 s][i8 qs*32] = 36 B (s unused here)
+            if bytes.len() < out.len() / 32 * 36 { return Err("short q8_1 row"); }
+            for (blk, chunk) in out.chunks_mut(32).enumerate() {
+                let base = blk * 36;
+                let d = half_at(bytes, base);
+                for (j, o) in chunk.iter_mut().enumerate() {
+                    *o = bytes[base + 4 + j] as i8 as f32 * d;
+                }
+            }
+        }
         10 => dequant_q2_k(bytes, out)?,
         11 => dequant_q3_k(bytes, out)?,
         12 => dequant_q4_k(bytes, out)?,
         13 => dequant_q5_k(bytes, out)?,
         14 => dequant_q6_k(bytes, out)?,
+        35 => dequant_tq2_0(bytes, out)?,
         _ => return Err(ERR),
     }
     Ok(())
@@ -395,6 +406,28 @@ fn dequant_q3_k(bytes: &[u8], out: &mut [f32]) -> Result<(), &'static str> {
                     let code = ((qs[c * 32 + 16 + l] >> shift) & 3) as i32;
                     let adj = if (hmask[16 + l] >> bit) & 1 == 1 { 0 } else { 4 };
                     chunk[c * 128 + j * 32 + 16 + l] = dl * (code - adj) as f32;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn dequant_tq2_0(bytes: &[u8], out: &mut [f32]) -> Result<(), &'static str> {
+    // block_tq2_0 (66 B / 256): [qs*64][f16 d]; 2 bits/elem, value (code-1)*d.
+    // Order (ggml dequantize_row_tq2_0): per 128-elem chunk, shift l=0..3
+    // sweeps the chunk's 32 bytes; element idx = chunk*128 + l*32 + m.
+    if bytes.len() < out.len() / 256 * 66 { return Err("short tq2_0 row"); }
+    for (blk, chunk) in out.chunks_mut(256).enumerate() {
+        let base = blk * 66;
+        let d = half_at(bytes, base + 64);
+        let mut idx = 0;
+        for j in (0..64).step_by(32) {
+            for l in 0..4 {
+                for m in 0..32 {
+                    let code = ((bytes[base + j + m] >> (2 * l)) & 3) as i32;
+                    chunk[idx] = (code - 1) as f32 * d;
+                    idx += 1;
                 }
             }
         }
@@ -1223,6 +1256,24 @@ mod tests {
             let s = crate::gguf::type_support(ty);
             assert_eq!(ok, s.cpu, "ty {ty} ({}): dequant_row ok={ok} but table cpu={}", crate::gguf::type_name(ty).unwrap_or("?"), s.cpu);
             assert_eq!(s.cuda, s.cpu, "ty {ty}: cuda/cpu support diverged — update gguf::type_support + docs");
+        }
+    }
+    #[test]
+    fn q2k_q3k_match_gguf_py_full_row() {
+        // Gotcha-14 discipline: verify Q2_K/Q3_K dequant over full blocks
+        // vs gguf-py (fixtures: random blocks + gguf.quants.dequantize
+        // output, persisted under ../test-fixtures/finalready/).
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../test-fixtures/finalready");
+        for (ty, name) in [(10u32, "q2k"), (11u32, "q3k"), (9u32, "q81"), (35u32, "tq20")] {
+            let blocks = std::fs::read(dir.join(format!("{name}-blocks.bin")))
+                .unwrap_or_else(|e| panic!("missing {name} fixture ({e}) — regenerate via tokvenv gguf-py"));
+            let expb = std::fs::read(dir.join(format!("{name}-expected.bin"))).unwrap();
+            let expected: Vec<f32> = expb.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
+            let mut out = vec![0f32; expected.len()];
+            dequant_row(ty, &blocks, &mut out).unwrap();
+            let md = out.iter().zip(&expected).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+            assert!(md < 1e-6, "{name}: max abs diff vs gguf-py = {md} over {} elems", expected.len());
         }
     }
     #[test]

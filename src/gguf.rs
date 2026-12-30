@@ -120,7 +120,7 @@ pub fn type_block(ty: u32) -> Option<(u32, u32, &'static str)> {
         22 => (256, 82, "iq2_s"), 23 => (256, 136, "iq4_xs"),
         24 => (1, 1, "i8"), 25 => (1, 2, "i16"), 26 => (1, 4, "i32"),
         27 => (1, 8, "i64"), 28 => (1, 8, "f64"), 29 => (256, 38, "iq1_m"),
-        30 => (1, 2, "bf16"), 39 => (32, 17, "mxfp4"), 40 => (64, 36, "nvfp4"),
+        30 => (1, 2, "bf16"), 35 => (256, 66, "tq2_0"), 39 => (32, 17, "mxfp4"), 40 => (64, 36, "nvfp4"),
         41 => (128, 18, "q1_0"), 42 => (64, 18, "q2_0"), 43 => (1, 1, "f8_e4m3"),
         _ => return None,
     })
@@ -158,10 +158,10 @@ impl TypeSupport {
 }
 
 pub const fn type_support(ty: u32) -> TypeSupport {
-    // The 15 types with both a CPU dequant_row arm and a CUDA
+    // The 17 types with both a CPU dequant_row arm and a CUDA
     // dequant_elem case (sets currently identical — see doc above).
     let (cpu, cuda) = match ty {
-        0 | 1 | 2 | 3 | 6 | 7 | 8 | 10 | 11 | 12 | 13 | 14 | 20 | 23 | 30 => (true, true),
+        0 | 1 | 2 | 3 | 6 | 7 | 8 | 9 | 10 | 11 | 12 | 13 | 14 | 20 | 23 | 30 | 35 => (true, true),
         _ => (false, false),
     };
     TypeSupport { cpu, cuda }
@@ -511,12 +511,12 @@ mod tests {
     #[test]
     fn type_support_spot_checks() {
         // Supported on both backends (dequant_row arm + dequant_elem case).
-        for ty in [0u32, 1, 2, 3, 6, 7, 8, 10, 11, 12, 13, 14, 20, 23, 30] {
+        for ty in [0u32, 1, 2, 3, 6, 7, 8, 9, 10, 11, 12, 13, 14, 20, 23, 30, 35] {
             let s = type_support(ty);
             assert!(s.cpu && s.cuda, "ty {ty} should be cpu+cuda, got {s:?}");
         }
         // Known ggml types with no dispatch arm anywhere.
-        for ty in [9u32, 15, 16, 17, 18, 19, 21, 22, 24, 25, 26, 27, 28, 29, 39, 40, 41, 42, 43] {
+        for ty in [15u32, 16, 17, 18, 19, 21, 22, 24, 25, 26, 27, 28, 29, 34, 39, 40, 41, 42, 43] {
             let s = type_support(ty);
             assert!(!s.cpu && !s.cuda, "ty {ty} should be UNSUPPORTED, got {s:?}");
         }
