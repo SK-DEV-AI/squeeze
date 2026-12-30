@@ -129,13 +129,16 @@ the specific source file(s) whole. Landscape/research: `../REPORT.md`,
 
 ## Publishing (public snapshot repo)
 
-GitHub `SK-DEV-AI/squeeze` is a **single-commit snapshot** (user order
-2026-12-27: development history stays local/private). Local `main` upstream
-tracking is intentionally unset. To refresh the public repo:
-`git archive HEAD | tar -x -C /tmp/opencode/squeeze-public` (fresh dir) →
-`git init -b main` there → commit "squeeze — initial public snapshot" →
-`git push -f origin main`. Never plain `git push` from this repo (non-ff by
-design). README banner is first-person experimental/single-machine — keep it.
+GitHub `SK-DEV-AI/squeeze` carries **full history** (user decision
+2026-12-30, superseding the single-commit-snapshot era): root = the last
+snapshot commit (`ab6eb34`), a merge commit joined the full local history
+on top, tree identical to local `main`. To publish new work: clone/fetch
+in a temp dir, fast-forward merge/fetch local `main`, `git push origin
+main` (normal ff push; the local repo's `origin` remote points at the same
+URL but local `main` upstream tracking stays unset by design — publish via
+the temp clone to keep the two histories' merge explicit). Secret scan
+before first full-history push was clean (251 commits, 0 hits). README
+banner is first-person experimental/single-machine — keep it.
 
 ## Commands (exact)
 
