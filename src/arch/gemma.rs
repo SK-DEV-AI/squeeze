@@ -512,6 +512,47 @@ impl<'m> Gemma<'m> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Batched prompt vs token loop on the tiny f32 fixture (final-quality
+    /// lane Q): matmat reassociates vs matvec, so bitwise equality is not
+    /// claimed — argmax must agree and maxdiff stays in the measured
+    /// reassociation class (bound set from measurement, see report).
+    #[test]
+    fn prompt_matches_token_loop_tiny() {
+        let path = "/home/sk/inference-research/test-fixtures/tiny-gemma3.gguf";
+        assert!(std::path::Path::new(path).exists(),
+            "tiny gemma3 fixture missing at {path} — regenerate: python3 /home/sk/inference-research/test-fixtures/mk_gemma3_tiny.py");
+        let m = crate::gguf::Model::open(std::path::Path::new(path)).unwrap();
+        let ids = [1u32, 266, 315, 268, 277];
+        let cfg = crate::config::ArchConfig::from_model(&m).unwrap();
+        let mut batched = Gemma::new(&m, cfg, 64).unwrap();
+        let lb = batched.forward_prompt(&ids, 0).unwrap().to_vec();
+        let cfg = crate::config::ArchConfig::from_model(&m).unwrap();
+        let mut tok = Gemma::new(&m, cfg, 64).unwrap();
+        let mut lt = Vec::new();
+        for (i, &id) in ids.iter().enumerate() {
+            lt = tok.forward_token(id, i).unwrap().to_vec();
+        }
+        let maxdiff = lb.iter().zip(&lt).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        eprintln!("gemma3 tiny prompt-vs-tokenloop argmax batched={} token={} maxdiff={maxdiff}",
+            crate::sample::argmax(&lb), crate::sample::argmax(&lt));
+        assert_eq!(crate::sample::argmax(&lb), crate::sample::argmax(&lt));
+        assert!(maxdiff < 5e-5, "prompt-vs-tokenloop maxdiff {maxdiff} outside measured class (measured 2.9e-6)");
+        // all-logits path
+        let cfg = crate::config::ArchConfig::from_model(&m).unwrap();
+        let mut batched = Gemma::new(&m, cfg, 64).unwrap();
+        let ab = batched.forward_prompt_all(&ids, 0).unwrap();
+        let cfg = crate::config::ArchConfig::from_model(&m).unwrap();
+        let mut tok = Gemma::new(&m, cfg, 64).unwrap();
+        let mut at = Vec::new();
+        for (i, &id) in ids.iter().enumerate() {
+            at.extend_from_slice(tok.forward_token(id, i).unwrap());
+        }
+        let maxdiff = ab.iter().zip(&at).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        eprintln!("gemma3 tiny all-logits maxdiff={maxdiff}");
+        assert!(maxdiff < 5e-5, "all-logits maxdiff {maxdiff} outside measured class (measured 3.7e-6)");
+    }
+
     #[test]
     fn gelu_tanh_spot_and_sweep() {
         assert!(gelu_tanh(0.0).abs() < 1e-7);

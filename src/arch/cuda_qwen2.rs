@@ -1304,6 +1304,8 @@ mod tests {
             eprintln!("pos{pos} tok{tok} cpu_top={ac} gpu_top={ag} cpu_logit[ac]={} gpu_logit[ac]={} gpu_logit[ag]={}",
                 lc[ac as usize], lg[ac as usize], lg[ag as usize]);
             assert_eq!(ac, ag, "pos {pos} cpu {ac} gpu {ag}");
+            let md = lc.iter().zip(&lg).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+            assert!(md < 2.0, "pos {pos} token-loop maxdiff {md} (measured class: int8-act, logit scale ~25)");
         }
         // batched prefill comparison on a fresh pair of models
         let cfg3 = crate::config::ArchConfig::from_model(&m).unwrap();
@@ -1319,7 +1321,203 @@ mod tests {
         eprintln!("prompt cpu_top={ac} gpu_top={ag} maxdiff={maxdiff} cpu_logit[ac]={} gpu_logit[ac]={}",
             lc[ac as usize], lg[ac as usize]);
         assert_eq!(ac, ag, "prompt argmax cpu {ac} gpu {ag}");
+        assert!(maxdiff < 2.0, "prompt maxdiff {maxdiff} (measured 0.633, int8-act class)");
     }
+    // ---- Host-simulation value tests (final-quality lane Q) ----
+    // These replicate the CUDA kernels' MATH in plain Rust and compare
+    // against direct references. They pin the algorithms (reassociation
+    // bounds, combine weights, demote packing) without a GPU; kernel
+    // execution itself is covered by the ignored GPU tests above.
+
+    fn lcg(seed: u32, i: usize) -> f32 {
+        let mut s = seed.wrapping_add(i as u32 * 2654435761);
+        s ^= s >> 13; s = s.wrapping_mul(2246822519); s ^= s >> 15;
+        ((s >> 8) as f32) / 16777216.0 - 0.5
+    }
+
+    /// Split-KV combine (attn_split_combine_kernel formula, cuda_kernels.cu:
+    /// out = Σ_s exp(m_s−M)·acc_s / Σ_s exp(m_s−M)·l_s with acc_s/l_s from
+    /// per-split online partials) vs direct softmax attention — the
+    /// gotcha-15 regression class (l_s double-weighting). Host-simulated.
+    #[test]
+    fn split_combine_hostsim_matches_direct() {
+        let (n, hd) = (1000usize, 8usize);
+        let scores: Vec<f32> = (0..n).map(|i| lcg(11, i) * 6.0).collect();
+        let vals: Vec<f32> = (0..n * hd).map(|i| lcg(23, i)).collect();
+        // direct reference
+        let mx = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        let exps: Vec<f32> = scores.iter().map(|s| (s - mx).exp()).collect();
+        let ltot: f32 = exps.iter().sum();
+        let mut expect = vec![0.0f32; hd];
+        for t in 0..n {
+            for d in 0..hd { expect[d] += exps[t] / ltot * vals[t * hd + d]; }
+        }
+        for splits in [1usize, 2, 3, 5, 16] {
+            // per-split partials (attn_split_impl producer math)
+            let (mut part_acc, mut part_m, mut part_l) = (Vec::new(), Vec::new(), Vec::new());
+            for s in 0..splits {
+                let (a, b) = (s * n / splits, (s + 1) * n / splits);
+                let (mut m_s, mut acc, mut l_s) = (f32::NEG_INFINITY, vec![0.0f32; hd], 0.0f32);
+                for t in a..b { if scores[t] > m_s { m_s = scores[t]; } }
+                for t in a..b {
+                    let e = (scores[t] - m_s).exp();
+                    l_s += e;
+                    for d in 0..hd { acc[d] += e * vals[t * hd + d]; }
+                }
+                part_acc.extend_from_slice(&acc);
+                part_m.push(m_s);
+                part_l.push(l_s);
+            }
+            // combine (kernel formula incl. -1e29 guards)
+            let big_m = part_m.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            let (mut denom, mut coefs) = (0.0f32, Vec::new());
+            for s in 0..splits {
+                let w = if part_m[s] <= -1e29 || big_m <= -1e29 { 0.0 } else { (part_m[s] - big_m).exp() };
+                coefs.push(w);
+                denom += w * part_l[s];
+            }
+            let mut got = vec![0.0f32; hd];
+            for s in 0..splits {
+                for d in 0..hd { got[d] += coefs[s] * part_acc[s * hd + d]; }
+            }
+            if denom > 0.0 { for v in got.iter_mut() { *v /= denom; } }
+            let maxdiff = got.iter().zip(&expect).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+            assert!(maxdiff < 1e-5, "splits={splits} maxdiff={maxdiff}");
+        }
+        // Edge: one split entirely -inf contributes coef 0 (kernel guard).
+        let (part_m, part_l) = (vec![-1e30f32, 0.5], vec![3.0f32, 2.0]);
+        let big_m = 0.5f32;
+        let w0 = if part_m[0] <= -1e29 || big_m <= -1e29 { 0.0 } else { (part_m[0] - big_m).exp() };
+        assert_eq!(w0, 0.0);
+        let _ = part_l;
+    }
+
+    /// FA2 blocked online-softmax (tile rescale sequence) vs direct
+    /// softmax attention — bounds the reassociation class of the default
+    /// FA2 prefill path (EXPERIMENTS.md reassociation exceptions).
+    #[test]
+    fn fa2_online_hostsim_matches_direct() {
+        let (nq, nk, hd, tile) = (17usize, 1000usize, 32usize, 128usize);
+        let q: Vec<f32> = (0..nq * hd).map(|i| lcg(31, i)).collect();
+        let k: Vec<f32> = (0..nk * hd).map(|i| lcg(47, i)).collect();
+        let v: Vec<f32> = (0..nk * hd).map(|i| lcg(59, i)).collect();
+        let scale = (hd as f32).sqrt().recip();
+        let score = |qi: usize, t: usize| -> f32 {
+            let mut s = 0.0f32;
+            for d in 0..hd { s += q[qi * hd + d] * k[t * hd + d]; }
+            s * scale
+        };
+        for qi in 0..nq {
+            // direct
+            let mx = (0..nk).map(|t| score(qi, t)).fold(f32::NEG_INFINITY, f32::max);
+            let (mut l, mut expect) = (0.0f32, vec![0.0f32; hd]);
+            for t in 0..nk {
+                let e = (score(qi, t) - mx).exp();
+                l += e;
+                for d in 0..hd { expect[d] += e * v[t * hd + d]; }
+            }
+            for d in 0..hd { expect[d] /= l; }
+            // blocked online (FA2 tile order)
+            let (mut m, mut l2, mut acc) = (f32::NEG_INFINITY, 0.0f32, vec![0.0f32; hd]);
+            let mut base = 0;
+            while base < nk {
+                let end = (base + tile).min(nk);
+                let mut m_new = m;
+                for t in base..end { m_new = m_new.max(score(qi, t)); }
+                let resc = if m == f32::NEG_INFINITY { 0.0 } else { (m - m_new).exp() };
+                if resc != 1.0 { for a in acc.iter_mut() { *a *= resc; } l2 *= resc; }
+                m = m_new;
+                for t in base..end {
+                    let e = (score(qi, t) - m).exp();
+                    l2 += e;
+                    for d in 0..hd { acc[d] += e * v[t * hd + d]; }
+                }
+                base = end;
+            }
+            for d in 0..hd { acc[d] /= l2; }
+            let maxdiff = acc.iter().zip(&expect).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+            assert!(maxdiff < 1e-5, "qi={qi} maxdiff={maxdiff}");
+        }
+    }
+
+    /// Windowed-KV demote roundtrip (host-simulation of
+    /// kv_demote_impl<BITS> + lo unpack math from cuda_kernels.cu):
+    /// values after demote+readback stay within the bf16-scale
+    /// quantization bound of the Q8-dequantized originals, and the
+    /// packed byte layout round-trips exactly.
+    #[test]
+    fn kv_demote_roundtrip_hostsim() {
+        fn bf16_round_rne(x: f32) -> f32 {
+            let sbits = x.to_bits();
+            let rbias = 0x7fffu32 + ((sbits >> 16) & 1);
+            let hbits = ((sbits.wrapping_add(rbias)) >> 16) as u16;
+            f32::from_bits((hbits as u32) << 16)
+        }
+        fn demote(vals: &[f32], bits: u32) -> (Vec<u8>, f32) {
+            let mid = 1i32 << (bits - 1);
+            let qmax = mid - 1;
+            let amax = vals.iter().map(|v| v.abs()).fold(0.0f32, f32::max);
+            let sraw = if amax > 0.0 { amax / qmax as f32 } else { 1.0 };
+            let s16 = bf16_round_rne(sraw);
+            let packb = (32 * bits / 8) as usize;
+            let mut packed = vec![0u8; packb + 2];
+            let mut codes = [0u32; 32];
+            for (j, &v) in vals.iter().enumerate() {
+                let c = if s16 > 0.0 { (v / s16).round_ties_even() as i32 } else { 0 };
+                codes[j] = c.clamp(-mid, qmax).wrapping_add(mid) as u32;
+            }
+            for t in 0..packb {
+                let mut w: u32 = 0;
+                for j in 0..32 {
+                    let s = j as i32 * bits as i32 - t as i32 * 8;
+                    if (-7..8).contains(&s) {
+                        w |= if s >= 0 { codes[j] << s } else { codes[j] >> (-s) };
+                    }
+                }
+                packed[t] = (w & 0xff) as u8;
+            }
+            // store hbits (bf16 pattern) little-endian, as the kernel does
+            let hbits = (bf16_round_rne(sraw).to_bits() >> 16) as u16;
+            packed[packb..packb + 2].copy_from_slice(&hbits.to_le_bytes());
+            (packed, s16)
+        }
+        fn undemote(packed: &[u8], bits: u32) -> Vec<f32> {
+            let mid = 1i32 << (bits - 1);
+            let packb = (32 * bits / 8) as usize;
+            let hbits = u16::from_le_bytes(packed[packb..packb + 2].try_into().unwrap());
+            let s16 = f32::from_bits((hbits as u32) << 16);
+            // Extract each LSB-first code from the byte stream (no wide
+            // accumulator: 32 codes × up to 7 bits = 224 bits > u64).
+            (0..32).map(|j| {
+                let bitpos = j * bits as usize;
+                let (byte, off) = (bitpos / 8, bitpos % 8);
+                let mut v = (packed[byte] >> off) as u32;
+                if off + bits as usize > 8 {
+                    v |= (packed[byte + 1] as u32) << (8 - off);
+                }
+                let code = (v & ((1u32 << bits) - 1)) as i32;
+                (code - mid) as f32 * s16
+            }).collect()
+        }
+        for bits in [5u32, 6, 7] {
+            for trial in 0..8u32 {
+                let vals: Vec<f32> = (0..32).map(|i| lcg(100 + trial * 7 + bits, i) * match trial { 0 => 0.0, 1 => 100.0, 2 => 0.001, _ => 3.0 }).collect();
+                let (packed, s16) = demote(&vals, bits);
+                let back = undemote(&packed, bits);
+                // error bound: half a code step of the bf16-rounded scale,
+                // plus the scale's own bf16 rounding (rel 2^-8), vs the
+                // Q8-dequantized originals (vals here are already those).
+                assert!(s16 > 0.0);
+                for (i, (&b, &o)) in back.iter().zip(vals.iter()).enumerate() {
+                    let tol = s16 * 0.5 + o.abs() * 0.004 + 1e-12;
+                    assert!((b - o).abs() <= tol, "bits={bits} trial={trial} i={i}: {b} vs {o} (s16={s16})");
+                }
+                // zero group: amax=0 -> sraw=1.0 path, codes all MID -> exact 0
+                if trial == 0 { assert!(back.iter().all(|&v| v == 0.0), "zero group must read back exact 0"); }
+            }
+        }
+    }
+
     #[test]
     #[ignore = "needs GPU: run with --ignored"]
     fn rmsnorm_gpu() {

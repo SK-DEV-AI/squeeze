@@ -1320,6 +1320,57 @@ mod tests {
             assert!((a - e).abs() < tol, "gelu_slice({x})={a} vs {e}");
         }
     }
+    /// Vision projector rows vs the llama.cpp mtmd reference dump
+    /// (final-quality lane Q): spot values embedded from
+    /// dumps-llama-nofa2/final-embd.bin (FA-off llama run, Dec 2026 lane
+    /// artifacts in ../multimodal-research/) + full-row cosine/rms when
+    /// the dump file is present. Ignored: ~45 s encode + external files.
+    /// Measured class (vision-opt): cos 0.999978, rms diff 0.0083 —
+    /// accumulation-order divergence only, no equation deviation.
+    #[test]
+    #[ignore = "needs mmproj + test image + dumps: run with --ignored (slow: ~1 min)"]
+    fn projector_rows_match_llama_dump() {
+        let mmproj_path = "/home/sk/inference-research/models/gemma-3-4b-mmproj-f16.gguf";
+        let img_path = "/home/sk/inference-research/vendor-ref/llama.cpp/tools/mtmd/test-1.jpeg";
+        assert!(std::path::Path::new(mmproj_path).exists(), "mmproj missing at {mmproj_path}");
+        assert!(std::path::Path::new(img_path).exists(), "test image missing at {img_path}");
+        let m = crate::gguf::Model::open(std::path::Path::new(mmproj_path)).unwrap();
+        let tower = VisionTower::new(&m).unwrap();
+        let bytes = std::fs::read(img_path).unwrap();
+        let out = tower.encode_image(&bytes).unwrap();
+        let dim = tower.proj_dim();
+        assert_eq!(out.len(), tower.n_soft_tokens() * dim);
+        // Spot values from the llama NOFA dump (rows 0/255, first 8).
+        let row0_ref = [-0.518327f32, 0.213748, -0.763731, -0.051973, 0.093040, -0.297321, 0.662137, 1.155235];
+        let row255_ref = [-0.600316f32, 1.485282, 0.405902, 0.145338, 1.356660, -0.693435, -0.587981, 0.502518];
+        for (j, &r) in row0_ref.iter().enumerate() {
+            assert!((out[j] - r).abs() < 0.02, "row0[{j}] {} vs llama {r}", out[j]);
+        }
+        let base255 = (tower.n_soft_tokens() - 1) * dim;
+        for (j, &r) in row255_ref.iter().enumerate() {
+            assert!((out[base255 + j] - r).abs() < 0.02, "row255[{j}] {} vs llama {r}", out[base255 + j]);
+        }
+        // Full-row cosine/rms vs dump when the artifact is present.
+        let dump_path = "/home/sk/inference-research/multimodal-research/dumps-llama-nofa2/final-embd.bin";
+        if std::path::Path::new(dump_path).exists() {
+            let raw = std::fs::read(dump_path).unwrap();
+            let dump = bytemuck_f32(&raw);
+            assert_eq!(dump.len(), out.len(), "dump size mismatch");
+            let (mut dot, mut na, mut nb, mut se) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
+            for (a, b) in out.iter().zip(dump.iter()) {
+                dot += *a as f64 * *b as f64;
+                na += (*a as f64) * (*a as f64);
+                nb += (*b as f64) * (*b as f64);
+                se += ((*a - *b) as f64).powi(2);
+            }
+            let cos = dot / (na.sqrt() * nb.sqrt());
+            let rms = (se / out.len() as f64).sqrt();
+            eprintln!("vision projector vs llama dump: cos={cos:.6} rms={rms:.6}");
+            assert!(cos > 0.9999, "cosine {cos} below measured class 0.999978");
+            assert!(rms < 0.01, "rms diff {rms} above measured class 0.0083");
+        }
+    }
+
     #[test]
     fn resize_identity_and_downscale() {
         let src: Vec<u8> = (0..4 * 4 * 3).map(|i| i as u8).collect();
