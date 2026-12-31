@@ -28,12 +28,15 @@ and per-lane reports under `../` (private). Numbers are from this box
 | CUDA MTP (graph-captured drafts) | +0.1% over batched (DRAM-floor bound) | env-only (`SQUEEZE_MTP_GRAPH=1`) |
 | GPU-unlock effect on squeeze prefill | tensor bench 2×, squeeze +1–2% (staging-bound) | unlock left OFF permanently (2026-12-29 ceiling A/B verdict; boot entry removed, toggle module retained) |
 | E-core-only decode | 68% of P-core speed (no free lunch) | not used |
-| Q5_0/Q4_0 small-T CPU matmat extension | measured slower than direct path | rejected |
-| TurboQuant KV | upstream fork-only/closed; windowed low-bit KV preferred path | deferred (see kv-window lane) |
+| Q5_0/Q4_0 small-T CPU matmat extension | measured slower than direct path (re-confirmed 2026-12-30 R2: tile slower-or-equal every T=2..7 cell interleaved) | rejected |
+| Partial rotary (rope_dim < hd) | CPU trunk implements ggml n_dims semantics (formula-tested); CUDA loud-rejects (kernel signature across 38 sites, not contained); converter writes true dimension_count | CPU-closed, CUDA-guarded (audit F2) |
+| TurboQuant KV | host-sim vs windowed-K7 on real KV (2026-12-30): symmetric TQ KL 0.17-0.64 (reject); asymmetric beats Q8_0 −28% bytes but loses to our windowed scheme ≥16K + adds ALU | no-go now; triggers: ≥32K-primary use. (Field update: TQ now vLLM-mainline + llama.cpp rotation merged — fork-only note stale) |
+| EAGLE-3 draft (AngelSlim Qwen3-1.7B) | llama.cpp acceptance prose .273/code .197/math .360 (≈0.19-0.36 vs lit. α≈0.7); ≤1.1× ceiling at measured α, break-even α≳0.55 | NO-GO; trigger: α≥0.55 demonstrated on this box |
 | Pool SeqRows job for seq-rows GEMM | quiet-box ABBA pairs: rates tracked host load, no ≥3% pool win; caller reverted to scoped threads (plumbing kept inert) | measured null |
 | Q4_K tile-shape variants (T16/T32/T64) | medians within noise @541 (shipped T32 fastest cleanest round, nothing >5%) | null, shipped default kept |
 | Split decode/prefill thread pools | D12/P12 flat confirmed (decode D12 wins; prefill P12≡P4 means) — phase limits already exist on single pool | null, no change |
 | Vision packed-layout GEMM | profile: GEMM 55.8%/attn 41.7% of encode; same-arithmetic cap ~+11% < 20% bar; 8-token blocking −2%, 64-row tiles regressed | measured null, reverted (nothing shipped) |
+| Vision attention QK/PV optimizations (QB128, K-block-outer reorder) | both bitwise, interleaved nulls (+2.1%/+1.3% medians); four independent bottleneck interventions moved nothing — kernels at AVX2 instruction-mix ceiling | irreducible under unchanged arithmetic; trigger = sanctioned numerics lane (Q8-tile VNNI / f16 flash) |
 | ASPM `performance` policy | −0.3% decode / +0.1% prefill on GA107 graphs path | null (RDNA4 +10.8% is Vulkan-doorbell-specific) |
 
 ## Default-off / opt-in features (implemented, measured, off by decision)
@@ -46,7 +49,7 @@ and per-lane reports under `../` (private). Numbers are from this box
 | BN256 / swizzle / persistent GEMM tiles | `SQUEEZE_MMA_CFG=64x256\|64x256w2`, `SQUEEZE_MMA_SWIZZLE`, `SQUEEZE_MMA_PERSIST` | measured ≤1.07× / slower |
 | Expanded-byte weight repack | `SQUEEZE_REPACK=1` | 0.968× |
 | Hugepages | `SQUEEZE_HUGEPAGE=1` | measured null |
-| NVML clock-lock helper (tools/clocklock.c + CudaCommon hook) | `SQUEEZE_CLOCK_LOCK_SM=<MHz>` + `SQUEEZE_CLOCK_LOCK_HELPER=/usr/local/bin/clocklock` | ADOPTED 2026-12-30 (decision): helper installed at /usr/local/bin/clocklock (root needed for NVML lock — run engine privileged or wrap helper in sudo); Lock1400 −25% J/tok at −15% speed (measured); mem-lock latch-prevention unproven on no-unlock boot; default off until env set |
+| NVML clock-lock helper (tools/clocklock.c + CudaCommon hook) | `SQUEEZE_CLOCK_LOCK_SM=<MHz>` + `SQUEEZE_CLOCK_LOCK_HELPER=/usr/local/bin/clocklock` | ADOPTED 2026-12-30 (decision): helper installed at /usr/local/bin/clocklock (root needed for NVML lock — run engine privileged or wrap helper in sudo); Lock1400 −25% J/tok at −15% speed (measured); mem-lock latch-prevention unproven on no-unlock boot; default off until env set. LIVE TRIAL 2026-12-31: unprivileged spawn fails open (NVML Insufficient Permissions, engine unaffected); sudo-wrapped helper locks at target (1402 MHz observed) and resets on SIGTERM — verified end-to-end |
 
 ## Numerics decisions (2026-12-27, delegated/maintainer)
 

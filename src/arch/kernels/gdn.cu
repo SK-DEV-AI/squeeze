@@ -138,6 +138,40 @@ extern "C" __global__ void q35_gated_norm_kernel(float* __restrict__ o, const fl
     }
 }
 
+// BF16 producer-fused variant: identical f32 math (same expression
+// order as q35_gated_norm_kernel), stores bf16 pairs via
+// pack_bf16_pair — the same rounding f32_to_bf16_kernel applies, so
+// GEMM inputs are bit-identical to norm-then-convert.
+extern "C" __global__ void q35_gated_norm_bf16_kernel(uint16_t* __restrict__ out, const float* __restrict__ o,
+                                                      const float* __restrict__ z,
+                                                      int z_stride, int z_off,
+                                                      const uint8_t* __restrict__ norm_ptr, int norm_ty,
+                                                      int T, int Hv, int dv, int value_dim, float eps) {
+    int warp = (blockIdx.x * (blockDim.x / 32)) + (threadIdx.x / 32);
+    int lane = threadIdx.x % 32;
+    int rows = T * Hv;
+    if (warp >= rows) return;
+    int t = warp / Hv, hv = warp % Hv;
+    const float* obase = o + (size_t)t * value_dim + hv * dv;
+    const float* zbase = z + (size_t)t * z_stride + z_off + hv * dv;
+    float ss = 0.0f;
+    for (int j = lane; j < dv; j += 32) ss += obase[j] * obase[j];
+    for (int o2 = 16; o2 > 0; o2 >>= 1) ss += __shfl_down_sync(0xffffffffu, ss, o2);
+    ss = __shfl_sync(0xffffffffu, ss, 0);
+    float inv = rsqrtf(ss / (float)dv + eps);
+    uint32_t* obase2 = (uint32_t*)(out + (size_t)t * value_dim + hv * dv);
+    for (int i2 = lane; i2 < (dv + 1) / 2; i2 += 32) {
+        int j = 2 * i2;
+        float v0 = obase[j] * (inv * dequant_elem(norm_ptr, norm_ty, j) * q35_silu(zbase[j]));
+        if (j + 1 < dv) {
+            float v1 = obase[j + 1] * (inv * dequant_elem(norm_ptr, norm_ty, j + 1) * q35_silu(zbase[j + 1]));
+            obase2[i2] = pack_bf16_pair(v0, v1);
+        } else {
+            ((uint16_t*)obase2)[j] = f32_to_bf16_bits(v0);
+        }
+    }
+}
+
 // De-interleave full-attention [q|gate] rows: qg [T][heads][2hd] -> q, gate [T][heads*hd].
 extern "C" __global__ void q35_qgate_split_kernel(const float* __restrict__ qg,
                                                   float* __restrict__ q_out, float* __restrict__ gate_out,
@@ -309,12 +343,19 @@ extern "C" __global__ void f32_axpy_kernel(const float* __restrict__ src, float*
 extern "C" __global__ void gelu_mul_bf16_kernel(const float* __restrict__ g, const float* __restrict__ u,
                                                 uint16_t* __restrict__ out, int n) {
     uint32_t* o2 = (uint32_t*)out;
-    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n / 2; i += gridDim.x * blockDim.x) {
+    // Odd-n tail (audit F5): bound (n+1)/2 with a guarded second element;
+    // even n takes the identical path as before.
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < (n + 1) / 2; i += gridDim.x * blockDim.x) {
         int j = 2 * i;
-        float g0 = g[j], g1 = g[j + 1];
+        float g0 = g[j];
         float v0 = (0.5f * g0 * (1.0f + tanhf(0.79788456f * g0 * (1.0f + 0.044715f * g0 * g0)))) * u[j];
-        float v1 = (0.5f * g1 * (1.0f + tanhf(0.79788456f * g1 * (1.0f + 0.044715f * g1 * g1)))) * u[j + 1];
-        o2[i] = pack_bf16_pair(v0, v1);
+        if (j + 1 < n) {
+            float g1 = g[j + 1];
+            float v1 = (0.5f * g1 * (1.0f + tanhf(0.79788456f * g1 * (1.0f + 0.044715f * g1 * g1)))) * u[j + 1];
+            o2[i] = pack_bf16_pair(v0, v1);
+        } else {
+            out[j] = f32_to_bf16_bits(v0);
+        }
     }
 }
 
@@ -323,11 +364,16 @@ extern "C" __global__ void gelu_mul_bf16_kernel(const float* __restrict__ g, con
 extern "C" __global__ void q35_sigmoid_mul_bf16_kernel(const float* __restrict__ x, const float* __restrict__ gate,
                                                        uint16_t* __restrict__ out, int n) {
     uint32_t* o2 = (uint32_t*)out;
-    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n / 2; i += gridDim.x * blockDim.x) {
+    // Odd-n tail (audit F5): see gelu_mul_bf16_kernel.
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < (n + 1) / 2; i += gridDim.x * blockDim.x) {
         int j = 2 * i;
         float v0 = x[j] * (1.0f / (1.0f + expf(-gate[j])));
-        float v1 = x[j + 1] * (1.0f / (1.0f + expf(-gate[j + 1])));
-        o2[i] = pack_bf16_pair(v0, v1);
+        if (j + 1 < n) {
+            float v1 = x[j + 1] * (1.0f / (1.0f + expf(-gate[j + 1])));
+            o2[i] = pack_bf16_pair(v0, v1);
+        } else {
+            out[j] = f32_to_bf16_bits(v0);
+        }
     }
 }
 

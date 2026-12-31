@@ -81,15 +81,23 @@ impl CudaQwen2 {
     /// non-layer tensors upload iff needed by the range (embedding when the
     /// range starts at 0, head tensors when it ends at block_count).
     pub fn new_range(m: &Model, cfg: ArchConfig, kv_cap: usize, layer_range: std::ops::Range<usize>) -> Res<Self> {
-        if cfg.arch != "qwen2" && cfg.arch != "qwen3" && cfg.arch != "llama" {
+        if cfg.arch != "qwen2" && cfg.arch != "qwen3" && cfg.arch != "llama" && cfg.arch != "smollm3" {
             return Err(format!("cuda qwen2 module: unsupported arch {}", cfg.arch));
+        }
+        // F2: CUDA rope kernels rotate the full head_dim; partial-rotary
+        // files are served by the CPU trunk (which implements n_rot)
+        // and rejected loudly here instead of silently mis-rotating.
+        if let Some(dc) = cfg.rope_dim_count {
+            if dc < cfg.head_dim() {
+                return Err(format!("cuda qwen2: rope dimension_count {dc} < head_dim {}: partial rotary not implemented on CUDA trunk (F2 guard); use CPU backend", cfg.head_dim()));
+            }
         }
         let ctx = CudaContext::new(0).map_err(|e| e.to_string())?;
         let stream = crate::arch::cuda_common::new_stream(&ctx)?;
         let module = crate::arch::cuda_common::load_kernel_module(&ctx)?;
         let fns = crate::arch::cuda_common::load_fns(&module, &[
             "gemv_kernel", "copy_dequant_kernel", "rmsnorm_kernel", "add_bias_kernel",
-            "add_inplace_kernel", "silu_mul_kernel", "copy_f32_kernel", "rope_kernel",
+            "add_inplace_kernel", "silu_mul_kernel", "copy_f32_kernel", "rope_kernel", "rope_kernel_il",
             "attn_kernel_q8", "attn_batched_kernel_q8", "attn_fa2_kernel_q8_128", "attn_fa2_kernel_q8_256", "attn_split_kernel_q8_128", "attn_split_kernel_q8_256", "attn_split_combine_kernel", "attn_kernel_q8s128", "quantize_q8_batched_kernel", "quantize_q8_kernel", "gemv_int8_kernel", "gemv_q6k_int8_kernel",
             "kv_demote_ring_k6_kernel", "kv_demote_ring_v5_kernel", "attn_split_lo_kernel_q8_128", "attn_split_q8off_kernel_q8_128", "attn_split_lo_kernel_q8_64", "attn_split_q8off_kernel_q8_64",
             "kv_demote_ring_k7_kernel", "attn_split_lo7_kernel_q8_128", "attn_split_lo7_kernel_q8_64",
@@ -99,8 +107,8 @@ impl CudaQwen2 {
             "attn_fa2_window_kernel_q8_128", "attn_fa2_window_kernel_q8_64", "attn_fa2_window_kernel_q8_128k7", "attn_fa2_window_kernel_q8_64k7",
             "attn_fa2_window_bf16_kernel_q8_128", "attn_fa2_window_bf16_kernel_q8_64", "attn_fa2_window_bf16_kernel_q8_128k7", "attn_fa2_window_bf16_kernel_q8_64k7",
             "rmsnorm_batched_kernel", "rmsnorm_batched_bf16_kernel", "silu_mul_bf16_kernel", "attn_fa2_bf16_kernel_q8_128", "attn_fa2_bf16_kernel_q8_256", "attn_fa2_qb32_kernel_q8_128", "attn_fa2_qb48_kernel_q8_128", "attn_fa2_qb32_bf16_kernel_q8_128", "attn_fa2_qb48_bf16_kernel_q8_128", "gemm_tiled_kernel", "gemm_mma_kernel", "gemm_mma_128x64", "gemm_mma_64x128", "gemm_mma_128x128", "f32_to_bf16_kernel", "gemm_mma_bf16x_64x128", "gemm_mma_bf16x_64x128swz8", "gemm_mma_bf16x_64x128swz16", "gemm_mma_bf16x_64x128persist", "repack_q4k_kernel", "gemm_mma_bf16x_64x128rpk", "gemm_mma_bf16x_64x256", "gemm_mma_bf16x_64x256w2", "gemm_mma_bf16x_64x128k64", "add_bias_batched_kernel", "qknorm_kernel", "gemv_q4k_int8_kernel",
-            "rope_batched_kernel", "copy_rows_dequant_kernel",
-            "copy_dequant_token_graph_kernel", "rope_kernel_graph",
+            "rope_batched_kernel", "rope_batched_kernel_il", "copy_rows_dequant_kernel",
+            "copy_dequant_token_graph_kernel", "rope_kernel_graph", "rope_kernel_graph_il",
             "quantize_q8_kv_graph_kernel", "attn_kernel_q8_graph", "attn_kernel_q8s128_graph"])?;
         // upload weights for layers in range (+ globals as needed)
         let nl = cfg.block_count as usize;
@@ -492,26 +500,28 @@ impl CudaQwen2 {
             self.common.bias(l_vb, &self.v, kv_dim)?;
             self.common.qknorm(l_qn, &self.q, heads, hd, q_dim, 1)?;
             self.common.qknorm(l_kn, &self.k, kv_heads, hd, kv_dim, 1)?;
-            // rope q,k
-            {
+            // rope q,k (skipped entirely on NoPE layers, SmolLM3)
+            if !self.cfg.is_no_rope_layer(li) {
                 let use_swa = self.cfg.rope_freq_base_swa.is_some() && self.cfg.is_swa(li);
                 let freqs_dev: &CudaSlice<f32> = if use_swa { self.freqs_swa_dev.as_ref().unwrap() } else { &self.freqs_main_dev };
                 let attn_f = if use_swa { self.attn_swa } else { self.attn_main };
                 let (h_i, hd_i) = (heads as i32, hd as i32);
                 let pairs = (heads * hd / 2) as u32;
                 if graph_mode {
+                    let gname = if self.cfg.rope_interleaved { "rope_kernel_graph_il" } else { "rope_kernel_graph" };
                     let pos_view = self.dev_state.slice(1..2);
-                    crate::launch!(self.common, "rope_kernel_graph", ((pairs + BLOCK - 1) / BLOCK, 1, 1), BLOCK, 0,
+                    crate::launch!(self.common, gname, ((pairs + BLOCK - 1) / BLOCK, 1, 1), BLOCK, 0,
                             [&mut self.q, &h_i, &hd_i, &pos_view, freqs_dev, &attn_f]);
                     let (kh_i, pairs_k) = (kv_heads as i32, (kv_heads * hd / 2) as u32);
-                    crate::launch!(self.common, "rope_kernel_graph", ((pairs_k + BLOCK - 1) / BLOCK, 1, 1), BLOCK, 0,
+                    crate::launch!(self.common, gname, ((pairs_k + BLOCK - 1) / BLOCK, 1, 1), BLOCK, 0,
                             [&mut self.k, &kh_i, &hd_i, &pos_view, freqs_dev, &attn_f]);
                 } else {
+                    let gname = if self.cfg.rope_interleaved { "rope_kernel_il" } else { "rope_kernel" };
                     let pos_i = pos as i32;
-                    crate::launch!(self.common, "rope_kernel", ((pairs + BLOCK - 1) / BLOCK, 1, 1), BLOCK, 0,
+                    crate::launch!(self.common, gname, ((pairs + BLOCK - 1) / BLOCK, 1, 1), BLOCK, 0,
                             [&mut self.q, &h_i, &hd_i, &pos_i, freqs_dev, &attn_f]);
                     let (kh_i, pairs_k) = (kv_heads as i32, (kv_heads * hd / 2) as u32);
-                    crate::launch!(self.common, "rope_kernel", ((pairs_k + BLOCK - 1) / BLOCK, 1, 1), BLOCK, 0,
+                    crate::launch!(self.common, gname, ((pairs_k + BLOCK - 1) / BLOCK, 1, 1), BLOCK, 0,
                             [&mut self.k, &kh_i, &hd_i, &pos_i, freqs_dev, &attn_f]);
                 }
             }
@@ -822,16 +832,17 @@ impl CudaQwen2 {
                 self.common.bias_batched(l.attn_v_b, &vbuf, kv_dim, ct)?;
                 self.common.qknorm(l.attn_q_norm, &qbuf, heads, hd, q_dim, ct)?;
                 self.common.qknorm(l.attn_k_norm, &kbuf, kv_heads, hd, kv_dim, ct)?;
-                {
+                if !self.cfg.is_no_rope_layer(li) {
+                    let gname = if self.cfg.rope_interleaved { "rope_batched_kernel_il" } else { "rope_batched_kernel" };
                     let (h_i, hd_i, pos_i, stride_q) = (heads as i32, hd as i32, cpos as i32, q_dim as i32);
                     let pairs = (ct * heads * hd / 2) as u32;
                     let pairs_i = pairs as i32;
-                    crate::launch!(self.common, "rope_batched_kernel", ((pairs + BLOCK - 1) / BLOCK, 1, 1), BLOCK, 0,
+                    crate::launch!(self.common, gname, ((pairs + BLOCK - 1) / BLOCK, 1, 1), BLOCK, 0,
                             [&mut qbuf, &h_i, &hd_i, &pos_i, if use_swa_rope { self.freqs_swa_dev.as_ref().unwrap() } else { &self.freqs_main_dev }, &attn_f, &stride_q, &pairs_i]);
                     let (kh_i, stride_k) = (kv_heads as i32, kv_dim as i32);
                     let pairs_k = (ct * kv_heads * hd / 2) as u32;
                     let pairs_k_i = pairs_k as i32;
-                    crate::launch!(self.common, "rope_batched_kernel", ((pairs_k + BLOCK - 1) / BLOCK, 1, 1), BLOCK, 0,
+                    crate::launch!(self.common, gname, ((pairs_k + BLOCK - 1) / BLOCK, 1, 1), BLOCK, 0,
                             [&mut kbuf, &kh_i, &hd_i, &pos_i, if use_swa_rope { self.freqs_swa_dev.as_ref().unwrap() } else { &self.freqs_main_dev }, &attn_f, &stride_k, &pairs_k_i]);
                 }
                 // fused ring store+demote (chunk <= ring positions per
@@ -1021,7 +1032,7 @@ impl CudaQwen2 {
                 {
                     let ni = (ct * ff) as i32;
                     if bf16act {
-                        let grid = ((((ct * ff) / 2) as u32) + BLOCK - 1) / BLOCK;
+                        let grid = ((((ct * ff + 1) / 2) as u32) + BLOCK - 1) / BLOCK;
                         crate::launch!(self.common, "silu_mul_bf16_kernel", (grid, 1, 1), BLOCK, 0,
                                 [&gbuf, &ubuf, &mut mbf16, &ni]);
                     } else {
@@ -1158,17 +1169,18 @@ impl CudaQwen2 {
             self.common.bias_batched(l.attn_v_b, &vbuf, kv_dim, t_count)?;
             self.common.qknorm(l.attn_q_norm, &qbuf, heads, hd, q_dim, t_count)?;
             self.common.qknorm(l.attn_k_norm, &kbuf, kv_heads, hd, kv_dim, t_count)?;
-            // rope batched q,k
-            {
+            // rope batched q,k (skipped on NoPE layers, SmolLM3)
+            if !self.cfg.is_no_rope_layer(li) {
+                let gname = if self.cfg.rope_interleaved { "rope_batched_kernel_il" } else { "rope_batched_kernel" };
                 let (h_i, hd_i, pos_i, stride_q) = (heads as i32, hd as i32, start_pos as i32, q_dim as i32);
                 let pairs = (t_count * heads * hd / 2) as u32;
                 let pairs_i = pairs as i32;
-                crate::launch!(self.common, "rope_batched_kernel", ((pairs + BLOCK - 1) / BLOCK, 1, 1), BLOCK, 0,
+                crate::launch!(self.common, gname, ((pairs + BLOCK - 1) / BLOCK, 1, 1), BLOCK, 0,
                         [&mut qbuf, &h_i, &hd_i, &pos_i, if use_swa_rope { self.freqs_swa_dev.as_ref().unwrap() } else { &self.freqs_main_dev }, &attn_f, &stride_q, &pairs_i]);
                 let (kh_i, stride_k) = (kv_heads as i32, kv_dim as i32);
                 let pairs_k = (t_count * kv_heads * hd / 2) as u32;
                 let pairs_k_i = pairs_k as i32;
-                crate::launch!(self.common, "rope_batched_kernel", ((pairs_k + BLOCK - 1) / BLOCK, 1, 1), BLOCK, 0,
+                crate::launch!(self.common, gname, ((pairs_k + BLOCK - 1) / BLOCK, 1, 1), BLOCK, 0,
                         [&mut kbuf, &kh_i, &hd_i, &pos_i, if use_swa_rope { self.freqs_swa_dev.as_ref().unwrap() } else { &self.freqs_main_dev }, &attn_f, &stride_k, &pairs_k_i]);
             }
             // kv store batched (Q8_0 quantize)
@@ -1271,7 +1283,7 @@ impl CudaQwen2 {
             {
                 let ni = (t_count * ff) as i32;
                 if bf16act {
-                    let grid = ((((t_count * ff) / 2) as u32) + BLOCK - 1) / BLOCK;
+                    let grid = ((((t_count * ff + 1) / 2) as u32) + BLOCK - 1) / BLOCK;
                     crate::launch!(self.common, "silu_mul_bf16_kernel", (grid, 1, 1), BLOCK, 0,
                             [&gbuf, &ubuf, &mut mbf16, &ni]);
                 } else {
@@ -1623,6 +1635,39 @@ mod tests {
         let lg = gpu2.forward_prompt_cuda(&ids, 0).unwrap();
         assert_eq!(crate::sample::argmax(&lc), crate::sample::argmax(&lg),
                    "prompt argmax diverge (q_dim geometry)");
+    }
+    /// SmolLM3 on the CUDA trunk (direct construction; make_decoder CUDA
+    /// registration for smollm3 is a separate trigger recorded in the
+    /// R1 lane report): interleaved rope pairing + NoPE layer skips vs
+    /// the CPU trunk (forked from qwen2, rope_interleaved config-driven).
+    #[test]
+    #[ignore = "needs GPU + SmolLM3 model: run with --ignored"]
+    fn gpu_smollm3_matches_cpu() {
+        let path = "/home/sk/inference-research/models/SmolLM3-Q4_K_M.gguf";
+        let m = crate::gguf::Model::open(std::path::Path::new(path)).unwrap();
+        let cfg = crate::config::ArchConfig::from_model(&m).unwrap();
+        assert!(cfg.rope_interleaved, "smollm3 must be interleaved");
+        assert!(cfg.is_no_rope_layer(3) && !cfg.is_no_rope_layer(0), "NoPE step 4 expected");
+        let cfg2 = cfg.clone();
+        let mut cpu = crate::arch::qwen2::Qwen2::new(&m, cfg, 256).unwrap();
+        let mut gpu = CudaQwen2::new(&m, cfg2, 256).unwrap();
+        let ids = [785u32, 6722, 315, 9625, 374];
+        let mut pos = 0usize;
+        for &tok in &ids {
+            let lc = cpu.forward_token(tok, pos).unwrap().to_vec();
+            let lg = gpu.forward_token(tok, pos).unwrap();
+            assert_eq!(crate::sample::argmax(&lc), crate::sample::argmax(&lg),
+                       "smollm3 decode argmax diverge at pos {pos}");
+            pos += 1;
+        }
+        let cfg3 = crate::config::ArchConfig::from_model(&m).unwrap();
+        let cfg4 = cfg3.clone();
+        let mut cpu2 = crate::arch::qwen2::Qwen2::new(&m, cfg3, 256).unwrap();
+        let mut gpu2 = CudaQwen2::new(&m, cfg4, 256).unwrap();
+        let lc = cpu2.forward_prompt(&ids, 0).unwrap().to_vec();
+        let lg = gpu2.forward_prompt_cuda(&ids, 0).unwrap();
+        assert_eq!(crate::sample::argmax(&lc), crate::sample::argmax(&lg),
+                   "smollm3 prompt argmax diverge");
     }
     #[test]
     #[ignore = "needs GPU: run with --ignored"]

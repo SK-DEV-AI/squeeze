@@ -466,6 +466,13 @@ extern "C" __global__ void f32_to_bf16_kernel(const float* __restrict__ x, uint1
         p.y = pack_bf16_pair(v.z, v.w);
         y2[i] = p;
     }
+    // Remainder tail (audit F5): n % 4 elements via scalar stores from
+    // block 0 (never a float4 over-read past the source buffer).
+    if (blockIdx.x == 0) {
+        for (int j = 4 * n4 + (int)threadIdx.x; j < n; j += blockDim.x) {
+            y[j] = f32_to_bf16_bits(x[j]);
+        }
+    }
 }
 
 __device__ __forceinline__ void gemm_stage_weights_bf16x(int kb, uint32_t* Ws,
@@ -1165,23 +1172,34 @@ extern "C" __global__ void rmsnorm_batched_bf16_kernel(const float* __restrict__
     __syncthreads();
     float inv = rsqrtf(ss[0] / (float)n + eps);
     uint32_t* orow2 = (uint32_t*)(out + (size_t)blockIdx.x * stride);
-    for (int i2 = threadIdx.x; i2 < n / 2; i2 += blockDim.x) {
+    // Odd-n tail (audit F5): bound (n+1)/2 with guarded second element.
+    for (int i2 = threadIdx.x; i2 < (n + 1) / 2; i2 += blockDim.x) {
         int i = 2 * i2;
         float v0 = xr[i] * inv * dequant_elem(w, w_ty, i);
-        float v1 = xr[i + 1] * inv * dequant_elem(w, w_ty, i + 1);
-        orow2[i2] = pack_bf16_pair(v0, v1);
+        if (i + 1 < n) {
+            float v1 = xr[i + 1] * inv * dequant_elem(w, w_ty, i + 1);
+            orow2[i2] = pack_bf16_pair(v0, v1);
+        } else {
+            ((uint16_t*)orow2)[i] = f32_to_bf16_bits(v0);
+        }
     }
 }
 
 extern "C" __global__ void silu_mul_bf16_kernel(const float* __restrict__ g, const float* __restrict__ u,
                                                 uint16_t* __restrict__ out, int n) {
     uint32_t* o2 = (uint32_t*)out;
-    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n / 2; i += gridDim.x * blockDim.x) {
+    // Odd-n tail (audit F5): see gelu_mul_bf16_kernel in gdn.cu.
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < (n + 1) / 2; i += gridDim.x * blockDim.x) {
         int j = 2 * i;
-        float g0 = g[j], g1 = g[j + 1];
+        float g0 = g[j];
         float v0 = (g0 / (1.0f + expf(-g0))) * u[j];
-        float v1 = (g1 / (1.0f + expf(-g1))) * u[j + 1];
-        o2[i] = pack_bf16_pair(v0, v1);
+        if (j + 1 < n) {
+            float g1 = g[j + 1];
+            float v1 = (g1 / (1.0f + expf(-g1))) * u[j + 1];
+            o2[i] = pack_bf16_pair(v0, v1);
+        } else {
+            out[j] = f32_to_bf16_bits(v0);
+        }
     }
 }
 
@@ -1227,6 +1245,25 @@ extern "C" __global__ void rope_batched_kernel(float* __restrict__ v, int heads,
     float a = base[i], b = base[i + half];
     base[i] = a * c - b * s;
     base[i + half] = b * c + a * s;
+}
+
+// Interleaved-pairing variant (GGML_ROPE_TYPE_NORMAL); see rope_kernel_il.
+extern "C" __global__ void rope_batched_kernel_il(float* __restrict__ v, int heads, int hd,
+                                                  int pos0, const float* __restrict__ inv_freqs, float attn_factor,
+                                                  int stride, int total_pairs) {
+    int half = hd / 2;
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= total_pairs) return;
+    int token = idx / (heads * half);
+    int rem = idx % (heads * half);
+    int head = rem / half, i = rem % half;
+    int pos = pos0 + token;
+    float ang = (float)pos * inv_freqs[i];
+    float c = cosf(ang) * attn_factor, s = sinf(ang) * attn_factor;
+    float* base = v + (size_t)token * stride + head * hd;
+    float a = base[2 * i], b = base[2 * i + 1];
+    base[2 * i] = a * c - b * s;
+    base[2 * i + 1] = b * c + a * s;
 }
 
 extern "C" __global__ void copy_rows_dequant_kernel(const uint8_t* __restrict__ w, const int* __restrict__ ids,

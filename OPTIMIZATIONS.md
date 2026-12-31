@@ -20,6 +20,7 @@ Legend: ✅ applied+measured · 🟡 partial/env-only · ✗ measured null/rejec
 | Tokenizer dispatch (BPE/SPM per file; UGM ⬜ global gap) | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
 | CPU quant kernels (per type, incl. Q5_K/IQ4) | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | 🟡 Q8_0 measured, other quants ⬜ |
 | Phase-aware thread pool (12/12, measured) | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| CPU parallel-heads attention (pool job, default-on ≥512) | ✅ | ✅ | ✅ attn layers | ⬜ own loop (follow-up) | ✅ | ✅ | ⬜ own loops (follow-up) | ✅ via trunk |
 | Sampling + repeat penalty | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | — |
 | Prefix-KV reuse (server) | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | — |
 | Prompt-lookup speculation (greedy, JSON-guarded) | ✅ | ✅ | 🟡 hybrids excluded by design | ✅ | ⬜ | ✅ | — | — |

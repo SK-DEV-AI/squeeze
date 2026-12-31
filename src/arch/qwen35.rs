@@ -15,7 +15,8 @@
 //! (≤512 tokens resident) so activation memory is bounded independent of
 //! prompt length. The scan is sequential in v1 (see debt notes in commit).
 
-use crate::arch::qwen2::{do_add_bias, do_matmat, do_matvec, do_rmsnorm, kv_accum, kv_dot, qk_norm_inplace, softmax};
+use crate::arch::qwen2::{attn_par_on, do_add_bias, do_matmat, do_matvec, do_rmsnorm, kv_accum, kv_dot,
+                         qk_norm_inplace, run_attn_parallel, softmax, ATTN_PAR_MIN_POS, ATTN_PAR_MIN_WORK};
 use crate::config::{ArchConfig, HybridLayerTensors};
 use crate::gguf::Model;
 use crate::quant;
@@ -890,6 +891,25 @@ impl<'m> Qwen35<'m> {
                     Some(w) => (pos + 1).saturating_sub(w as usize),
                     None => 0,
                 };
+                // Parallel-heads decode attention (pool; bitwise vs serial;
+                // sigmoid gate over qgate second halves applied in-job).
+                if attn_par_on() && pos >= ATTN_PAR_MIN_POS && heads >= 2
+                    && crate::pool::decode_threads() > 1 {
+                    let lo = slot * self.kv_cap * kv_dim;
+                    let so = slot * self.kv_cap * (kv_dim / 32);
+                    run_attn_parallel(
+                        self.qgate.as_ptr() as usize, 2 * heads * hd, 2 * hd, heads * hd,
+                        unsafe { self.kv_k_codes.as_ptr().add(lo) } as usize,
+                        unsafe { self.kv_k_scales.as_ptr().add(so) } as usize,
+                        unsafe { self.kv_v_codes.as_ptr().add(lo) } as usize,
+                        unsafe { self.kv_v_scales.as_ptr().add(so) } as usize,
+                        self.attn.as_mut_ptr() as usize,
+                        self.qgate.as_ptr() as usize, 2 * heads * hd,
+                        self.kv_cap, kv_dim, hd, group,
+                        pos, 0, 1, heads,
+                        self.cfg.layer_window(li).unwrap_or(0) as usize,
+                        scale, 0.0, true)?;
+                } else {
                 for head in 0..heads {
                     let kvh = head / group;
                     let qb = head * hd;
@@ -917,6 +937,7 @@ impl<'m> Qwen35<'m> {
                     for j in 0..hd {
                         self.attn[qb + j] *= sigmoid(self.qgate[head * 2 * hd + hd + j]);
                     }
+                }
                 }
                 do_matvec(self.m, f.attn_out, &self.attn, &mut self.tmp, &mut self.ws)?;
                 for i in 0..embd { self.x[i] += self.tmp[i]; }
@@ -1163,6 +1184,31 @@ impl<'m> Qwen35<'m> {
                                 &vbuf[t * kv_dim + c * 32..t * kv_dim + (c + 1) * 32],
                                 &mut self.kv_v_codes[kv_off + c * 32..kv_off + (c + 1) * 32]);
                         }
+                    }
+                    // Attention phase: all rows of this block are stored now
+                    // (prep above is per-row independent), so attention can
+                    // run as a second loop — serial below, pool-parallel
+                    // (split over query rows, bitwise) above threshold.
+                    let attn_work = bt.saturating_mul(bstart + bt / 2);
+                    if attn_par_on() && attn_work >= ATTN_PAR_MIN_WORK
+                        && crate::pool::prefill_threads() > 1 {
+                        let lo = slot * self.kv_cap * kv_dim;
+                        let so = slot * self.kv_cap * (kv_dim / 32);
+                        run_attn_parallel(
+                            qgbuf.as_ptr() as usize, 2 * q_dim, 2 * hd, q_dim,
+                            unsafe { self.kv_k_codes.as_ptr().add(lo) } as usize,
+                            unsafe { self.kv_k_scales.as_ptr().add(so) } as usize,
+                            unsafe { self.kv_v_codes.as_ptr().add(lo) } as usize,
+                            unsafe { self.kv_v_scales.as_ptr().add(so) } as usize,
+                            abuf.as_mut_ptr() as usize,
+                            qgbuf.as_ptr() as usize, 2 * q_dim,
+                            self.kv_cap, kv_dim, hd, group,
+                            bstart, 0, bt, heads,
+                            self.cfg.layer_window(li).unwrap_or(0) as usize,
+                            scale, 0.0, false)?;
+                    } else {
+                    for t in 0..bt {
+                        let pos = bstart + t;
                         let start = match self.cfg.layer_window(li) {
                             Some(w) => (pos + 1).saturating_sub(w as usize),
                             None => 0,
@@ -1193,6 +1239,7 @@ impl<'m> Qwen35<'m> {
                                 abuf[ab + j] *= sigmoid(qgbuf[t * 2 * q_dim + head * 2 * hd + hd + j]);
                             }
                         }
+                    }
                     }
                     do_matmat(self.m, f.attn_out, &abuf[..bt * q_dim], bt, &mut tmpbuf[..bt * embd], &mut self.ws)?;
                     for i in 0..bt * embd { xbuf[i] += tmpbuf[i]; }

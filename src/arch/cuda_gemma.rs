@@ -648,7 +648,7 @@ impl CudaGemma {
             {
                 let ni = (t_count * ff) as i32;
                 if bf16act {
-                    let grid = ((((t_count * ff) / 2) as u32) + BLOCK - 1) / BLOCK;
+                    let grid = ((((t_count * ff + 1) / 2) as u32) + BLOCK - 1) / BLOCK;
                     crate::launch!(self.common, "gelu_mul_bf16_kernel", (grid, 1, 1), BLOCK, 0,
                             [&gbuf, &ubuf, &mut mbf16, &ni]);
                 } else {

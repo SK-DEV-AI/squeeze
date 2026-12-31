@@ -480,7 +480,9 @@ impl CudaCommon {
                 }
                 let n_i = n as i32;
                 let n4 = (n / 4) as u32;
-                let cgrid = (((n4 + BLOCK - 1) / BLOCK).min(2048), 1, 1);
+                // Audit F5: f32_to_bf16_kernel handles the n%4 tail in
+                // block 0, so the grid must be >= 1 even when n < 4.
+                let cgrid = (((n4 + BLOCK - 1) / BLOCK).clamp(1, 2048), 1, 1);
                 crate::launch!(self, "f32_to_bf16_kernel", cgrid, BLOCK, 0,
                         [x, &self.act_bf16, &n_i]);
                 let (name, bm, bn) = self.bf16x_tile;
@@ -585,5 +587,121 @@ mod tests {
         let nl = ok.tensors().iter().filter_map(|t| t.name.strip_prefix("blk."))
             .filter_map(|r| r.split('.').next()?.parse::<usize>().ok()).max().unwrap_or(0) + 1;
         assert!(validate_cuda_tensor_types(&ok, &(0..nl), nl).is_ok());
+    }
+
+    /// Audit F5: bf16-pair producer kernels must write odd tail elements
+    /// (pair kernels at odd n, f32_to_bf16 at n%4 != 0). Output buffers
+    /// are sentinel-prefilled (0xFFFF) so a dropped element is loud.
+    /// Reference values computed in f32 on host; tolerance covers bf16
+    /// rounding plus last-ulp transcendental differences.
+    #[test]
+    #[ignore = "needs GPU: run with --ignored"]
+    fn bf16_pair_kernels_odd_tail() {
+        use cudarc::driver::LaunchConfig;
+        let ctx = CudaContext::new(0).unwrap();
+        let stream = ctx.default_stream();
+        let module = load_kernel_module(&ctx).unwrap();
+        let dec = |bits: u16| f32::from_bits((bits as u32) << 16);
+        let check = |name: &str, got: &[u16], expect: &[f32]| {
+            assert_eq!(got.len(), expect.len(), "{name} len");
+            for (i, (g, e)) in got.iter().zip(expect.iter()).enumerate() {
+                assert_ne!(*g, 0xFFFF, "{name}[{i}] still sentinel (dropped element)");
+                let v = dec(*g);
+                let tol = 0.02 * (1.0 + e.abs());
+                assert!((v - e).abs() <= tol, "{name}[{i}] got {v} expect {e}");
+            }
+        };
+        let grid_pairs = |n: usize| ((((n + 1) / 2) as u32) + BLOCK - 1) / BLOCK;
+        // gelu_mul_bf16 (odd n, incl. multi-block boundary n=513)
+        for n in [7usize, 513] {
+            let g: Vec<f32> = (0..n).map(|i| ((i % 11) as f32 - 5.0) * 0.37).collect();
+            let u: Vec<f32> = (0..n).map(|i| ((i % 7) as f32 - 3.0) * 0.53).collect();
+            let expect: Vec<f32> = g.iter().zip(&u).map(|(&gv, &uv)| {
+                0.5 * gv * (1.0 + (0.79788456 * gv * (1.0 + 0.044715 * gv * gv)).tanh()) * uv
+            }).collect();
+            let gs = stream.clone_htod(&g[..]).unwrap();
+            let us = stream.clone_htod(&u[..]).unwrap();
+            let out = stream.clone_htod(&vec![0xFFFFu16; n][..]).unwrap();
+            let ni = n as i32;
+            let f = module.load_function("gelu_mul_bf16_kernel").unwrap();
+            let mut b = stream.launch_builder(&f);
+            b.arg(&gs); b.arg(&us); b.arg(&out); b.arg(&ni);
+            unsafe { b.launch(LaunchConfig { grid_dim: (grid_pairs(n).max(1), 1, 1), block_dim: (BLOCK, 1, 1), shared_mem_bytes: 0 }) }.unwrap();
+            let got: Vec<u16> = stream.clone_dtoh(&out).unwrap();
+            eprintln!("gelu_mul_bf16 n={n} tail={:#06x}", got[n - 1]);
+            check("gelu_mul_bf16", &got, &expect);
+        }
+        // silu_mul_bf16 (odd n)
+        {
+            let n = 7usize;
+            let g: Vec<f32> = (0..n).map(|i| ((i % 9) as f32 - 4.0) * 0.61).collect();
+            let u: Vec<f32> = (0..n).map(|i| ((i % 5) as f32 - 2.0) * 0.83).collect();
+            let expect: Vec<f32> = g.iter().zip(&u).map(|(&gv, &uv)| (gv / (1.0 + (-gv).exp())) * uv).collect();
+            let gs = stream.clone_htod(&g[..]).unwrap();
+            let us = stream.clone_htod(&u[..]).unwrap();
+            let out = stream.clone_htod(&vec![0xFFFFu16; n][..]).unwrap();
+            let ni = n as i32;
+            let f = module.load_function("silu_mul_bf16_kernel").unwrap();
+            let mut b = stream.launch_builder(&f);
+            b.arg(&gs); b.arg(&us); b.arg(&out); b.arg(&ni);
+            unsafe { b.launch(LaunchConfig { grid_dim: (grid_pairs(n).max(1), 1, 1), block_dim: (BLOCK, 1, 1), shared_mem_bytes: 0 }) }.unwrap();
+            let got: Vec<u16> = stream.clone_dtoh(&out).unwrap();
+            check("silu_mul_bf16", &got, &expect);
+        }
+        // q35_sigmoid_mul_bf16 (odd n)
+        {
+            let n = 9usize;
+            let x: Vec<f32> = (0..n).map(|i| ((i % 13) as f32 - 6.0) * 0.29).collect();
+            let gate: Vec<f32> = (0..n).map(|i| ((i % 7) as f32 - 3.0) * 0.71).collect();
+            let expect: Vec<f32> = x.iter().zip(&gate).map(|(&xv, &gv)| xv / (1.0 + (-gv).exp())).collect();
+            let xs = stream.clone_htod(&x[..]).unwrap();
+            let gs = stream.clone_htod(&gate[..]).unwrap();
+            let out = stream.clone_htod(&vec![0xFFFFu16; n][..]).unwrap();
+            let ni = n as i32;
+            let f = module.load_function("q35_sigmoid_mul_bf16_kernel").unwrap();
+            let mut b = stream.launch_builder(&f);
+            b.arg(&xs); b.arg(&gs); b.arg(&out); b.arg(&ni);
+            unsafe { b.launch(LaunchConfig { grid_dim: (grid_pairs(n).max(1), 1, 1), block_dim: (BLOCK, 1, 1), shared_mem_bytes: 0 }) }.unwrap();
+            let got: Vec<u16> = stream.clone_dtoh(&out).unwrap();
+            check("q35_sigmoid_mul_bf16", &got, &expect);
+        }
+        // f32_to_bf16 (n%4 tails incl. n<4)
+        for n in [13usize, 3] {
+            let x: Vec<f32> = (0..n).map(|i| ((i % 17) as f32 - 8.0) * 0.19).collect();
+            let xs = stream.clone_htod(&x[..]).unwrap();
+            let out = stream.clone_htod(&vec![0xFFFFu16; n][..]).unwrap();
+            let ni = n as i32;
+            let n4 = (n / 4) as u32;
+            let grid = ((n4 + BLOCK - 1) / BLOCK).clamp(1, 2048);
+            let f = module.load_function("f32_to_bf16_kernel").unwrap();
+            let mut b = stream.launch_builder(&f);
+            b.arg(&xs); b.arg(&out); b.arg(&ni);
+            unsafe { b.launch(LaunchConfig { grid_dim: (grid, 1, 1), block_dim: (BLOCK, 1, 1), shared_mem_bytes: 0 }) }.unwrap();
+            let got: Vec<u16> = stream.clone_dtoh(&out).unwrap();
+            eprintln!("f32_to_bf16 n={n} grid={grid} tail={:#06x}", got[n - 1]);
+            check("f32_to_bf16", &got, &x);
+        }
+        // rmsnorm_batched_bf16 (F5-adjacent sweep extension): odd row
+        // width n=7, one block (production grid is per-row), f32 weights.
+        {
+            let n = 7usize;
+            let x: Vec<f32> = (0..n).map(|i| ((i % 13) as f32 - 6.0) * 0.43).collect();
+            let w = vec![1.0f32; n];
+            let ms: f32 = x.iter().map(|v| v * v).sum::<f32>() / n as f32;
+            let inv = (ms + 1e-6).sqrt().recip();
+            let expect: Vec<f32> = x.iter().map(|v| v * inv).collect();
+            let xs = stream.clone_htod(&x[..]).unwrap();
+            let ws = stream.clone_htod(&w[..]).unwrap();
+            let out = stream.clone_htod(&vec![0xFFFFu16; n][..]).unwrap();
+            let (w_ty, ni, stride): (i32, i32, i32) = (0, n as i32, n as i32);
+            let eps: f32 = 1e-6;
+            let f = module.load_function("rmsnorm_batched_bf16_kernel").unwrap();
+            let mut b = stream.launch_builder(&f);
+            b.arg(&xs); b.arg(&ws); b.arg(&w_ty); b.arg(&out); b.arg(&ni); b.arg(&eps); b.arg(&stride);
+            unsafe { b.launch(LaunchConfig { grid_dim: (1, 1, 1), block_dim: (BLOCK, 1, 1), shared_mem_bytes: 0 }) }.unwrap();
+            let got: Vec<u16> = stream.clone_dtoh(&out).unwrap();
+            eprintln!("rmsnorm_batched_bf16 n={n} tail={:#06x}", got[n - 1]);
+            check("rmsnorm_batched_bf16", &got, &expect);
+        }
     }
 }
