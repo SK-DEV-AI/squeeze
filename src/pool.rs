@@ -34,6 +34,23 @@ pub enum Job {
     /// work for the phase limit.
     SeqRows { ty: u32, weight: usize, cols: usize, row_bytes: usize, x: usize,
               t: usize, rows: usize, y: usize, row_start: usize, row_count: usize },
+    /// Parallel-heads attention range for one layer (CPU attn production):
+    /// queries t in [t_start, t_start+t_count) at absolute positions
+    /// pos0+t, heads [head_start, head_end). Per-(t,head) score/softmax/
+    /// accumulation order is IDENTICAL to the serial loops in arch modules
+    /// (worker-local scores in Workspace) -> bitwise output. Longitudinal
+    /// addressing: q rows [t][q_stride]; KV codes [pos][kv_dim] within the
+    /// layer/slot slice (cap = kv_cap stride). t_count==1 = decode (decode
+    /// phase limit), >1 = prefill (prefill phase limit).
+    /// gate==0: no sigmoid gate; else gate rows at
+    /// attn_gate[t*gate_t_stride + head*2*hd + hd .. +hd] (qwen35 qgate).
+    AttnHeads { q: usize, q_stride: usize, q_hstride: usize, dst_stride: usize,
+                kc: usize, ks: usize, vc: usize, vs: usize,
+                attn: usize, gate: usize, gate_t_stride: usize,
+                cap: usize, kv_dim: usize, hd: usize, group: usize,
+                pos0: usize, t_start: usize, t_count: usize,
+                head_start: usize, head_end: usize, window: usize,
+                scale_bits: u32, softcap_bits: u32 },
 }
 
 thread_local! {
@@ -58,6 +75,16 @@ fn execute(job: Job) -> Result<(), &'static str> {
                 crate::quant::matmat_seq_range(ty, weight as *const u8, cols, row_bytes,
                                                x as *const f32, t, rows, y as *mut f32,
                                                &mut ws, row_start, row_count),
+            Job::AttnHeads { q, q_stride, q_hstride, dst_stride, kc, ks, vc, vs, attn, gate,
+                             gate_t_stride, cap, kv_dim, hd, group, pos0, t_start, t_count,
+                             head_start, head_end, window, scale_bits, softcap_bits } =>
+                crate::arch::qwen2::attn_heads_range(q, q_stride, q_hstride, dst_stride,
+                                                     kc, ks, vc, vs, attn, gate,
+                                                     gate_t_stride, cap, kv_dim, hd, group,
+                                                     pos0, t_start, t_count, head_start, head_end,
+                                                     window,
+                                                     f32::from_bits(scale_bits),
+                                                     f32::from_bits(softcap_bits), &mut ws),
         }
     })
 }
@@ -106,6 +133,9 @@ impl Pool {
             match j {
                 Job::MatVec { .. } => has_mv = true,
                 Job::MatMat { .. } | Job::SeqRows { .. } => has_mm = true,
+                // Attention: single-query (decode) counts as decode work,
+                // multi-query (prefill) as prefill work.
+                Job::AttnHeads { t_count, .. } => if *t_count > 1 { has_mm = true } else { has_mv = true },
             }
         }
         let limit = match (has_mv, has_mm) {

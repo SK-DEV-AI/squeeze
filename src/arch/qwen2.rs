@@ -37,14 +37,142 @@ pub struct Qwen2<'m> {
 
 type Res<T> = Result<T, String>;
 
-// AUDIT-CANDIDATES probe (env-gated, SQUEEZE_ATTN_PROFILE=1): cumulative
-// attention-loop vs total forward time. Prototype only — not for merge
-// unless the O1 adoption bar (attention >=25% @8K) is met.
-pub(crate) static ATTN_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-pub(crate) static ATTN_TOTAL_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-pub(crate) fn attn_profile_on() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("SQUEEZE_ATTN_PROFILE").is_some())
+// ---- Parallel-heads CPU attention (productionized O1) ----
+// Per-(t,head) score order, softmax, and V-accumulation order are IDENTICAL
+// to the serial loops (each head's work is sequential over KV positions);
+// only the scores scratch moves to worker-local Workspace storage, so output
+// is bitwise-identical to serial (verified by regression tests). ggml
+// precedent: ggml-cpu flash-attn splits query heads across threads
+// (ops.cpp "Each thread reduces a subset of query heads"); its split-KV
+// decode path reassociates partials and is deliberately NOT taken here.
+// Escape hatch: SQUEEZE_CPU_ATTN_PAR=0 disables (default ON).
+
+/// Parallel attention enabled (env: unset or non-"0" = on; "0" = off).
+/// Read per call site (cheap getenv) so tests can toggle per-instance.
+pub(crate) fn attn_par_on() -> bool {
+    match std::env::var_os("SQUEEZE_CPU_ATTN_PAR") {
+        None => true,
+        Some(v) => v != "0",
+    }
+}
+
+/// Decode crossover: parallel heads only pays once the visible KV range is
+/// long enough to amortize a pool submit (~139µs measured crossover band;
+/// see auditcand REPORT + lane measurements). Prefill uses its own
+/// work-based gate at call sites.
+pub(crate) const ATTN_PAR_MIN_POS: usize = 512;
+/// Prefill crossover on total attention work (t_count × avg visible len):
+/// below this the serial loop wins.
+pub(crate) const ATTN_PAR_MIN_WORK: usize = 512 * 512;
+
+/// Pool worker body for one AttnHeads job (called from pool::execute).
+/// `ws.attn_scores` is the worker-local scores scratch.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn attn_heads_range(
+    q: usize, q_stride: usize, q_hstride: usize, dst_stride: usize,
+    kc: usize, ks: usize, vc: usize, vs: usize,
+    attn: usize, gate: usize, gate_t_stride: usize,
+    cap: usize, kv_dim: usize, hd: usize, group: usize,
+    pos0: usize, t_start: usize, t_count: usize,
+    head_start: usize, head_end: usize, window: usize,
+    scale: f32, softcap: f32, ws: &mut quant::Workspace,
+) -> Result<(), &'static str> {
+    if t_count == 0 || head_start >= head_end { return Ok(()); }
+    let q_len = (t_start + t_count) * q_stride;
+    let qrows = unsafe { std::slice::from_raw_parts(q as *const f32, q_len) };
+    let dst_len = (t_start + t_count) * dst_stride;
+    let dst = unsafe { std::slice::from_raw_parts_mut(attn as *mut f32, dst_len) };
+    let kc_all = unsafe { std::slice::from_raw_parts(kc as *const i8, cap * kv_dim) };
+    let ks_all = unsafe { std::slice::from_raw_parts(ks as *const u16, cap * (kv_dim / 32)) };
+    let vc_all = unsafe { std::slice::from_raw_parts(vc as *const i8, cap * kv_dim) };
+    let vs_all = unsafe { std::slice::from_raw_parts(vs as *const u16, cap * (kv_dim / 32)) };
+    let max_pos = pos0 + t_start + t_count; // exclusive bound for scores sizing
+    if ws.attn_scores.len() < max_pos { ws.attn_scores.resize(max_pos, 0.0); }
+    let scores = &mut ws.attn_scores;
+    for ti in t_start..t_start + t_count {
+        let abs_pos = pos0 + ti;
+        let start = if window > 0 { (abs_pos + 1).saturating_sub(window) } else { 0 };
+        let t_off_q = ti * q_stride;
+        let t_off_d = ti * dst_stride;
+        for head in head_start..head_end {
+            let kvh = head / group;
+            let qb_q = t_off_q + head * q_hstride;
+            let qb = t_off_d + head * hd;
+            for t in start..=abs_pos {
+                let row = t * kv_dim;
+                let srow = t * (kv_dim / 32);
+                let s = kv_dot(&qrows[qb_q..qb_q + hd], &kc_all[row..row + kv_dim],
+                               &ks_all[srow..srow + kv_dim / 32], kvh * hd, hd) * scale;
+                scores[t] = if softcap > 0.0 { softcap * (s / softcap).tanh() } else { s };
+            }
+            softmax(&mut scores[start..=abs_pos]);
+            dst[qb..qb + hd].fill(0.0);
+            for t in start..=abs_pos {
+                let p = scores[t];
+                if p == 0.0 { continue; }
+                let row = t * kv_dim;
+                let srow = t * (kv_dim / 32);
+                let (d, vcc, vss) = (&mut dst[qb..qb + hd],
+                                     &vc_all[row..row + kv_dim],
+                                     &vs_all[srow..srow + kv_dim / 32]);
+                kv_accum(d, p, vcc, vss, kvh * hd, hd);
+            }
+            if gate != 0 {
+                let gate_rows = unsafe { std::slice::from_raw_parts(
+                    gate as *const f32, (ti + 1) * gate_t_stride) };
+                let goff = ti * gate_t_stride + head * 2 * hd + hd;
+                for j in 0..hd {
+                    let x = gate_rows[goff + j];
+                    dst[qb + j] *= 1.0 / (1.0 + (-x).exp());
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Submit parallel-attention jobs over the pool. `split_heads=true` chunks
+/// heads (decode, t_count==1); false chunks query rows (prefill).
+/// Returns Err only from pool submission (never in practice: jobs are
+/// infallible arithmetic on caller-owned buffers).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_attn_parallel(
+    q: usize, q_stride: usize, q_hstride: usize, dst_stride: usize,
+    kc: usize, ks: usize, vc: usize, vs: usize,
+    attn: usize, gate: usize, gate_t_stride: usize,
+    cap: usize, kv_dim: usize, hd: usize, group: usize,
+    pos0: usize, t_start: usize, t_count: usize,
+    heads: usize, window: usize, scale: f32, softcap: f32,
+    split_heads: bool,
+) -> Result<(), String> {
+    let nthreads = if split_heads {
+        crate::pool::decode_threads().min(heads)
+    } else {
+        crate::pool::prefill_threads().min(t_count)
+    }.max(1);
+    if nthreads <= 1 { return Err("run_attn_parallel: single thread requested".into()); }
+    let mk = |ts: usize, tc: usize, hs: usize, he: usize| crate::pool::Job::AttnHeads {
+        q, q_stride, q_hstride, dst_stride, kc, ks, vc, vs, attn, gate, gate_t_stride,
+        cap, kv_dim, hd, group, pos0, t_start: ts, t_count: tc,
+        head_start: hs, head_end: he, window,
+        scale_bits: scale.to_bits(), softcap_bits: softcap.to_bits(),
+    };
+    let mut jobs: Vec<crate::pool::Job> = Vec::with_capacity(nthreads);
+    if split_heads {
+        let per = heads.div_ceil(nthreads);
+        for hs in (0..heads).step_by(per) {
+            jobs.push(mk(t_start, t_count, hs, (hs + per).min(heads)));
+        }
+    } else {
+        let per = t_count.div_ceil(nthreads);
+        let mut done = 0usize;
+        while done < t_count {
+            let tc = per.min(t_count - done);
+            jobs.push(mk(t_start + done, tc, 0, heads));
+            done += tc;
+        }
+    }
+    crate::pool::pool().submit(&jobs).map_err(|e| e.to_string())
 }
 
 pub(crate) fn do_matvec(m: &Model, ti: usize, x: &[f32], dst: &mut [f32], ws: &mut quant::Workspace) -> Res<()> {
@@ -158,19 +286,9 @@ impl<'m> Qwen2<'m> {
     /// One decode step. Returns borrowed logits (valid until next call).
     pub fn forward_token(&mut self, token_id: u32, pos: usize) -> Res<&[f32]> {
         if pos >= self.kv_cap { return Err("kv cache capacity exceeded".into()); }
-        let tot_t0 = if attn_profile_on() { Some(std::time::Instant::now()) } else { None };
         self.embed_pos(token_id, pos)?;
         self.run_layers(0..self.layers.len(), pos)?;
-        let r = self.finish_logits();
-        if let Some(t0) = tot_t0 {
-            ATTN_TOTAL_NS.fetch_add(t0.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
-            eprintln!("ATTN_PROFILE decode pos={pos} attn_share={:.3} attn_ns={} total_ns={}",
-                ATTN_NS.load(std::sync::atomic::Ordering::Relaxed) as f64
-                    / ATTN_TOTAL_NS.load(std::sync::atomic::Ordering::Relaxed).max(1) as f64,
-                ATTN_NS.load(std::sync::atomic::Ordering::Relaxed),
-                ATTN_TOTAL_NS.load(std::sync::atomic::Ordering::Relaxed));
-        }
-        r
+        self.finish_logits()
     }
 
     /// Embedding lookup + rope tables for one position (split-decode prefix).
@@ -270,61 +388,24 @@ impl<'m> Qwen2<'m> {
                 Some(w) => (pos + 1).saturating_sub(w as usize),
                 None => 0,
             };
-            let attn_t0 = if attn_profile_on() { Some(std::time::Instant::now()) } else { None };
-            // AUDIT-CANDIDATES O1 prototype (SQUEEZE_CPU_ATTN_PAR=1): parallel
-            // over heads with scoped threads; per-head work (score order,
-            // softmax, accumulation order) is IDENTICAL to the serial loop,
-            // only the scores scratch becomes worker-local -> bitwise output.
-            let attn_par = std::env::var_os("SQUEEZE_CPU_ATTN_PAR").is_some()
-                && pos >= 512 && heads >= 4;
+            // Parallel-heads decode attention (pool; bitwise vs serial —
+            // see attn_heads_range). Serial fallback below crossover.
+            let attn_par = attn_par_on() && pos >= ATTN_PAR_MIN_POS && heads >= 2
+                && crate::pool::decode_threads() > 1;
             if attn_par {
-                let nthreads = crate::pool::decode_threads().min(heads).max(1);
-                let q_ptr = self.q.as_ptr() as usize;
-                let attn_ptr = self.attn.as_mut_ptr() as usize;
-                let kc_ptr = self.kv_k_codes.as_ptr() as usize;
-                let ks_ptr = self.kv_k_scales.as_ptr() as usize;
-                let vc_ptr = self.kv_v_codes.as_ptr() as usize;
-                let vs_ptr = self.kv_v_scales.as_ptr() as usize;
-                let cap = self.kv_cap;
-                let base_row = li * cap;
-                let heads_per = heads.div_ceil(nthreads);
-                std::thread::scope(|scope| {
-                    for chunk_start in (0..heads).step_by(heads_per) {
-                        let chunk_end = (chunk_start + heads_per).min(heads);
-                        scope.spawn(move || {
-                            let q = unsafe { std::slice::from_raw_parts(q_ptr as *const f32, heads * hd) };
-                            let attn = unsafe { std::slice::from_raw_parts_mut(attn_ptr as *mut f32, heads * hd) };
-                            let kc = unsafe { std::slice::from_raw_parts(kc_ptr as *const i8, cap * kv_dim * (li + 1)) };
-                            let ks = unsafe { std::slice::from_raw_parts(ks_ptr as *const u16, cap * (kv_dim / 32) * (li + 1)) };
-                            let vc = unsafe { std::slice::from_raw_parts(vc_ptr as *const i8, cap * kv_dim * (li + 1)) };
-                            let vs = unsafe { std::slice::from_raw_parts(vs_ptr as *const u16, cap * (kv_dim / 32) * (li + 1)) };
-                            let mut scores = vec![0.0f32; pos + 1];
-                            for head in chunk_start..chunk_end {
-                                let kvh = head / group;
-                                let qb = head * hd;
-                                for t in start..=pos {
-                                    let row = (base_row + t) * kv_dim;
-                                    let srow = (base_row + t) * (kv_dim / 32);
-                                    let s = kv_dot(&q[qb..qb + hd], &kc[row..row + kv_dim],
-                                                   &ks[srow..srow + kv_dim / 32], kvh * hd, hd);
-                                    scores[t] = s * scale;
-                                }
-                                softmax(&mut scores[start..=pos]);
-                                attn[qb..qb + hd].fill(0.0);
-                                for t in start..=pos {
-                                    let p = scores[t];
-                                    if p == 0.0 { continue; }
-                                    let row = (base_row + t) * kv_dim;
-                                    let srow = (base_row + t) * (kv_dim / 32);
-                                    let (dst, vcc, vss) = (&mut attn[qb..qb + hd],
-                                                         &vc[row..row + kv_dim],
-                                                         &vs[srow..srow + kv_dim / 32]);
-                                    kv_accum(dst, p, vcc, vss, kvh * hd, hd);
-                                }
-                            }
-                        });
-                    }
-                });
+                let lo = li * self.kv_cap * kv_dim;
+                let so = li * self.kv_cap * (kv_dim / 32);
+                run_attn_parallel(
+                    self.q.as_ptr() as usize, heads * hd, hd, heads * hd,
+                    unsafe { self.kv_k_codes.as_ptr().add(lo) } as usize,
+                    unsafe { self.kv_k_scales.as_ptr().add(so) } as usize,
+                    unsafe { self.kv_v_codes.as_ptr().add(lo) } as usize,
+                    unsafe { self.kv_v_scales.as_ptr().add(so) } as usize,
+                    self.attn.as_mut_ptr() as usize, 0, 0,
+                    self.kv_cap, kv_dim, hd, group,
+                    pos, 0, 1, heads,
+                    self.cfg.layer_window(li).unwrap_or(0) as usize,
+                    scale, 0.0, true)?;
             } else {
             for head in 0..heads {
                 let kvh = head / group;
@@ -349,9 +430,6 @@ impl<'m> Qwen2<'m> {
                     kv_accum(dst, p, vc, vs, kvh * hd, hd);
                 }
             }
-            }
-            if let Some(t0) = attn_t0 {
-                ATTN_NS.fetch_add(t0.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
             }
             do_matvec(self.m, l.attn_out, &self.attn, &mut self.tmp, &mut self.ws)?;
             for i in 0..embd { self.x[i] += self.tmp[i]; }
@@ -522,25 +600,26 @@ impl<'m> Qwen2<'m> {
                         &mut self.kv_v_codes[off + c * 32..off + (c + 1) * 32]);
                 }
             }
-            // AUDIT-CANDIDATES: env-gated KV dump for TurboQuant host-sim.
-            if let Ok(dir) = std::env::var("SQZ_DUMP_KV") {
-                use std::io::Write as _;
-                let dump = |name: &str, data: &[f32]| {
-                    let path = format!("{dir}/{name}.bin");
-                    let mut f = std::fs::OpenOptions::new().create(true).append(true).open(&path).expect("kv dump open");
-                    let _ = f.write_all(unsafe { std::slice::from_raw_parts(data.as_ptr() as *const u8, data.len() * 4) });
-                };
-                dump("q", &q);
-                dump("k", &k);
-                dump("v", &v);
-                if li == 0 {
-                    let _ = std::fs::write(format!("{dir}/meta.txt"),
-                        format!("nl={} T={} q_dim={} kv_dim={} heads={} kv_heads={} hd={}\n",
-                            self.layers.len(), t_count, q_dim, kv_dim, heads, kv_heads, hd));
-                }
-            }
             let scale = (hd as f32).sqrt().recip();
-            let attn_t0p = if attn_profile_on() { Some(std::time::Instant::now()) } else { None };
+            // Parallel prefill attention (pool; split over query rows,
+            // per-(t,head) order identical to serial -> bitwise).
+            let attn_work = t_count.saturating_mul(start_pos + t_count / 2);
+            if attn_par_on() && attn_work >= ATTN_PAR_MIN_WORK
+                && crate::pool::prefill_threads() > 1 {
+                let lo = li * self.kv_cap * kv_dim;
+                let so = li * self.kv_cap * (kv_dim / 32);
+                run_attn_parallel(
+                    q.as_ptr() as usize, q_dim, hd, q_dim,
+                    unsafe { self.kv_k_codes.as_ptr().add(lo) } as usize,
+                    unsafe { self.kv_k_scales.as_ptr().add(so) } as usize,
+                    unsafe { self.kv_v_codes.as_ptr().add(lo) } as usize,
+                    unsafe { self.kv_v_scales.as_ptr().add(so) } as usize,
+                    a.as_mut_ptr() as usize, 0, 0,
+                    self.kv_cap, kv_dim, hd, group,
+                    start_pos, 0, t_count, heads,
+                    self.cfg.layer_window(li).unwrap_or(0) as usize,
+                    scale, 0.0, false)?;
+            } else {
             for t in 0..t_count {
                 let pos = start_pos + t;
                 let start = match self.cfg.layer_window(li) {
@@ -571,8 +650,6 @@ impl<'m> Qwen2<'m> {
                     }
                 }
             }
-            if let Some(t0) = attn_t0p {
-                ATTN_NS.fetch_add(t0.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
             }
             do_matmat(self.m, l.attn_out, &a, t_count, &mut h, &mut self.ws)?;
             for i in 0..t_count * embd { x[i] += h[i]; }
@@ -631,17 +708,7 @@ impl<'m> Qwen2<'m> {
     }
 
     pub fn forward_prompt(&mut self, ids: &[u32], start_pos: usize) -> Res<&[f32]> {
-        let tot_t0 = if attn_profile_on() { Some(std::time::Instant::now()) } else { None };
         self.logits = self.forward_prompt_inner(ids, start_pos, false, 0..self.layers.len(), None, false)?.0;
-        if let Some(t0) = tot_t0 {
-            ATTN_TOTAL_NS.fetch_add(t0.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
-            eprintln!("ATTN_PROFILE prompt T={} start={} attn_share={:.3} (cum attn {:.3}s / total {:.3}s)",
-                ids.len(), start_pos,
-                ATTN_NS.load(std::sync::atomic::Ordering::Relaxed) as f64
-                    / ATTN_TOTAL_NS.load(std::sync::atomic::Ordering::Relaxed).max(1) as f64,
-                ATTN_NS.load(std::sync::atomic::Ordering::Relaxed) as f64 / 1e9,
-                ATTN_TOTAL_NS.load(std::sync::atomic::Ordering::Relaxed) as f64 / 1e9);
-        }
         Ok(&self.logits)
     }
 

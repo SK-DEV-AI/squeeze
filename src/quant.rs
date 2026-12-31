@@ -19,6 +19,9 @@ pub struct Workspace {
     ascales_all: Vec<f32>,
     tile_i8: Vec<i8>,
     tile_scales: Vec<f32>,
+    /// Worker-local attention scores scratch (parallel-heads attention,
+    /// pool AttnHeads jobs): sized to max visible pos+1, reused across jobs.
+    pub attn_scores: Vec<f32>,
     /// Q4_K tile mins (per-32-group mm = dmin*m) and per-token Q8_0 code
     /// block sums for the correction term (tile_mins rows x cols/32;
     /// block_sums tokens x cols/32).
@@ -29,7 +32,7 @@ impl Workspace {
     pub fn new() -> Self {
         Workspace { scratch: [0.0; 256], aq: [0; 8192], ascales: [0.0; 256],
                     deq: Vec::new(), aq_all: Vec::new(), ascales_all: Vec::new(), tile_i8: Vec::new(),
-                    tile_scales: Vec::new(), tile_mins: Vec::new(), block_sums: Vec::new() }
+                    tile_scales: Vec::new(), attn_scores: Vec::new(), tile_mins: Vec::new(), block_sums: Vec::new() }
     }
     fn quantize_activation(&mut self, x: &[f32]) -> Result<(), &'static str> {
         if x.len() > self.aq.len() { return Err("activation too long for workspace"); }

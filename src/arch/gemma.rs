@@ -18,7 +18,8 @@
 use crate::config::{ArchConfig, LayerTensors};
 use crate::gguf::Model;
 use crate::quant;
-use super::qwen2::{do_add_bias, do_matmat, do_matvec, do_rmsnorm, kv_accum, kv_dot, qk_norm_inplace, softmax};
+use super::qwen2::{attn_par_on, do_add_bias, do_matmat, do_matvec, do_rmsnorm, kv_accum, kv_dot,
+                     qk_norm_inplace, run_attn_parallel, softmax, ATTN_PAR_MIN_POS, ATTN_PAR_MIN_WORK};
 
 pub struct Gemma<'m> {
     m: &'m Model,
@@ -223,6 +224,24 @@ impl<'m> Gemma<'m> {
                 Some(w) => (pos + 1).saturating_sub(w as usize),
                 None => 0,
             };
+            // Parallel-heads decode attention (pool; bitwise vs serial).
+            if attn_par_on() && pos >= ATTN_PAR_MIN_POS && heads >= 2
+                && crate::pool::decode_threads() > 1 {
+                let lo = li * self.kv_cap * kv_dim;
+                let so = li * self.kv_cap * (kv_dim / 32);
+                let softcap = self.cfg.attn_logit_softcap.filter(|&sc| sc > 0.0).unwrap_or(0.0) as f32;
+                run_attn_parallel(
+                    self.q.as_ptr() as usize, heads * hd, hd, heads * hd,
+                    unsafe { self.kv_k_codes.as_ptr().add(lo) } as usize,
+                    unsafe { self.kv_k_scales.as_ptr().add(so) } as usize,
+                    unsafe { self.kv_v_codes.as_ptr().add(lo) } as usize,
+                    unsafe { self.kv_v_scales.as_ptr().add(so) } as usize,
+                    self.attn.as_mut_ptr() as usize, 0, 0,
+                    self.kv_cap, kv_dim, hd, group,
+                    pos, 0, 1, heads,
+                    self.cfg.layer_window(li).unwrap_or(0) as usize,
+                    self.attn_scale, softcap, true)?;
+            } else {
             for head in 0..heads {
                 let kvh = head / group;
                 let qb = head * hd;
@@ -245,6 +264,7 @@ impl<'m> Gemma<'m> {
                                          &self.kv_v_scales[srow..srow + kv_dim / 32]);
                     kv_accum(dst, p, vc, vs, kvh * hd, hd);
                 }
+            }
             }
             do_matvec(self.m, l.attn_out, &self.attn, &mut self.tmp, &mut self.ws)?;
             // post-attention norm on the branch output, then residual add
@@ -410,6 +430,25 @@ impl<'m> Gemma<'m> {
                         &mut self.kv_v_codes[off + c * 32..off + (c + 1) * 32]);
                 }
             }
+            // Parallel prefill attention (pool; bitwise vs serial).
+            let attn_work = t_count.saturating_mul(start_pos + t_count / 2);
+            if attn_par_on() && attn_work >= ATTN_PAR_MIN_WORK
+                && crate::pool::prefill_threads() > 1 {
+                let lo = li * self.kv_cap * kv_dim;
+                let so = li * self.kv_cap * (kv_dim / 32);
+                let softcap = self.cfg.attn_logit_softcap.filter(|&sc| sc > 0.0).unwrap_or(0.0) as f32;
+                run_attn_parallel(
+                    q.as_ptr() as usize, q_dim, hd, q_dim,
+                    unsafe { self.kv_k_codes.as_ptr().add(lo) } as usize,
+                    unsafe { self.kv_k_scales.as_ptr().add(so) } as usize,
+                    unsafe { self.kv_v_codes.as_ptr().add(lo) } as usize,
+                    unsafe { self.kv_v_scales.as_ptr().add(so) } as usize,
+                    a.as_mut_ptr() as usize, 0, 0,
+                    self.kv_cap, kv_dim, hd, group,
+                    start_pos, 0, t_count, heads,
+                    self.cfg.layer_window(li).unwrap_or(0) as usize,
+                    self.attn_scale, softcap, false)?;
+            } else {
             for t in 0..t_count {
                 let pos = start_pos + t;
                 let start = match self.cfg.layer_window(li) {
@@ -439,6 +478,7 @@ impl<'m> Gemma<'m> {
                         kv_accum(&mut a[t * q_dim + qb..t * q_dim + qb + hd], p, vc, vs, kvh * hd, hd);
                     }
                 }
+            }
             }
             do_matmat(self.m, l.attn_out, &a, t_count, &mut h, &mut self.ws)?;
             // post-attention norm per token (h -> p), then residual
@@ -571,6 +611,45 @@ mod tests {
             maxdiff = maxdiff.max((got - expect).abs());
         }
         assert!(maxdiff < 2e-6, "gelu_tanh sweep maxdiff {maxdiff}");
+    }
+
+    /// Parallel-heads attention must be BITWISE identical to serial
+    /// (per-head score/softmax/accumulation order unchanged; only the
+    /// scores scratch is worker-local). Decode at pos>=512 (parallel
+    /// crossover) and prefill T>=600, tiny-gemma3 fixture, exact equality.
+    /// Env toggling is race-safe: every other test's output is identical
+    /// with the parallel path on or off by construction.
+    #[test]
+    fn attn_parallel_bitwise_matches_serial_tiny() {
+        let path = "/home/sk/inference-research/test-fixtures/tiny-gemma3.gguf";
+        assert!(std::path::Path::new(path).exists(),
+            "tiny gemma3 fixture missing at {path} — regenerate: python3 /home/sk/inference-research/test-fixtures/mk_gemma3_tiny.py");
+        let ids: Vec<u32> = (0..600u32).map(|i| 1 + (i * 37) % 300).collect();
+        let run_decode = |par: bool| -> Vec<f32> {
+            unsafe { std::env::set_var("SQUEEZE_CPU_ATTN_PAR", if par { "1" } else { "0" }) };
+            let m = crate::gguf::Model::open(std::path::Path::new(path)).unwrap();
+            let cfg = crate::config::ArchConfig::from_model(&m).unwrap();
+            let mut g = Gemma::new(&m, cfg, 700).unwrap();
+            let mut lg = Vec::new();
+            for (pos, &id) in ids.iter().enumerate() {
+                lg = g.forward_token(id, pos).unwrap().to_vec();
+            }
+            lg
+        };
+        let run_prompt = |par: bool| -> Vec<f32> {
+            unsafe { std::env::set_var("SQUEEZE_CPU_ATTN_PAR", if par { "1" } else { "0" }) };
+            let m = crate::gguf::Model::open(std::path::Path::new(path)).unwrap();
+            let cfg = crate::config::ArchConfig::from_model(&m).unwrap();
+            let mut g = Gemma::new(&m, cfg, 700).unwrap();
+            g.forward_prompt(&ids, 0).unwrap().to_vec()
+        };
+        let d0 = run_decode(false);
+        let d1 = run_decode(true);
+        assert_eq!(d0, d1, "parallel decode logits must be bitwise-identical to serial");
+        let p0 = run_prompt(false);
+        let p1 = run_prompt(true);
+        assert_eq!(p0, p1, "parallel prefill logits must be bitwise-identical to serial");
+        unsafe { std::env::remove_var("SQUEEZE_CPU_ATTN_PAR") };
     }
 }
 
