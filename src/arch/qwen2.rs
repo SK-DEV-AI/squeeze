@@ -35,6 +35,16 @@ pub struct Qwen2<'m> {
 
 type Res<T> = Result<T, String>;
 
+// AUDIT-CANDIDATES probe (env-gated, SQUEEZE_ATTN_PROFILE=1): cumulative
+// attention-loop vs total forward time. Prototype only — not for merge
+// unless the O1 adoption bar (attention >=25% @8K) is met.
+pub(crate) static ATTN_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub(crate) static ATTN_TOTAL_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub(crate) fn attn_profile_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("SQUEEZE_ATTN_PROFILE").is_some())
+}
+
 pub(crate) fn do_matvec(m: &Model, ti: usize, x: &[f32], dst: &mut [f32], ws: &mut quant::Workspace) -> Res<()> {
     let t: &TensorInfo = &m.tensors()[ti];
     let cols = t.dims[0] as usize;
@@ -131,9 +141,19 @@ impl<'m> Qwen2<'m> {
     /// One decode step. Returns borrowed logits (valid until next call).
     pub fn forward_token(&mut self, token_id: u32, pos: usize) -> Res<&[f32]> {
         if pos >= self.kv_cap { return Err("kv cache capacity exceeded".into()); }
+        let tot_t0 = if attn_profile_on() { Some(std::time::Instant::now()) } else { None };
         self.embed_pos(token_id, pos)?;
         self.run_layers(0..self.layers.len(), pos)?;
-        self.finish_logits()
+        let r = self.finish_logits();
+        if let Some(t0) = tot_t0 {
+            ATTN_TOTAL_NS.fetch_add(t0.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+            eprintln!("ATTN_PROFILE decode pos={pos} attn_share={:.3} attn_ns={} total_ns={}",
+                ATTN_NS.load(std::sync::atomic::Ordering::Relaxed) as f64
+                    / ATTN_TOTAL_NS.load(std::sync::atomic::Ordering::Relaxed).max(1) as f64,
+                ATTN_NS.load(std::sync::atomic::Ordering::Relaxed),
+                ATTN_TOTAL_NS.load(std::sync::atomic::Ordering::Relaxed));
+        }
+        r
     }
 
     /// Embedding lookup + rope tables for one position (split-decode prefix).
@@ -233,6 +253,62 @@ impl<'m> Qwen2<'m> {
                 Some(w) => (pos + 1).saturating_sub(w as usize),
                 None => 0,
             };
+            let attn_t0 = if attn_profile_on() { Some(std::time::Instant::now()) } else { None };
+            // AUDIT-CANDIDATES O1 prototype (SQUEEZE_CPU_ATTN_PAR=1): parallel
+            // over heads with scoped threads; per-head work (score order,
+            // softmax, accumulation order) is IDENTICAL to the serial loop,
+            // only the scores scratch becomes worker-local -> bitwise output.
+            let attn_par = std::env::var_os("SQUEEZE_CPU_ATTN_PAR").is_some()
+                && pos >= 512 && heads >= 4;
+            if attn_par {
+                let nthreads = crate::pool::decode_threads().min(heads).max(1);
+                let q_ptr = self.q.as_ptr() as usize;
+                let attn_ptr = self.attn.as_mut_ptr() as usize;
+                let kc_ptr = self.kv_k_codes.as_ptr() as usize;
+                let ks_ptr = self.kv_k_scales.as_ptr() as usize;
+                let vc_ptr = self.kv_v_codes.as_ptr() as usize;
+                let vs_ptr = self.kv_v_scales.as_ptr() as usize;
+                let cap = self.kv_cap;
+                let base_row = li * cap;
+                let heads_per = heads.div_ceil(nthreads);
+                std::thread::scope(|scope| {
+                    for chunk_start in (0..heads).step_by(heads_per) {
+                        let chunk_end = (chunk_start + heads_per).min(heads);
+                        scope.spawn(move || {
+                            let q = unsafe { std::slice::from_raw_parts(q_ptr as *const f32, heads * hd) };
+                            let attn = unsafe { std::slice::from_raw_parts_mut(attn_ptr as *mut f32, heads * hd) };
+                            let kc = unsafe { std::slice::from_raw_parts(kc_ptr as *const i8, cap * kv_dim * (li + 1)) };
+                            let ks = unsafe { std::slice::from_raw_parts(ks_ptr as *const u16, cap * (kv_dim / 32) * (li + 1)) };
+                            let vc = unsafe { std::slice::from_raw_parts(vc_ptr as *const i8, cap * kv_dim * (li + 1)) };
+                            let vs = unsafe { std::slice::from_raw_parts(vs_ptr as *const u16, cap * (kv_dim / 32) * (li + 1)) };
+                            let mut scores = vec![0.0f32; pos + 1];
+                            for head in chunk_start..chunk_end {
+                                let kvh = head / group;
+                                let qb = head * hd;
+                                for t in start..=pos {
+                                    let row = (base_row + t) * kv_dim;
+                                    let srow = (base_row + t) * (kv_dim / 32);
+                                    let s = kv_dot(&q[qb..qb + hd], &kc[row..row + kv_dim],
+                                                   &ks[srow..srow + kv_dim / 32], kvh * hd, hd);
+                                    scores[t] = s * scale;
+                                }
+                                softmax(&mut scores[start..=pos]);
+                                attn[qb..qb + hd].fill(0.0);
+                                for t in start..=pos {
+                                    let p = scores[t];
+                                    if p == 0.0 { continue; }
+                                    let row = (base_row + t) * kv_dim;
+                                    let srow = (base_row + t) * (kv_dim / 32);
+                                    let (dst, vcc, vss) = (&mut attn[qb..qb + hd],
+                                                         &vc[row..row + kv_dim],
+                                                         &vs[srow..srow + kv_dim / 32]);
+                                    kv_accum(dst, p, vcc, vss, kvh * hd, hd);
+                                }
+                            }
+                        });
+                    }
+                });
+            } else {
             for head in 0..heads {
                 let kvh = head / group;
                 let qb = head * hd;
@@ -255,6 +331,10 @@ impl<'m> Qwen2<'m> {
                                          &self.kv_v_scales[srow..srow + kv_dim / 32]);
                     kv_accum(dst, p, vc, vs, kvh * hd, hd);
                 }
+            }
+            }
+            if let Some(t0) = attn_t0 {
+                ATTN_NS.fetch_add(t0.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
             }
             do_matvec(self.m, l.attn_out, &self.attn, &mut self.tmp, &mut self.ws)?;
             for i in 0..embd { self.x[i] += self.tmp[i]; }
@@ -425,7 +505,25 @@ impl<'m> Qwen2<'m> {
                         &mut self.kv_v_codes[off + c * 32..off + (c + 1) * 32]);
                 }
             }
+            // AUDIT-CANDIDATES: env-gated KV dump for TurboQuant host-sim.
+            if let Ok(dir) = std::env::var("SQZ_DUMP_KV") {
+                use std::io::Write as _;
+                let dump = |name: &str, data: &[f32]| {
+                    let path = format!("{dir}/{name}.bin");
+                    let mut f = std::fs::OpenOptions::new().create(true).append(true).open(&path).expect("kv dump open");
+                    let _ = f.write_all(unsafe { std::slice::from_raw_parts(data.as_ptr() as *const u8, data.len() * 4) });
+                };
+                dump("q", &q);
+                dump("k", &k);
+                dump("v", &v);
+                if li == 0 {
+                    let _ = std::fs::write(format!("{dir}/meta.txt"),
+                        format!("nl={} T={} q_dim={} kv_dim={} heads={} kv_heads={} hd={}\n",
+                            self.layers.len(), t_count, q_dim, kv_dim, heads, kv_heads, hd));
+                }
+            }
             let scale = (hd as f32).sqrt().recip();
+            let attn_t0p = if attn_profile_on() { Some(std::time::Instant::now()) } else { None };
             for t in 0..t_count {
                 let pos = start_pos + t;
                 let start = match self.cfg.layer_window(li) {
@@ -455,6 +553,9 @@ impl<'m> Qwen2<'m> {
                         kv_accum(&mut a[t * q_dim + qb..t * q_dim + qb + hd], p, vc, vs, kvh * hd, hd);
                     }
                 }
+            }
+            if let Some(t0) = attn_t0p {
+                ATTN_NS.fetch_add(t0.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
             }
             do_matmat(self.m, l.attn_out, &a, t_count, &mut h, &mut self.ws)?;
             for i in 0..t_count * embd { x[i] += h[i]; }
@@ -513,7 +614,17 @@ impl<'m> Qwen2<'m> {
     }
 
     pub fn forward_prompt(&mut self, ids: &[u32], start_pos: usize) -> Res<&[f32]> {
+        let tot_t0 = if attn_profile_on() { Some(std::time::Instant::now()) } else { None };
         self.logits = self.forward_prompt_inner(ids, start_pos, false, 0..self.layers.len(), None, false)?.0;
+        if let Some(t0) = tot_t0 {
+            ATTN_TOTAL_NS.fetch_add(t0.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+            eprintln!("ATTN_PROFILE prompt T={} start={} attn_share={:.3} (cum attn {:.3}s / total {:.3}s)",
+                ids.len(), start_pos,
+                ATTN_NS.load(std::sync::atomic::Ordering::Relaxed) as f64
+                    / ATTN_TOTAL_NS.load(std::sync::atomic::Ordering::Relaxed).max(1) as f64,
+                ATTN_NS.load(std::sync::atomic::Ordering::Relaxed) as f64 / 1e9,
+                ATTN_TOTAL_NS.load(std::sync::atomic::Ordering::Relaxed) as f64 / 1e9);
+        }
         Ok(&self.logits)
     }
 
