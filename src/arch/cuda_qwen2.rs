@@ -84,6 +84,14 @@ impl CudaQwen2 {
         if cfg.arch != "qwen2" && cfg.arch != "qwen3" && cfg.arch != "llama" {
             return Err(format!("cuda qwen2 module: unsupported arch {}", cfg.arch));
         }
+        // F2: CUDA rope kernels rotate the full head_dim; partial-rotary
+        // files are served by the CPU trunk (which implements n_rot)
+        // and rejected loudly here instead of silently mis-rotating.
+        if let Some(dc) = cfg.rope_dim_count {
+            if dc < cfg.head_dim() {
+                return Err(format!("cuda qwen2: rope dimension_count {dc} < head_dim {}: partial rotary not implemented on CUDA trunk (F2 guard); use CPU backend", cfg.head_dim()));
+            }
+        }
         let ctx = CudaContext::new(0).map_err(|e| e.to_string())?;
         let stream = crate::arch::cuda_common::new_stream(&ctx)?;
         let module = crate::arch::cuda_common::load_kernel_module(&ctx)?;

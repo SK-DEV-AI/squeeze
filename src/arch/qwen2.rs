@@ -30,6 +30,8 @@ pub struct Qwen2<'m> {
     attn: Vec<f32>, gate: Vec<f32>, up: Vec<f32>, mid: Vec<f32>,
     norm_w: Vec<f32>, scores: Vec<f32>, rope_cos: Vec<f32>, rope_sin: Vec<f32>,
     rope_cos_swa: Vec<f32>, rope_sin_swa: Vec<f32>,
+    /// Rotated dims per head (`rope.dimension_count`, full hd when absent).
+    n_rot: usize,
     ws: quant::Workspace, logits: Vec<f32>,
 }
 
@@ -86,6 +88,20 @@ impl<'m> Qwen2<'m> {
         if kv_dim % 32 != 0 {
             return Err(format!("qwen2: kv_dim {kv_dim} not a multiple of 32 (Q8 KV scales are per-32-block; audit F3)"));
         }
+        // Partial rotary (F2): rotate only the first n_rot dims (ggml
+        // n_dims semantics: theta_scale = base^(-2/n_rot), pair offset
+        // n_rot/2, remaining dims passthrough). A differing SWA width is
+        // not implemented here — loud error instead of silent full rotary.
+        let hd_all = cfg.head_dim() as usize;
+        let n_rot = cfg.rope_dim_count.map(|v| v as usize).unwrap_or(hd_all);
+        if n_rot == 0 || n_rot % 2 != 0 || n_rot > hd_all {
+            return Err(format!("qwen2: rope dimension_count {n_rot} invalid for head_dim {hd_all}"));
+        }
+        if let Some(swa) = cfg.rope_dim_count_swa {
+            if swa as usize != n_rot {
+                return Err(format!("qwen2: rope dimension_count_swa {swa} != dimension_count {n_rot} (partial SWA rotary width not implemented)"));
+            }
+        }
         // q_dim may differ from embd when key_length is explicit (hd != embd/heads).
         let q_dim = (cfg.head_count * cfg.head_dim()) as usize;
         let nl = cfg.block_count as usize;
@@ -107,6 +123,7 @@ impl<'m> Qwen2<'m> {
             rope_sin: vec![0.0; rope_half],
             rope_cos_swa: vec![0.0; rope_half],
             rope_sin_swa: vec![0.0; rope_half],
+            n_rot,
             ws: quant::Workspace::new(), logits: vec![0.0; vocab],
         })
     }
@@ -114,8 +131,8 @@ impl<'m> Qwen2<'m> {
     pub fn config(&self) -> &ArchConfig { &self.cfg }
     pub fn vocab(&self) -> usize { self.vocab }
 
-    fn rope_rotate(v: &mut [f32], heads: usize, hd: usize, cos: &[f32], sin: &[f32], interleaved: bool) {
-        let half = hd / 2;
+    fn rope_rotate(v: &mut [f32], heads: usize, hd: usize, n_rot: usize, cos: &[f32], sin: &[f32], interleaved: bool) {
+        let half = n_rot / 2;
         for h in 0..heads {
             let base = h * hd;
             for i in 0..half {
@@ -153,11 +170,11 @@ impl<'m> Qwen2<'m> {
         // rope tables (main + SWA variant when a different SWA base is configured)
         let need_swa_rope = self.cfg.rope_freq_base_swa.is_some()
             && (0..self.layers.len()).any(|li| self.cfg.is_swa(li));
-        let (freqs_main, attn_main) = self.cfg.rope_freqs(self.cfg.rope_freq_base, hd);
+        let (freqs_main, attn_main) = self.cfg.rope_freqs(self.cfg.rope_freq_base, self.n_rot);
         let (freqs_swa, attn_swa) = if need_swa_rope {
-            self.cfg.rope_freqs(self.cfg.rope_freq_base_swa.unwrap(), hd)
+            self.cfg.rope_freqs(self.cfg.rope_freq_base_swa.unwrap(), self.n_rot)
         } else { (Vec::new(), 1.0) };
-        for i in 0..hd / 2 {
+        for i in 0..freqs_main.len() {
             let ang = pos as f32 * freqs_main[i];
             self.rope_cos[i] = ang.cos() * attn_main;
             self.rope_sin[i] = ang.sin() * attn_main;
@@ -212,11 +229,11 @@ impl<'m> Qwen2<'m> {
             }
             if !self.cfg.is_no_rope_layer(li) {
                 if need_swa_rope && self.cfg.is_swa(li) {
-                    Self::rope_rotate(&mut self.q, heads, hd, &self.rope_cos_swa, &self.rope_sin_swa, self.cfg.rope_interleaved);
-                    Self::rope_rotate(&mut self.k, kv_heads, hd, &self.rope_cos_swa, &self.rope_sin_swa, self.cfg.rope_interleaved);
+                    Self::rope_rotate(&mut self.q, heads, hd, self.n_rot, &self.rope_cos_swa, &self.rope_sin_swa, self.cfg.rope_interleaved);
+                    Self::rope_rotate(&mut self.k, kv_heads, hd, self.n_rot, &self.rope_cos_swa, &self.rope_sin_swa, self.cfg.rope_interleaved);
                 } else {
-                    Self::rope_rotate(&mut self.q, heads, hd, &self.rope_cos, &self.rope_sin, self.cfg.rope_interleaved);
-                    Self::rope_rotate(&mut self.k, kv_heads, hd, &self.rope_cos, &self.rope_sin, self.cfg.rope_interleaved);
+                    Self::rope_rotate(&mut self.q, heads, hd, self.n_rot, &self.rope_cos, &self.rope_sin, self.cfg.rope_interleaved);
+                    Self::rope_rotate(&mut self.k, kv_heads, hd, self.n_rot, &self.rope_cos, &self.rope_sin, self.cfg.rope_interleaved);
                 }
             }
             let kv_off = (li * self.kv_cap + pos) * kv_dim;
@@ -323,9 +340,9 @@ impl<'m> Qwen2<'m> {
         let mut sin = vec![0.0f32; t_count * half];
         let need_swa_rope = self.cfg.rope_freq_base_swa.is_some()
             && (0..self.layers.len()).any(|li| self.cfg.is_swa(li));
-        let (freqs_main, attn_main) = self.cfg.rope_freqs(self.cfg.rope_freq_base, hd);
+        let (freqs_main, attn_main) = self.cfg.rope_freqs(self.cfg.rope_freq_base, self.n_rot);
         let (freqs_swa, attn_swa) = if need_swa_rope {
-            self.cfg.rope_freqs(self.cfg.rope_freq_base_swa.unwrap(), hd)
+            self.cfg.rope_freqs(self.cfg.rope_freq_base_swa.unwrap(), self.n_rot)
         } else { (Vec::new(), 1.0) };
         let mut cos_swa = vec![0.0f32; t_count * half];
         let mut sin_swa = vec![0.0f32; t_count * half];
@@ -348,7 +365,7 @@ impl<'m> Qwen2<'m> {
         // rope tables for all positions in block
         for idx in 0..t_count {
             let pos = start_pos + idx;
-            for i in 0..half {
+            for i in 0..freqs_main.len() {
                 let ang = pos as f32 * freqs_main[i];
                 cos[idx * half + i] = ang.cos() * attn_main;
                 sin[idx * half + i] = ang.sin() * attn_main;
@@ -403,14 +420,14 @@ impl<'m> Qwen2<'m> {
                 }
                 if !self.cfg.is_no_rope_layer(li) {
                     if need_swa_rope && self.cfg.is_swa(li) {
-                        Self::rope_rotate(&mut q[t * q_dim..(t + 1) * q_dim], heads, hd,
+                        Self::rope_rotate(&mut q[t * q_dim..(t + 1) * q_dim], heads, hd, self.n_rot,
                                           &cos_swa[t * half..(t + 1) * half], &sin_swa[t * half..(t + 1) * half], self.cfg.rope_interleaved);
-                        Self::rope_rotate(&mut k[t * kv_dim..(t + 1) * kv_dim], kv_heads, hd,
+                        Self::rope_rotate(&mut k[t * kv_dim..(t + 1) * kv_dim], kv_heads, hd, self.n_rot,
                                           &cos_swa[t * half..(t + 1) * half], &sin_swa[t * half..(t + 1) * half], self.cfg.rope_interleaved);
                     } else {
-                        Self::rope_rotate(&mut q[t * q_dim..(t + 1) * q_dim], heads, hd,
+                        Self::rope_rotate(&mut q[t * q_dim..(t + 1) * q_dim], heads, hd, self.n_rot,
                                           &cos[t * half..(t + 1) * half], &sin[t * half..(t + 1) * half], self.cfg.rope_interleaved);
-                        Self::rope_rotate(&mut k[t * kv_dim..(t + 1) * kv_dim], kv_heads, hd,
+                        Self::rope_rotate(&mut k[t * kv_dim..(t + 1) * kv_dim], kv_heads, hd, self.n_rot,
                                           &cos[t * half..(t + 1) * half], &sin[t * half..(t + 1) * half], self.cfg.rope_interleaved);
                     }
                 }
@@ -598,10 +615,19 @@ mod tests {
     fn rope_rotation_formula() {
         // hd=4, halves [1,2]|[3,4], cos=0.5 sin=0.866 per pair
         let mut v = [1.0f32, 2.0, 3.0, 4.0];
-        Qwen2::rope_rotate(&mut v, 1, 4, &[0.5, 0.5], &[0.8660254, 0.8660254], false);
+        Qwen2::rope_rotate(&mut v, 1, 4, 4, &[0.5, 0.5], &[0.8660254, 0.8660254], false);
         // Interleaved (llama/smollm3 GGUF layout): pairs (0,1),(2,3)
         let mut vi = [1.0f32, 2.0, 3.0, 4.0];
-        Qwen2::rope_rotate(&mut vi, 1, 4, &[0.5, 0.5], &[0.8660254, 0.8660254], true);
+        Qwen2::rope_rotate(&mut vi, 1, 4, 4, &[0.5, 0.5], &[0.8660254, 0.8660254], true);
+        // Partial rotary (F2): hd=8, n_rot=4 — only pair (0,2) rotates
+        // (NeoX offset n_rot/2=2); dims 4..8 passthrough untouched.
+        let mut vp = [1.0f32, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0];
+        Qwen2::rope_rotate(&mut vp, 1, 8, 4, &[0.5, 0.5], &[0.8660254, 0.8660254], false);
+        assert!((vp[0] - (0.5 - 3.0 * 0.8660254)).abs() < 1e-6);
+        assert!((vp[2] - (1.5 + 0.8660254)).abs() < 1e-6);
+        assert!((vp[1] - (1.0 - 4.0 * 0.8660254)).abs() < 1e-6);
+        assert!((vp[3] - (2.0 + 2.0 * 0.8660254)).abs() < 1e-6);
+        assert_eq!(&vp[4..], &[5.0, 6.0, 7.0, 8.0]);
         assert!((vi[0] - (0.5 - 2.0 * 0.8660254)).abs() < 1e-6);
         assert!((vi[1] - (2.0 * 0.5 + 0.8660254)).abs() < 1e-6);
         assert!((vi[2] - (3.0 * 0.5 - 4.0 * 0.8660254)).abs() < 1e-6);

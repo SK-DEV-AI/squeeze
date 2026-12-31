@@ -1095,6 +1095,10 @@ pub(crate) fn matmat_inner(ty: u32, weight: *const u8, rows: usize, cols: usize,
     // T=2..7 (2048x2048 bench: Q4_K T7 0.97->0.54ms, Q6_K T7 0.90->0.54,
     // q8_0 T7 0.78->0.33; Q5_0/Q4_0 tiled measured WORSE at small T — their
     // scalar unpack is not amortized — so they stay on the direct path).
+    // R2 re-test (2026-12-30, finalpass-perf/R2-REPORT): Q5_0/Q4_0 tile
+    // inclusion measured slower-or-equal at every T=2..7 cell in
+    // interleaved bench pairs (scalar unpack_row_i8 not amortized);
+    // rejection re-confirmed with fresh numbers, direct path kept.
     if t_count >= 8 || (t_count >= 2 && matches!(ty, 12 | 14 | 8)) {
         // Q6_K integer-tile path: unpack rows to i8 + per-16 scales once.
         #[cfg(target_arch = "x86_64")]
@@ -1837,7 +1841,25 @@ mod tests {
             }
             w8.extend_from_slice(&row);
         }
-        for (ty, w, rb) in [(12u32, &w4, 288usize), (14, &w6, 420), (8, &w8, 544)] {
+        // Q5_0 weights (16 blocks/row x 22 B)
+        let mut w5 = Vec::new();
+        for r in 0..rows {
+            let mut row = lcg_bytes(16 * 22, 777 + r as u32 * 17);
+            for blk in 0..16 {
+                row[blk * 22..blk * 22 + 2].copy_from_slice(&f16_bits(0.5).to_le_bytes());
+            }
+            w5.extend_from_slice(&row);
+        }
+        // Q4_0 weights (16 blocks/row x 18 B)
+        let mut w40 = Vec::new();
+        for r in 0..rows {
+            let mut row = lcg_bytes(16 * 18, 888 + r as u32 * 19);
+            for blk in 0..16 {
+                row[blk * 18..blk * 18 + 2].copy_from_slice(&f16_bits(0.5).to_le_bytes());
+            }
+            w40.extend_from_slice(&row);
+        }
+        for (ty, w, rb) in [(12u32, &w4, 288usize), (14, &w6, 420), (8, &w8, 544), (6, &w5, 352), (2, &w40, 288)] {
             for t in [1usize, 2, 3, 4, 7, 8] {
                 // Activations in {-1,0,1}: exactly representable in Q8_0, so
                 // the integer tile path must match scalar dequant to ~1%.
@@ -1850,6 +1872,47 @@ mod tests {
                         let expect = scalar_dot(ty, &w[r * rb..(r + 1) * rb], &x[tt * cols..(tt + 1) * cols]);
                         assert!((y[tt * rows + r] - expect).abs() < 0.02 * expect.abs().max(1.0) + 0.01,
                             "ty{ty} T{t} t{tt} r{r}: {} vs {expect}", y[tt * rows + r]);
+                    }
+                }
+            }
+        }
+    }
+    #[test]
+    fn matmat_smallt_q5q40_bitwise_vs_matvec() {
+        // R2 adoption gate: small-T tile path (ty 6|2) must be bitwise
+        // identical to per-token matvec_scalar (same quantize_activation,
+        // same per-block maddubs accumulation order) on general activations.
+        let cols = 512usize;
+        let rows = 3usize;
+        let mut w5 = Vec::new();
+        for r in 0..rows {
+            let mut row = lcg_bytes(16 * 22, 777 + r as u32 * 17);
+            for blk in 0..16 {
+                row[blk * 22..blk * 22 + 2].copy_from_slice(&f16_bits(0.5).to_le_bytes());
+            }
+            w5.extend_from_slice(&row);
+        }
+        let mut w40 = Vec::new();
+        for r in 0..rows {
+            let mut row = lcg_bytes(16 * 18, 888 + r as u32 * 19);
+            for blk in 0..16 {
+                row[blk * 18..blk * 18 + 2].copy_from_slice(&f16_bits(0.5).to_le_bytes());
+            }
+            w40.extend_from_slice(&row);
+        }
+        for (ty, w) in [(6u32, &w5), (2u32, &w40)] {
+            for t in [2usize, 3, 7] {
+                let x: Vec<f32> = (0..t * cols).map(|i| ((i % 29) as f32) * 0.03 - 0.4).collect();
+                let mut y = vec![0f32; t * rows];
+                let mut ws = Workspace::new();
+                matmat(ty, w, rows, cols, &x, t, &mut y, &mut ws).unwrap();
+                let mut ws2 = Workspace::new();
+                for tt in 0..t {
+                    let mut y1 = vec![0f32; rows];
+                    matvec_scalar(ty, w, rows, cols, &x[tt * cols..(tt + 1) * cols], &mut y1, &mut ws2).unwrap();
+                    for r in 0..rows {
+                        assert_eq!(y[tt * rows + r].to_bits(), y1[r].to_bits(),
+                            "ty{ty} T{t} t{tt} r{r}: matmat {} vs matvec {}", y[tt * rows + r], y1[r]);
                     }
                 }
             }
