@@ -1229,6 +1229,25 @@ extern "C" __global__ void rope_batched_kernel(float* __restrict__ v, int heads,
     base[i + half] = b * c + a * s;
 }
 
+// Interleaved-pairing variant (GGML_ROPE_TYPE_NORMAL); see rope_kernel_il.
+extern "C" __global__ void rope_batched_kernel_il(float* __restrict__ v, int heads, int hd,
+                                                  int pos0, const float* __restrict__ inv_freqs, float attn_factor,
+                                                  int stride, int total_pairs) {
+    int half = hd / 2;
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= total_pairs) return;
+    int token = idx / (heads * half);
+    int rem = idx % (heads * half);
+    int head = rem / half, i = rem % half;
+    int pos = pos0 + token;
+    float ang = (float)pos * inv_freqs[i];
+    float c = cosf(ang) * attn_factor, s = sinf(ang) * attn_factor;
+    float* base = v + (size_t)token * stride + head * hd;
+    float a = base[2 * i], b = base[2 * i + 1];
+    base[2 * i] = a * c - b * s;
+    base[2 * i + 1] = b * c + a * s;
+}
+
 extern "C" __global__ void copy_rows_dequant_kernel(const uint8_t* __restrict__ w, const int* __restrict__ ids,
                                                     float* __restrict__ out, int ty, int row_bytes,
                                                     int t_count, int cols) {
