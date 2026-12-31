@@ -30,7 +30,8 @@ and per-lane reports under `../` (private). Numbers are from this box
 | E-core-only decode | 68% of P-core speed (no free lunch) | not used |
 | Q5_0/Q4_0 small-T CPU matmat extension | measured slower than direct path (re-confirmed 2026-12-30 R2: tile slower-or-equal every T=2..7 cell interleaved) | rejected |
 | Partial rotary (rope_dim < hd) | CPU trunk implements ggml n_dims semantics (formula-tested); CUDA loud-rejects (kernel signature across 38 sites, not contained); converter writes true dimension_count | CPU-closed, CUDA-guarded (audit F2) |
-| TurboQuant KV | upstream fork-only/closed; windowed low-bit KV preferred path | deferred (see kv-window lane) |
+| TurboQuant KV | host-sim vs windowed-K7 on real KV (2026-12-30): symmetric TQ KL 0.17-0.64 (reject); asymmetric beats Q8_0 −28% bytes but loses to our windowed scheme ≥16K + adds ALU | no-go now; triggers: ≥32K-primary use. (Field update: TQ now vLLM-mainline + llama.cpp rotation merged — fork-only note stale) |
+| EAGLE-3 draft (AngelSlim Qwen3-1.7B) | llama.cpp acceptance prose .273/code .197/math .360 (≈0.19-0.36 vs lit. α≈0.7); ≤1.1× ceiling at measured α, break-even α≳0.55 | NO-GO; trigger: α≥0.55 demonstrated on this box |
 | Pool SeqRows job for seq-rows GEMM | quiet-box ABBA pairs: rates tracked host load, no ≥3% pool win; caller reverted to scoped threads (plumbing kept inert) | measured null |
 | Q4_K tile-shape variants (T16/T32/T64) | medians within noise @541 (shipped T32 fastest cleanest round, nothing >5%) | null, shipped default kept |
 | Split decode/prefill thread pools | D12/P12 flat confirmed (decode D12 wins; prefill P12≡P4 means) — phase limits already exist on single pool | null, no change |
