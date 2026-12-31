@@ -26,7 +26,7 @@ and per-lane reports under `../` (private). Numbers are from this box
 | CUDA MTP (token-loop verify) | 0.51–0.54× nospec | default-off |
 | CUDA MTP (batched dp4a verify) | 0.83–0.88× nospec, bitwise vs token-loop | default-off |
 | CUDA MTP (graph-captured drafts) | +0.1% over batched (DRAM-floor bound) | env-only (`SQUEEZE_MTP_GRAPH=1`) |
-| GPU-unlock effect on squeeze prefill | tensor bench 2×, squeeze +1–2% (staging-bound) | unlock left installed; toggle module built |
+| GPU-unlock effect on squeeze prefill | tensor bench 2×, squeeze +1–2% (staging-bound) | unlock left OFF permanently (2026-12-29 ceiling A/B verdict; boot entry removed, toggle module retained) |
 | E-core-only decode | 68% of P-core speed (no free lunch) | not used |
 | Q5_0/Q4_0 small-T CPU matmat extension | measured slower than direct path | rejected |
 | TurboQuant KV | upstream fork-only/closed; windowed low-bit KV preferred path | deferred (see kv-window lane) |
@@ -71,6 +71,11 @@ and per-lane reports under `../` (private). Numbers are from this box
   greedy-identical on the qwen3.5-0.8B real file — STATUS row 17).
   Value-level tests for both are owed (audit3 T3); neither may be cited
   as bitwise.
+- **Windowed low-bit KV (K7 cold tier, default ON 2026-12-30, qwen2 CUDA
+  hd128/64):** cold KV stored 7-bit — values differ from the plain Q8 path
+  by design; adoption measured KL/argmax-held with byte-identical decode
+  parity on tested prompts (STATUS debt bullet; `SQUEEZE_KV_WINDOW=0`
+  escapes). Not bitwise vs plain Q8.
 
 ## Alternative languages evaluated (2026-12-28, full report: ../lang-research/REPORT.md)
 

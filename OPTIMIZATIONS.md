@@ -30,14 +30,16 @@ Legend: ✅ applied+measured · 🟡 partial/env-only · ✗ measured null/rejec
 
 | Optimization | qwen2/3 | gemma2/3 | qwen3.5 GDN | qwen3moe | gemma4 | llama | vision | embed |
 |---|---|---|---|---|---|---|---|---|
-| dp4a GEMV decode | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ via text-tower CUDA (embd hook landed) | ⬜ |
-| BF16 MMA prefill | ✅ | ✅ | ✅ | ✅ grouped experts | ✅ | ✅ | ✅ via text tower | ⬜ |
-| bf16act staging (default-on) | ✅ +34% | ✅ +24% | ✅ +20% | ✗ 1.002× excluded | ✅ +16% | ✅ (via qwen2 module) | ✅ via text tower | ⬜ |
-| FA2 prefill attention | ✅ | ✅ | ✅ (was stale ⬜; 2039 vs 1219 tok/s) | 🟡 implemented, ~1.00× expert-bound | ✅ hd256+512 (FA2-512 built) | ✅ | ✅ via text tower | ⬜ |
-| CUDA graphs decode | ✅ | ✅ | ✅ | ✅ Softmax/Sigmoid default-on | ✅ +1.5% | ✅ | ✅ via text tower | ⬜ |
-| Split-KV decode (≥4096 pos) | ✅ | ✅ measured 52.9 vs 33.0 tok/s @5587 (1.60×), byte-identical | ✅ | ✅ | ✅ +hd512 built | ✅ | ✅ via text tower (gemma cell) | — |
-| Windowed low-bit KV (K6/K7 cold) | ✅ DEFAULT ON (2048/K7; =0 escapes): decode 1.05×, prefill 0.89× @8701 unlocked, VRAM −26.1% @32K realized; graphs off when on | ⬜ (+V-outlier caution) | ⬜ | ⬜ | ⬜ | ⬜ | — | — |
+| dp4a GEMV decode | ✅ | ✅ | ✅ | ✅ | ✅ | 🟡 reachable via CudaQwen2 (rope caveat ↓) | ✅ via text-tower CUDA (embd hook landed) | ⬜ |
+| BF16 MMA prefill | ✅ | ✅ | ✅ | ✅ grouped experts | ✅ | 🟡 reachable via CudaQwen2 (rope caveat ↓) | ✅ via text tower | ⬜ |
+| bf16act staging (default-on) | ✅ +34% | ✅ +24% | ✅ +20% | ✗ 1.002× excluded | ✅ +16% | 🟡 (via qwen2 module; rope caveat ↓) | ✅ via text tower | ⬜ |
+| FA2 prefill attention | ✅ | ✅ | ✅ (was stale ⬜; 2039 vs 1219 tok/s) | 🟡 implemented, ~1.00× expert-bound | ✅ hd256+512 (FA2-512 built) | 🟡 reachable via CudaQwen2 (rope caveat ↓) | ✅ via text tower | ⬜ |
+| CUDA graphs decode | ✅ | ✅ | ✅ | ✅ Softmax/Sigmoid default-on | ✅ +1.5% | 🟡 reachable via CudaQwen2 (rope caveat ↓) | ✅ via text tower | ⬜ |
+| Split-KV decode (≥4096 pos) | ✅ | ✅ measured 52.9 vs 33.0 tok/s @5587 (1.60×), byte-identical | ✅ | ✅ | ✅ +hd512 built | 🟡 reachable via CudaQwen2 (rope caveat ↓) | ✅ via text tower (gemma cell) | — |
+| Windowed low-bit KV (K6/K7 cold) | ✅ DEFAULT ON (2048/K7; =0 escapes): decode 1.05×, prefill 0.89× @8701 unlocked, VRAM −26.1% @32K realized; graphs cover the pre-window segment only (pos < window) | ⬜ (+V-outlier caution) | ⬜ | ⬜ | ⬜ | ⬜ | — | — |
 | SWA clamp (config-driven) | ✅ | ✅ | — | ✅ | ✅ per-layer-type | ✅ | ✅ via text tower | 🟡 code-present, unexercised (use_sliding_window=false) |
+
+**llama CUDA caveat:** the llama column's CUDA cells are reachable through CudaQwen2, but the CUDA rope kernels (`rope_kernel`/`rope_batched_kernel`/`rope_kernel_graph` in `src/arch/kernels/`) use halves pairing only — real llama GGUFs store Q/K interleaved, so CUDA llama output is WRONG on those files until an interleaved kernel mode lands (STATUS debt bullet "CUDA llama-family interleaved rope"). CPU llama is exact (config-driven `rope_interleaved`).
 
 ## Arch-specific (exist only where the architecture has the structure)
 
