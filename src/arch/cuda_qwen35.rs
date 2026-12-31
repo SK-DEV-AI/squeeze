@@ -121,7 +121,7 @@ impl CudaQwen35 {
                      "rmsnorm_batched_kernel", "rmsnorm_batched_bf16_kernel", "silu_mul_bf16_kernel", "q35_sigmoid_mul_bf16_kernel", "f32_to_bf16_kernel", "gemm_mma_bf16x_64x128", "gemm_tiled_kernel", "gemm_mma_kernel", "gemm_mma_128x64", "gemm_mma_64x128", "gemm_mma_128x128", "add_bias_batched_kernel", "qknorm_kernel", "gemv_q4k_int8_kernel",
                      "copy_rows_dequant_kernel",
                      "q35_conv_kernel", "q35_beta_alpha_kernel", "q35_l2norm_kernel", "q35_scan_kernel", "q35_scan2_dk128_kernel", "q35_scan2_dk16_kernel",
-                     "q35_gated_norm_kernel", "q35_qgate_split_kernel", "q35_sigmoid_mul_kernel",
+                     "q35_gated_norm_kernel", "q35_gated_norm_bf16_kernel", "q35_qgate_split_kernel", "q35_sigmoid_mul_kernel",
                      "q35_rope_partial_kernel", "q35_rope_partial_batched_kernel",
                      "copy_dequant_token_graph_kernel", "quantize_q8_kv_graph_kernel",
                      "attn_kernel_q8_graph", "attn_kernel_q8s128_graph", "q35_rope_partial_kernel_graph",
@@ -1379,13 +1379,18 @@ impl CudaQwen35 {
         let mut obuf = alloc(t_count * value_dim)?;
         // Producer-fused bf16 activations (transferred from CudaQwen2):
         // norms/silu/gated-attn write bf16 directly. GDN gated-norm output
-        // (gt.out input) and the final norm stay f32 (convert-inside GEMM /
-        // MTP catch-up reads hbuf rows).
+        // (gt.out input) fuses via q35_gated_norm_bf16_kernel when
+        // SQUEEZE_Q35_GATED_BF16=1; the final norm stays f32 (MTP
+        // catch-up reads hbuf rows).
         let bf16act = bf16act_enabled();
         let alloc16 = |n: usize| alloc_stream.alloc_zeros::<u16>(n).map_err(|e| e.to_string());
         let mut hbf16 = if bf16act { alloc16(t_count * embd)? } else { alloc16(0)? };
         let mut abf16 = if bf16act { alloc16(t_count * q_dim)? } else { alloc16(0)? };
         let mut mbf16 = if bf16act { alloc16(t_count * ff)? } else { alloc16(0)? };
+        // GDN gated-norm bf16 producer fusion (ssm_out input): opt-in via
+        // SQUEEZE_Q35_GATED_BF16=1 while the >=5% adoption bar is judged.
+        let gated_bf16 = bf16act && std::env::var_os("SQUEEZE_Q35_GATED_BF16").map_or(false, |v| v != "0");
+        let mut obf16 = if gated_bf16 { alloc16(t_count * value_dim)? } else { alloc16(0)? };
         // embedding rows
         {
             let ty = self.common.ty_of(self.tok_embd) as i32;
@@ -1626,7 +1631,12 @@ impl CudaQwen35 {
                     let norm_ty = self.common.ty_of(gt.norm) as i32;
                     let grid = (((t_count * hv) as u32) + 3) / 4;
                     let (t_i, hv_i, dv_i, vd_i) = (t_count as i32, hv as i32, self.dv as i32, value_dim as i32);
-                    if fused {
+                    if gated_bf16 {
+                        let zsrc = if fused { &qkvzbuf } else { &zbuf };
+                        crate::launch!(self.common, "q35_gated_norm_bf16_kernel", (grid, 1, 1), 128, 0,
+                                [&mut obf16, &obuf, zsrc, &z_stride, &z_off,
+                                 &self.common.tensors_dev[gt.norm], &norm_ty, &t_i, &hv_i, &dv_i, &vd_i, &eps]);
+                    } else if fused {
                         crate::launch!(self.common, "q35_gated_norm_kernel", (grid, 1, 1), 128, 0,
                                 [&mut obuf, &qkvzbuf, &z_stride, &z_off,
                                  &self.common.tensors_dev[gt.norm], &norm_ty, &t_i, &hv_i, &dv_i, &vd_i, &eps]);
@@ -1635,7 +1645,7 @@ impl CudaQwen35 {
                                 [&mut obuf, &zbuf, &z_stride, &z_off,
                                  &self.common.tensors_dev[gt.norm], &norm_ty, &t_i, &hv_i, &dv_i, &vd_i, &eps]);
                     }
-                    if li == 0 && std::env::var_os("SQUEEZE_DEBUG_LOGITS").is_some() {
+                    if li == 0 && !gated_bf16 && std::env::var_os("SQUEEZE_DEBUG_LOGITS").is_some() {
                         let v = self.common.stream.clone_dtoh(&obuf.slice(0..4)).map_err(|e| e.to_string())?;
                         eprintln!("DBG L0 gated o[0..4]={v:?}");
                         let ba = self.common.stream.clone_dtoh(&betabuf.slice(0..4)).map_err(|e| e.to_string())?;
@@ -1647,7 +1657,11 @@ impl CudaQwen35 {
                         }
                     }
                 }
-                self.common.gemm_batched(gt.out, &obuf, &tmpbuf, embd, value_dim, t_count)?;
+                if gated_bf16 {
+                    self.common.gemm_batched_bf16(gt.out, &obf16, &tmpbuf, embd, value_dim, t_count)?;
+                } else {
+                    self.common.gemm_batched(gt.out, &obuf, &tmpbuf, embd, value_dim, t_count)?;
+                }
                 if li == 0 && std::env::var_os("SQUEEZE_DEBUG_LOGITS").is_some() {
                     let v = self.common.stream.clone_dtoh(&tmpbuf.slice(0..4)).map_err(|e| e.to_string())?;
                     let vo = self.common.stream.clone_dtoh(&obuf.slice(0..value_dim)).map_err(|e| e.to_string())?;
@@ -1817,6 +1831,66 @@ mod tests {
         assert!(maxdiff < 2e-5, "final state maxdiff={maxdiff}");
     }
 
+    /// Bitwise value test: q35_gated_norm_bf16_kernel output must equal
+    /// q35_gated_norm_kernel (f32) followed by f32_to_bf16_kernel,
+    /// element for element (the bf16act producer-fusion contract).
+    #[test]
+    #[ignore = "needs GPU + qwen3.5-0.8B model: run with --ignored"]
+    fn gated_norm_bf16_bitwise_vs_convert() {
+        let path = "/home/sk/inference-research/models/qwen3.5-0.8b-q4_0.gguf";
+        let m = crate::gguf::Model::open(std::path::Path::new(path)).unwrap();
+        let cfg = crate::config::ArchConfig::from_model(&m).unwrap();
+        let gpu = CudaQwen35::new(&m, cfg, 64).unwrap();
+        let (hv, dv) = (gpu.hv, gpu.dv);
+        let value_dim = hv * dv;
+        let t_count = 3i32;
+        let norm_ti = gpu.layers[0].gdn.expect("layer0 is GDN").norm;
+        let norm_ty = gpu.common.ty_of(norm_ti) as i32;
+        let eps = gpu.cfg.norm_rms_eps as f32;
+        let st = gpu.common.stream.clone();
+        let pat = |seed: u32, i: usize| {
+            let mut s = seed.wrapping_add(i as u32 * 2654435761);
+            s ^= s >> 13; s = s.wrapping_mul(2246822519); s ^= s >> 15;
+            (((s >> 8) as f32) / 16777216.0 - 0.5) * 1.7
+        };
+        let n = (t_count as usize) * value_dim;
+        let o_host: Vec<f32> = (0..n).map(|i| pat(11, i)).collect();
+        let z_host: Vec<f32> = (0..n).map(|i| pat(77, i)).collect();
+        let o_dev = st.clone_htod(&o_host).unwrap();
+        let z_dev = st.clone_htod(&z_host).unwrap();
+        let mut o_f32 = st.clone_htod(&o_host).unwrap();
+        let mut ref16 = st.alloc_zeros::<u16>(n).unwrap();
+        let mut got16 = st.alloc_zeros::<u16>(n).unwrap();
+        let (z_stride, z_off) = (value_dim as i32, 0i32);
+        let (hv_i, dv_i, vd_i) = (hv as i32, dv as i32, value_dim as i32);
+        let grid = (((t_count as u32) * (hv as u32)) + 3) / 4;
+        let norm_dev = &gpu.common.tensors_dev[norm_ti];
+        {
+            let f = gpu.common.fns.get("q35_gated_norm_kernel").unwrap();
+            let mut b = st.launch_builder(f);
+            b.arg(&mut o_f32); b.arg(&z_dev); b.arg(&z_stride); b.arg(&z_off);
+            b.arg(norm_dev); b.arg(&norm_ty); b.arg(&t_count); b.arg(&hv_i); b.arg(&dv_i); b.arg(&vd_i); b.arg(&eps);
+            unsafe { b.launch(cudarc::driver::LaunchConfig { grid_dim: (grid, 1, 1), block_dim: (128, 1, 1), shared_mem_bytes: 0 }) }.unwrap();
+        }
+        {
+            let f = gpu.common.fns.get("f32_to_bf16_kernel").unwrap();
+            let n_i = n as i32;
+            let cgrid = ((((n / 4) as u32) + BLOCK - 1) / BLOCK).clamp(1, 2048);
+            let mut b = st.launch_builder(f);
+            b.arg(&o_f32); b.arg(&mut ref16); b.arg(&n_i);
+            unsafe { b.launch(cudarc::driver::LaunchConfig { grid_dim: (cgrid, 1, 1), block_dim: (BLOCK, 1, 1), shared_mem_bytes: 0 }) }.unwrap();
+        }
+        {
+            let f = gpu.common.fns.get("q35_gated_norm_bf16_kernel").unwrap();
+            let mut b = st.launch_builder(f);
+            b.arg(&mut got16); b.arg(&o_dev); b.arg(&z_dev); b.arg(&z_stride); b.arg(&z_off);
+            b.arg(norm_dev); b.arg(&norm_ty); b.arg(&t_count); b.arg(&hv_i); b.arg(&dv_i); b.arg(&vd_i); b.arg(&eps);
+            unsafe { b.launch(cudarc::driver::LaunchConfig { grid_dim: (grid, 1, 1), block_dim: (128, 1, 1), shared_mem_bytes: 0 }) }.unwrap();
+        }
+        let want: Vec<u16> = st.clone_dtoh(&ref16).unwrap();
+        let got: Vec<u16> = st.clone_dtoh(&got16).unwrap();
+        assert_eq!(got, want, "gated-norm bf16 output != norm+convert path");
+    }
     #[test]
     #[ignore = "needs GPU + model file: run with --ignored"]
     fn gpu_matches_cpu_logits() {
