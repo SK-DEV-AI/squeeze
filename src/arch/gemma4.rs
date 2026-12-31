@@ -34,7 +34,8 @@
 use crate::config::{ArchConfig, Gemma4Globals, Gemma4LayerTensors};
 use crate::gguf::Model;
 use crate::quant;
-use super::qwen2::{do_add_bias, do_matmat, do_matvec, do_rmsnorm, kv_accum, kv_dot, qk_norm_inplace, softmax};
+use super::qwen2::{attn_par_on, do_add_bias, do_matmat, do_matvec, do_rmsnorm, kv_accum, kv_dot,
+                     qk_norm_inplace, run_attn_parallel, softmax, ATTN_PAR_MIN_POS, ATTN_PAR_MIN_WORK};
 
 type Res<T> = Result<T, String>;
 
@@ -442,6 +443,21 @@ impl<'m> Gemma4<'m> {
             };
             let slot = &self.slots[slot_idx];
             debug_assert_eq!(slot.kv_dim, kv_dim);
+            // Parallel-heads decode attention (pool; bitwise vs serial).
+            if attn_par_on() && pos >= ATTN_PAR_MIN_POS && heads >= 2
+                && crate::pool::decode_threads() > 1 {
+                run_attn_parallel(
+                    self.q.as_ptr() as usize, q_dim, hd, q_dim,
+                    slot.codes_k.as_ptr() as usize,
+                    slot.scales_k.as_ptr() as usize,
+                    slot.codes_v.as_ptr() as usize,
+                    slot.scales_v.as_ptr() as usize,
+                    self.attn.as_mut_ptr() as usize, 0, 0,
+                    self.kv_cap, kv_dim, hd, group,
+                    pos, 0, 1, heads,
+                    cfg.layer_window(li).unwrap_or(0) as usize,
+                    1.0, 0.0, true)?;
+            } else {
             for head in 0..heads {
                 let kvh = head / group;
                 let qb = head * hd;
@@ -464,6 +480,7 @@ impl<'m> Gemma4<'m> {
                                          &slot.scales_v[srow..srow + kv_dim / 32]);
                     kv_accum(dst, p, vc, vs, kvh * hd, hd);
                 }
+            }
             }
             let _ = src_layer;
             do_matvec(self.m, l.attn_out, &self.attn[..q_dim], &mut self.tmp, &mut self.ws)?;
@@ -740,6 +757,22 @@ impl<'m> Gemma4<'m> {
             {
                 let slot = &self.slots[slot_idx];
                 debug_assert_eq!(slot.kv_dim, kv_dim);
+                // Parallel prefill attention (pool; bitwise vs serial).
+                let attn_work = t_count.saturating_mul(start_pos + t_count / 2);
+                if attn_par_on() && attn_work >= ATTN_PAR_MIN_WORK
+                    && crate::pool::prefill_threads() > 1 {
+                    run_attn_parallel(
+                        q.as_ptr() as usize, q_dim, hd, q_dim,
+                        slot.codes_k.as_ptr() as usize,
+                        slot.scales_k.as_ptr() as usize,
+                        slot.codes_v.as_ptr() as usize,
+                        slot.scales_v.as_ptr() as usize,
+                        a.as_mut_ptr() as usize, 0, 0,
+                        self.kv_cap, kv_dim, hd, group,
+                        start_pos, 0, t_count, heads,
+                        cfg.layer_window(li).unwrap_or(0) as usize,
+                        1.0, 0.0, false)?;
+                } else {
                 for t in 0..t_count {
                     let pos = start_pos + t;
                     let start = match cfg.layer_window(li) {
@@ -769,6 +802,7 @@ impl<'m> Gemma4<'m> {
                             kv_accum(dst, pp, vc, vs, kvh * hd, hd);
                         }
                     }
+                }
                 }
             }
             do_matmat_or_rows(self.m, l.attn_out, a, t_count, &mut h, &mut self.ws)?;
