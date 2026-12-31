@@ -309,12 +309,19 @@ extern "C" __global__ void f32_axpy_kernel(const float* __restrict__ src, float*
 extern "C" __global__ void gelu_mul_bf16_kernel(const float* __restrict__ g, const float* __restrict__ u,
                                                 uint16_t* __restrict__ out, int n) {
     uint32_t* o2 = (uint32_t*)out;
-    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n / 2; i += gridDim.x * blockDim.x) {
+    // Odd-n tail (audit F5): bound (n+1)/2 with a guarded second element;
+    // even n takes the identical path as before.
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < (n + 1) / 2; i += gridDim.x * blockDim.x) {
         int j = 2 * i;
-        float g0 = g[j], g1 = g[j + 1];
+        float g0 = g[j];
         float v0 = (0.5f * g0 * (1.0f + tanhf(0.79788456f * g0 * (1.0f + 0.044715f * g0 * g0)))) * u[j];
-        float v1 = (0.5f * g1 * (1.0f + tanhf(0.79788456f * g1 * (1.0f + 0.044715f * g1 * g1)))) * u[j + 1];
-        o2[i] = pack_bf16_pair(v0, v1);
+        if (j + 1 < n) {
+            float g1 = g[j + 1];
+            float v1 = (0.5f * g1 * (1.0f + tanhf(0.79788456f * g1 * (1.0f + 0.044715f * g1 * g1)))) * u[j + 1];
+            o2[i] = pack_bf16_pair(v0, v1);
+        } else {
+            out[j] = f32_to_bf16_bits(v0);
+        }
     }
 }
 
@@ -323,11 +330,16 @@ extern "C" __global__ void gelu_mul_bf16_kernel(const float* __restrict__ g, con
 extern "C" __global__ void q35_sigmoid_mul_bf16_kernel(const float* __restrict__ x, const float* __restrict__ gate,
                                                        uint16_t* __restrict__ out, int n) {
     uint32_t* o2 = (uint32_t*)out;
-    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n / 2; i += gridDim.x * blockDim.x) {
+    // Odd-n tail (audit F5): see gelu_mul_bf16_kernel.
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < (n + 1) / 2; i += gridDim.x * blockDim.x) {
         int j = 2 * i;
         float v0 = x[j] * (1.0f / (1.0f + expf(-gate[j])));
-        float v1 = x[j + 1] * (1.0f / (1.0f + expf(-gate[j + 1])));
-        o2[i] = pack_bf16_pair(v0, v1);
+        if (j + 1 < n) {
+            float v1 = x[j + 1] * (1.0f / (1.0f + expf(-gate[j + 1])));
+            o2[i] = pack_bf16_pair(v0, v1);
+        } else {
+            out[j] = f32_to_bf16_bits(v0);
+        }
     }
 }
 
