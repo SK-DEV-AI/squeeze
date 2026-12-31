@@ -362,6 +362,9 @@ struct ArchParams {
     rms_eps: f64,
     rope: RopeCfg,
     rope_theta: f64,
+    /// True rotated width from HF `partial_rotary_factor` (F2): head_dim *
+    /// factor rounded; None when the config carries no factor (full rotary).
+    rope_dim_count: Option<u64>,
     sliding_window: Option<u64>,
     sliding_pattern: Option<Vec<i32>>,
     vocab_size: Option<u64>,
@@ -558,6 +561,8 @@ fn parse_config(cfg: &Json) -> Result<ArchParams> {
         rms_eps,
         rope,
         rope_theta,
+        rope_dim_count: eff_f64(&["partial_rotary_factor"])
+            .and_then(|f| if f > 0.0 && f <= 1.0 { Some((head_dim as f64 * f).round() as u64) } else { None }),
         sliding_window,
         sliding_pattern,
         vocab_size: eff_u64(&["vocab_size"]),
@@ -1907,7 +1912,9 @@ pub fn convert(hf_dir: &Path, out_path: &Path) -> Result<Report> {
         (get("attention.head_count_kv"), Meta::U32(params.head_count_kv as u32)),
         (get("attention.layer_norm_rms_epsilon"), Meta::F32(params.rms_eps as f32)),
         (get("rope.freq_base"), Meta::F32(params.rope_theta as f32)),
-        (get("rope.dimension_count"), Meta::U32(hd as u32)),
+        // F2: preserve the true rotated width (HF partial_rotary_factor);
+        // absent factor keeps the historical full-width write.
+        (get("rope.dimension_count"), Meta::U32(params.rope_dim_count.unwrap_or(hd) as u32)),
     ];
     if let Some(w) = params.sliding_window {
         meta.push((get("attention.sliding_window"), Meta::U32(w as u32)));

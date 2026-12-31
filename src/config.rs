@@ -249,8 +249,10 @@ pub fn resolve_layer_kinds(
     match arch {
         "qwen2" | "qwen3" | "qwen3moe" => (0..n).map(|i| if i >= 28 { LayerKind::Sliding } else { LayerKind::Full }).collect(),
         // HF Gemma3Config default: sliding iff (i+1) % 6 != 0 (5 local : 1 global);
-        // llama.cpp load_swa_pattern(ml, 6) agrees.
-        "gemma3" => (0..n).map(|i| if (i + 1) % 6 != 0 { LayerKind::Sliding } else { LayerKind::Full }).collect(),
+        // llama.cpp load_swa_pattern(ml, 6) agrees. Gemma4TextConfig has the
+        // same 5:1 default (audit3 L3 / F3 leftover) — arm it identically
+        // instead of falling through to all-Full on absent/malformed patterns.
+        "gemma3" | "gemma4" => (0..n).map(|i| if (i + 1) % 6 != 0 { LayerKind::Sliding } else { LayerKind::Full }).collect(),
         // HF Gemma2Config default: sliding iff (i+1) % 2 == 1 (even layers local);
         // llama.cpp load_swa_pattern(ml, 2) agrees.
         "gemma2" => (0..n).map(|i| if i % 2 == 0 { LayerKind::Sliding } else { LayerKind::Full }).collect(),
@@ -958,7 +960,7 @@ impl ArchConfig {
              get("full_attention_interval"), None)
         };
         let head_count = req("attention.head_count")?;
-        Ok(ArchConfig {
+        let cfg = ArchConfig {
             arch: arch.clone(),
             context_length,
             embedding_length: req("embedding_length")?,
@@ -1010,7 +1012,27 @@ impl ArchConfig {
             rope_freq_divisors,
             no_rope_layer_step,
             rope_interleaved: matches!(arch.as_str(), "llama" | "smollm3"),
-        })
+        };
+        // F2 partial-rotary coverage: qwen2/qwen3/llama/smollm3 (CPU trunk),
+        // phi3 and qwen35 consume rope_dim_count; every other arch applies
+        // full rotary today — reject partial files loudly instead of
+        // silently rotating the wrong width. (CUDA qwen2 trunk guards at
+        // its constructor; gemma4 SWA width likewise unhandled.)
+        if let Some(dc) = cfg.rope_dim_count {
+            let hd = cfg.head_dim();
+            if dc < hd && !matches!(arch.as_str(), "qwen2" | "qwen3" | "llama" | "smollm3" | "phi3" | "qwen35") {
+                return Err(format!("{arch}: rope dimension_count {dc} < head_dim {hd}: partial rotary not supported by this arch module (F2 guard)"));
+            }
+        }
+        if arch == "gemma4" {
+            if let Some(sdc) = cfg.rope_dim_count_swa {
+                let hd_swa = cfg.head_dim_swa.unwrap_or(cfg.head_dim());
+                if sdc < hd_swa {
+                    return Err(format!("gemma4: rope dimension_count_swa {sdc} < head_dim_swa {hd_swa}: partial SWA rotary not supported (F2 guard)"));
+                }
+            }
+        }
+        Ok(cfg)
     }
     /// Is layer `li` a NoPE layer (RoPE skipped entirely)?
     pub fn is_no_rope_layer(&self, li: usize) -> bool {
