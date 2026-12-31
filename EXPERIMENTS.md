@@ -28,7 +28,8 @@ and per-lane reports under `../` (private). Numbers are from this box
 | CUDA MTP (graph-captured drafts) | +0.1% over batched (DRAM-floor bound) | env-only (`SQUEEZE_MTP_GRAPH=1`) |
 | GPU-unlock effect on squeeze prefill | tensor bench 2×, squeeze +1–2% (staging-bound) | unlock left OFF permanently (2026-12-29 ceiling A/B verdict; boot entry removed, toggle module retained) |
 | E-core-only decode | 68% of P-core speed (no free lunch) | not used |
-| Q5_0/Q4_0 small-T CPU matmat extension | measured slower than direct path | rejected |
+| Q5_0/Q4_0 small-T CPU matmat extension | measured slower than direct path (re-confirmed 2026-12-30 R2: tile slower-or-equal every T=2..7 cell interleaved) | rejected |
+| Partial rotary (rope_dim < hd) | CPU trunk implements ggml n_dims semantics (formula-tested); CUDA loud-rejects (kernel signature across 38 sites, not contained); converter writes true dimension_count | CPU-closed, CUDA-guarded (audit F2) |
 | TurboQuant KV | upstream fork-only/closed; windowed low-bit KV preferred path | deferred (see kv-window lane) |
 | Pool SeqRows job for seq-rows GEMM | quiet-box ABBA pairs: rates tracked host load, no ≥3% pool win; caller reverted to scoped threads (plumbing kept inert) | measured null |
 | Q4_K tile-shape variants (T16/T32/T64) | medians within noise @541 (shipped T32 fastest cleanest round, nothing >5%) | null, shipped default kept |
