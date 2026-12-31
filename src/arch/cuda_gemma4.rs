@@ -100,12 +100,19 @@ impl CudaGemma4 {
         let has_hd512 = (0..nl).any(|li| cfg.head_dim_for(li) == 512);
         let ff_max = (0..nl).map(|li| cfg.ff_for(li) as usize).max().unwrap_or(0);
         let hd_swa = (0..nl).find(|&li| cfg.is_swa(li)).map(|li| cfg.head_dim_for(li) as usize).unwrap_or(0);
-        let (freqs_swa_dev, attn_swa) = match cfg.rope_freq_base_swa {
-            Some(base_swa) if hd_swa > 0 => {
-                let (fs, a) = cfg.rope_freqs(base_swa, hd_swa);
-                (Some(stream.clone_htod(&fs[..]).map_err(|e| e.to_string())?), a)
-            }
-            _ => (None, 1.0),
+        // Effective SWA base mirrors CPU gemma4 (`swa_rope_base`) and the
+        // llama.cpp hparams default (`rope_freq_base_train_swa = 10000.0f`,
+        // llama-hparams.h:173): metadata rope.freq_base_swa overrides when
+        // present. Building freqs whenever SWA layers exist keeps the
+        // invariant behind the SWA unwrap() launch sites below (audit F3:
+        // previously a missing key left None and the first SWA layer
+        // aborted the process under panic=abort).
+        let (freqs_swa_dev, attn_swa) = if hd_swa > 0 {
+            let base_swa = cfg.rope_freq_base_swa.unwrap_or(10_000.0);
+            let (fs, a) = cfg.rope_freqs(base_swa, hd_swa);
+            (Some(stream.clone_htod(&fs[..]).map_err(|e| e.to_string())?), a)
+        } else {
+            (None, 1.0)
         };
         let full_inv: Vec<f32> = (0..rope_dim_full / 2)
             .map(|i| cfg.rope_freq_base.powf(-((2 * i) as f64) / rope_dim_full as f64) as f32)
@@ -827,7 +834,10 @@ impl CudaGemma4 {
             {
                 let ni = (t_count * ff) as i32;
                 if bf16act {
-                    let grid = ((((t_count * ff) / 2) as u32) + BLOCK - 1) / BLOCK;
+                    // Audit F5: pair-kernel grid covers (n+1)/2 pairs so the
+                    // odd tail element (if any) has a thread; production
+                    // ff is even so n is even and this matches the old grid.
+                    let grid = ((((t_count * ff) + 1) / 2) as u32 + BLOCK - 1) / BLOCK;
                     crate::launch!(self.common, "gelu_mul_bf16_kernel", (grid, 1, 1), BLOCK, 0,
                             [&gbuf, &ubuf, &mut mbf16, &ni]);
                 } else {
@@ -962,6 +972,50 @@ mod tests {
             lc[ac as usize], lg[ac as usize]);
         assert_eq!(ac, ag, "prompt argmax cpu {ac} gpu {ag}");
         assert!(maxdiff < 0.25, "prompt maxdiff {maxdiff} (measured 0.072)");
+    }
+
+    /// Audit F3: with `{arch}.rope.freq_base_swa` absent, CPU gemma4 falls
+    /// back to base 10000 (llama hparams default) while CUDA previously
+    /// left freqs_swa_dev=None and panicked at the first SWA layer.
+    /// Force None on both configs (the fixture carries the key) and
+    /// require CPU≡CUDA on token loop (decode unwraps) and prompt
+    /// (batched unwraps).
+    #[test]
+    #[ignore = "needs GPU: run with --ignored"]
+    fn gpu_matches_cpu_no_swa_base_key() {
+        let path = "/home/sk/inference-research/test-fixtures/tiny-gemma4.gguf";
+        assert!(std::path::Path::new(path).exists(),
+            "tiny gemma4 fixture missing at {path} — regenerate: python3 /home/sk/inference-research/test-fixtures/mk_gemma4_tiny.py");
+        let m = crate::gguf::Model::open(std::path::Path::new(path)).unwrap();
+        let mut cfg = crate::config::ArchConfig::from_model(&m).unwrap();
+        cfg.rope_freq_base_swa = None;
+        let cfg2 = cfg.clone();
+        let mut cpu = crate::arch::gemma4::Gemma4::new(&m, cfg, 64).unwrap();
+        let mut gpu = CudaGemma4::new(&m, cfg2, 64).unwrap();
+        for (pos, tok) in [1u32, 266, 315].iter().enumerate() {
+            let lc = cpu.forward_token(*tok, pos).unwrap().to_vec();
+            let lg = gpu.forward_token(*tok, pos).unwrap();
+            let ac = crate::sample::argmax(&lc);
+            let ag = crate::sample::argmax(&lg);
+            let md = lc.iter().zip(&lg).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+            eprintln!("F3 pos{pos} tok{tok} cpu_top={ac} gpu_top={ag} maxdiff={md}");
+            assert_eq!(ac, ag, "F3 pos {pos} cpu {ac} gpu {ag}");
+            assert!(md < 0.25, "F3 pos {pos} maxdiff {md} (tiny-fixture measured class)");
+        }
+        let mut cfg3 = crate::config::ArchConfig::from_model(&m).unwrap();
+        cfg3.rope_freq_base_swa = None;
+        let cfg4 = cfg3.clone();
+        let mut cpu2 = crate::arch::gemma4::Gemma4::new(&m, cfg3, 64).unwrap();
+        let mut gpu2 = CudaGemma4::new(&m, cfg4, 64).unwrap();
+        let ids = [1u32, 266, 315, 268, 277];
+        let lc = cpu2.forward_prompt(&ids, 0).unwrap().to_vec();
+        let lg = gpu2.forward_prompt_cuda(&ids, 0).unwrap();
+        let ac = crate::sample::argmax(&lc);
+        let ag = crate::sample::argmax(&lg);
+        let maxdiff = lc.iter().zip(&lg).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        eprintln!("F3 prompt cpu_top={ac} gpu_top={ag} maxdiff={maxdiff}");
+        assert_eq!(ac, ag, "F3 prompt argmax cpu {ac} gpu {ag}");
+        assert!(maxdiff < 0.25, "F3 prompt maxdiff {maxdiff}");
     }
 
 }
