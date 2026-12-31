@@ -681,5 +681,27 @@ mod tests {
             eprintln!("f32_to_bf16 n={n} grid={grid} tail={:#06x}", got[n - 1]);
             check("f32_to_bf16", &got, &x);
         }
+        // rmsnorm_batched_bf16 (F5-adjacent sweep extension): odd row
+        // width n=7, one block (production grid is per-row), f32 weights.
+        {
+            let n = 7usize;
+            let x: Vec<f32> = (0..n).map(|i| ((i % 13) as f32 - 6.0) * 0.43).collect();
+            let w = vec![1.0f32; n];
+            let ms: f32 = x.iter().map(|v| v * v).sum::<f32>() / n as f32;
+            let inv = (ms + 1e-6).sqrt().recip();
+            let expect: Vec<f32> = x.iter().map(|v| v * inv).collect();
+            let xs = stream.clone_htod(&x[..]).unwrap();
+            let ws = stream.clone_htod(&w[..]).unwrap();
+            let out = stream.clone_htod(&vec![0xFFFFu16; n][..]).unwrap();
+            let (w_ty, ni, stride): (i32, i32, i32) = (0, n as i32, n as i32);
+            let eps: f32 = 1e-6;
+            let f = module.load_function("rmsnorm_batched_bf16_kernel").unwrap();
+            let mut b = stream.launch_builder(&f);
+            b.arg(&xs); b.arg(&ws); b.arg(&w_ty); b.arg(&out); b.arg(&ni); b.arg(&eps); b.arg(&stride);
+            unsafe { b.launch(LaunchConfig { grid_dim: (1, 1, 1), block_dim: (BLOCK, 1, 1), shared_mem_bytes: 0 }) }.unwrap();
+            let got: Vec<u16> = stream.clone_dtoh(&out).unwrap();
+            eprintln!("rmsnorm_batched_bf16 n={n} tail={:#06x}", got[n - 1]);
+            check("rmsnorm_batched_bf16", &got, &expect);
+        }
     }
 }
