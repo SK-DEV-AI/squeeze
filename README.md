@@ -22,10 +22,13 @@
 > What it is: my research engine for squeezing every bit out of this one laptop —
 > CPU (AVX2/VNNI quantized kernels, phase-aware thread pools) and CUDA SM86
 > (dp4a GEMV, BF16 tensor-core MMA prefill, fused bf16 activation staging,
-> FlashAttention-style prefill, split-KV long-context decode, CUDA graphs),
+> FlashAttention-style prefill, split-KV long-context decode, windowed
+> low-bit KV (default-on), CUDA graphs),
 > GGUF-first with a HuggingFace safetensors converter, multi-model OpenAI
-> server. Supported today: Qwen2/Qwen3, Llama, Gemma2/Gemma3, Gemma4
-> (text-only), Qwen3.5 hybrid GDN, Qwen3-MoE (CPU+CUDA); Gemma3-4B vision
+> server. Supported today: Qwen2/Qwen3, Llama + SmolLM3 + Phi-4-mini (CPU
+> for the latter two; CUDA llama rope caveat — see `STATUS.md`),
+> Gemma2/Gemma3, Gemma4 (text + vision tower), Qwen3.5 hybrid GDN,
+> Qwen3-MoE (CPU+CUDA); Gemma3-4B vision
 > (CPU encode + CUDA embedding hook); Qwen3 embedding/reranker (CPU
 > `/v1/embeddings` + `/v1/rerank`). See `STATUS.md` for the technique audit,
 > measured numbers, and the debt ledger; `CODEMAP.md` for the architecture.
@@ -111,7 +114,7 @@ Bug caught by parity testing: matvec chunk byte-offset must scale by
 | AVX2/VNNI kernels for q6_k/q4_k | DONE (milestone 6): dequant-FMA AVX2 paths, verified vs scalar reference on patterned blocks; 23 tok/s decode |
 | Tokenizer borrowed-slice vocab | DONE (milestone 5): RSS 42.3 MB → 23.5 MB; perfect-hash vocab is a future micro-squeeze |
 | Scoped-thread spawns per matvec; persistent pool + P-core affinity (cpu0,2,4,6) | DONE (milestone 8): condvar pool, workers verified pinned to 0/2/4/6 live; decode 23→~40 tok/s. Default 4 workers beats 6/8/12 on this box (measured) |
-| Prefill is token-by-token matvec; batched GEMM prefill | With AVX2 (chunked prefill reuses kernels) |
+| Prefill is token-by-token matvec; batched GEMM prefill | DONE (milestones 7+10): batched tiled GEMM prefill |
 | KV cache f32; int8 KV (TurboQuant/q8_0 KV) | DONE: Q8_0 KV CPU (M13) + GPU (M20). TurboQuant KV remains (fork-only upstream) |
 | Chat template (jinja subset), sampling (temp/top-p), streaming server | DONE (M11 + repeat penalty M21) |
 | q5_K + IQ-family dequant (unsupported types error loudly) | PARTIAL: IQ4_NL/IQ4_XS (M13), Q5_K (M21), Q2_K/Q3_K (CPU+CUDA dequant cases, audit3-verified). Still missing IQ1/IQ2/IQ3 families |
@@ -465,15 +468,30 @@ on 1.7B/gemma-2/qwen35-0.8b/MoE; coherent mid-generation divergences on
 families, cold-cache TTFT measured (0.80 s cold vs 0.33–0.44 s warm),
 E-core/RAPL micro-prototypes, env-knob inventory (all keep-with-reason,
 zero removals), docs factual refresh. Evidence:
-`../test-fixtures/polish-sweep/`. Base checklist now has only the
-user-side suspend/resume item open (see STATUS.md).
+`../test-fixtures/polish-sweep/`. Base checklist since closed (user-side
+suspend/resume item moot since the 2026-12-29 unlock-off verdict; see
+STATUS.md).
+
+## Milestones 42-44 — windowed-KV default-on, Gemma4 vision, cheap families (2026-12-28→30)
+
+Windowed low-bit KV (K7 cold + 2048 Q8 ring) flipped DEFAULT ON for qwen2
+CUDA (decode 1.05×, prefill 0.89× @8701 unlocked, VRAM −26.1% @32K;
+`SQUEEZE_KV_WINDOW=0` escapes; graphs cover the pre-window segment).
+Gemma4 vision tower landed (dyn-res bicubic, ClippableLinear projector,
+CPU encode + CUDA embd hook; audio tower deferred). Cheap families:
+llama CPU interleaved-rope fix (real Llama-3.2-1B exact 64/64 vs
+llama.cpp), SmolLM3 CPU (qwen2 fork + NoPE), Phi-4-mini CPU (new phi3
+module, longrope; exact 64/64 at both factor sets) — CUDA arms for
+llama/smollm3/phi3 deferred loud (STATUS.md debt). Final-pass server
+(stop sequences, presence/frequency penalties, loud-400 validation) and
+audit3 fix waves F1/F2/F3 also landed in this window.
 
 ## Next milestones (audit2 sequencing + user requirements U1-U4)
 
 1. DeepSeek MLA post-16 GiB (first candidate family once base is signed off).
 2. MTP stays default-off (DRAM-bound on both backends; revisit only on
    a falling bytes/token floor).
-3. GPU-unlock keep-vs-rollback decision after prefill-staging work;
-   suspend/resume re-unlock test (user action).
+3. GPU-unlock: LEFT OFF permanently (2026-12-29 ceiling A/B verdict);
+   suspend/resume re-unlock test moot unless re-enabled.
 4. Multimodal after Decoder v2; q4_0 KV flag ≥32K contexts;
    U4 experts-in-RAM after the 16 GiB dual-channel upgrade.

@@ -144,7 +144,7 @@ banner is first-person experimental/single-machine — keep it.
 
 ```sh
 cd /home/sk/inference-research/engine
-cargo test --release                                  # 106 pass + 2 integration; 12 ignored (GPU parity incl. kv-window KL tests + benches). Fixtures persisted under ../test-fixtures/ with loud asserts (silent-skip era fixed 2026-12-27; see STATUS debt ledger)
+cargo test --release                                  # 124 pass + 2 integration; 17 ignored (GPU parity incl. kv-window KL tests + benches). Fixtures persisted under ../test-fixtures/ with loud asserts (silent-skip era fixed 2026-12-27; see STATUS debt ledger)
 cargo test --release gpu_matches_cpu_logits -- --ignored --nocapture   # GPU parity (needs GPU+models)
 cargo build --release                                 # target-cpu=native via .cargo/config.toml
 ./target/release/squeeze inspect <model.gguf>         # arch/tensors/tokenizer, parse ms
@@ -159,20 +159,22 @@ SQUEEZE_MMA_BF16ACT=0 | SQUEEZE_MMA_SWIZZLE=8|16 | SQUEEZE_MMA_PERSIST | SQUEEZE
 SQUEEZE_GDN_VEC=0..4 (default 3 bit-exact) | SQUEEZE_MOE_GRAPHS=0(off)|1(force) | SQUEEZE_MOE_DEVROUTER=1 | SQUEEZE_MOE_PARITY=1
 SQUEEZE_MTP_PROFILE=1 | SQUEEZE_MTP_GRAPH=1 | SQUEEZE_MTP_N=k | SQUEEZE_NO_DP4A_VERIFY=1 | SQUEEZE_Q35_SCAN2 / SQUEEZE_NO_Q35_SCAN2
 SQUEEZE_REPACK=expanded | SQUEEZE_HUGEPAGE=1 (opt-in, measured null) | SQUEEZE_NO_GROUPED_MOE=1 | SQUEEZE_MAX_MODELS=k
-SQUEEZE_KV_WINDOW=N (1=2048, min 512; windowed low-bit KV, qwen2 CUDA hd128/64 decode only, default off) | SQUEEZE_KV_KBITS=7 (K7 cold tier; 6 default)
+SQUEEZE_KV_WINDOW=N (1=2048, min 512; windowed low-bit KV, qwen2 CUDA hd128/64, DEFAULT ON 2048/K7 since 2026-12-30, =0 escapes; graphs cover pre-window segment only) | SQUEEZE_KV_KBITS=7 (K7 cold tier default; 6 via =6)
 SQUEEZE_EMBED_F32=1 (exact f32 embed token loop) | SQUEEZE_EMBED_F32KV=1 (f32 KV with F32) | SQUEEZE_EMBED_Q8KV=1 (v1 Q8-KV embed) | SQUEEZE_EMBED_INT8ACT=1 | SQUEEZE_EMBED_TOKENLOOP=1 | SQUEEZE_EMBED_NO_EOS=1
 SQUEEZE_MMPROJ=<path> (--image fallback) | SQUEEZE_NO_HUGEPAGE=1 (escape) | SQUEEZE_NO_NFKC=1 (SPM identity normalize) | SQUEEZE_PERSIST_BLOCKS=k
 debug/test-only: SQUEEZE_REPACK_DEBUG=1 | SQUEEZE_VISION_PROFILE=1 | SQUEEZE_VISION_DUMP[_STAGES|_LAYERS]=<dir> | SQUEEZE_VISION_GELU_TABLE=1 (table GELU; default exact formula) | SQUEEZE_KVWIN_SKIP_CPU=1 (kv-window KL test)
 ```
 
-Models on disk (`../models/`, 13 GGUFs): qwen2.5-0.5b-instruct-q4_k_m (469 MB),
+Models on disk (`../models/`, 20 GGUFs): qwen2.5-0.5b-instruct-q4_k_m (469 MB) + q8_0,
 qwen3-1.7b-q4_k_m (1.1 GB), gemma-3-1b-it-q4_k_m (769 MB, ggml-org),
 gemma-3-4b-it-Q4_K_M + mmproj-f16, gemma-2-2b-it-q4_k_m (bartowski),
-gemma-4-E2B-it-Q4_0 (2.84 GB), gemma-4-E4B-it-Q4_0 (4.59 GB),
+gemma-4-E2B-it-Q4_0 (2.84 GB) + mmproj-gemma-4-E2B-it-Q8_0, gemma-4-E4B-it-Q4_0 (4.59 GB),
 qwen3.5-0.8b-q4_0 (537 MB, ggml-org), qwen3.5-2b-mtp-q4_k_m (1.3 GB),
 qwen3moe-4x0.6b-q4_k_m (877 MB, Franken-MoE),
+Llama-3.2-1B-Instruct-Q4_K_M (+ unsloth duplicate), Llama-3.2-3B-Instruct-Q4_K_M,
+SmolLM3-Q4_K_M, Phi-4-mini-instruct-Q4_K_M,
 Qwen3-Embedding-0.6B-Q8_0, Qwen3-Reranker-0.6B-Q8_0.
-llama.cpp reference: `../vendor-ref/llama.cpp/build/bin/{llama-cli,llama-bench}`
+llama.cpp reference: `../vendor-ref/llama.cpp/build/bin/{llama-cli,llama-server,llama-bench}`
 (CPU-only build). Python oracle venv (persistent): `../tokvenv/bin/python`
 (tokenizers + gguf + jinja2 + sentencepiece + protobuf, via uv);
 HF tokenizer json: `../qwen-tokenizer.json`.
@@ -185,7 +187,7 @@ HF tokenizer json: `../qwen-tokenizer.json`.
 | `main.rs` | CLI dispatch (arch via `arch::make_decoder`); CPU `run` + CUDA `run_generate_cuda` | `real_main`, `run_generate`, `inspect`, `dequant` (dumps full row), `config`, `tokenize` |
 | `gguf.rs` | mmap GGUF v2/v3 parser | `Model::open`, `type_block(ty)->(elems,bytes,name)`, `get_str/get_u64/get_bool`, `string_array`, `i32_array`, `tensor_bytes` |
 | `quant.rs` | CPU dequant + matvec/matmat + Workspace | `dequant_row`, `matvec` (parallel via pool), `matvec_scalar`, `matmat`, `matmat_inner`, `Workspace{scratch,aq,ascales,deq,aq_all,ascales_all,tile_i8,tile_scales}`, `f16_to_f32`, `f32_to_f16_bits`, `quantize_q8_0_block`, `unpack_row_i8`, `unpack_q6k_row` |
-| `arch/qwen2.rs` | CPU dense forward (qwen2/qwen3/llama) | `Qwen2::new`, `forward_token`, `forward_prompt` (last logits), `forward_prompt_inner(all)`, `forward_prompt_all`, `rmsnorm_into`, `qk_norm_inplace`, `softmax` |
+| `arch/qwen2.rs` | CPU dense forward (qwen2/qwen3/llama + smollm3 fork: interleaved rope + NoPE skip) | `Qwen2::new`, `forward_token`, `forward_prompt` (last logits), `forward_prompt_inner(all)`, `forward_prompt_all`, `rmsnorm_into`, `qk_norm_inplace`, `softmax` |
 | `arch/qwen3moe.rs` | CPU MoE forward (qwen3moe: router + on-demand mmap experts, shared expert, dense-layer fallback) | `Qwen3Moe::new`, `forward_token`, `forward_prompt[_all]`, shared `moe_route` |
 | `arch/cuda_qwen2.rs` | CUDA dense forward (embeds `CudaCommon`) | `CudaQwen2::new`, `forward_token` (graphs + split-KV), `forward_prompt_cuda[_all]`, `HybridQwen2` (U4 split) |
 | `arch/cuda_gemma.rs` | CUDA gemma2/gemma3 forward (embeds `CudaCommon`) | `CudaGemma::new`, `forward_token` (graphs), `forward_prompt_cuda[_all]`, softcap paths |
@@ -193,14 +195,16 @@ HF tokenizer json: `../qwen-tokenizer.json`.
 | `arch/cuda_qwen3moe.rs` | CUDA qwen3moe forward (embeds `CudaCommon`) | `CudaQwen3Moe::new`, `forward_token` (device router + graphs default-on + split-KV), grouped-by-expert prefill (`moe_grouped_ffn`) |
 | `arch/gemma4.rs` | CPU gemma4 forward (text-only; per-layer-type hd, shared-KV, PLE, batched prefill bitwise vs token loop) | `Gemma4::new`, `forward_token`, `forward_prompt[_all]` |
 | `arch/cuda_gemma4.rs` | CUDA gemma4 forward (embeds `CudaCommon`; hd512 FA2-512/split-512 + graph bypass) | `CudaGemma4::new`, `forward_token`, `forward_prompt_cuda[_all]` |
+| `arch/phi3.rs` | CPU Phi-3/Phi-4-mini forward (fused qkv/gate-up, partial rope, longrope short/long factors) | `Phi3::new`, `forward_token`, `forward_prompt[_all]` |
+| `arch/gemma4vision.rs` | Gemma4 vision tower CPU (dyn-res bicubic preprocessing, ClippableLinear projector; text tower may be CUDA via embd-override hook) | `Gemma4VisionTower::new`, `encode_image`, `expand_gemma4_spans` |
 | `arch/embed.rs` | CPU embeddings/reranker trunk (pooling from GGUF; f32-KV batched default) | `Embedder`, `embed`, `rerank` paths in server/CLI |
 | `arch/multimodal.rs` | Gemma3-4B vision tower CPU (+ CUDA embd override hook in cuda_gemma) | `VisionTower::encode_image`, `Decoder::forward_prompt_embd` seam |
-| `arch/cuda_kernels.cu` | SM86 kernels (self-contained, no std headers; sections: dequant/GEMV, attention direct+staged+split+FA2, int8 GEMVs, tiled+MMA GEMMs incl. bf16x/repack/swizzle variants, graph variants, q35 GDN, MoE grouped/router, gemma4 appends, windowed-KV) | `gemv_kernel` (scalar dequant), `gemv_int8_kernel` (dp4a q8/q5/q4), `gemv_q6k_int8_kernel` + `gemv_q4k_int8_kernel` (word-trick unpack), `quantize_q8[_batched]_kernel`, `rmsnorm[_batched]_kernel`, `rope[_batched]_kernel`, `attn[_batched]_kernel_q8` (online softmax, direct) + `attn_kernel_q8s128` (shared-staged, decode only), `attn_fa2_*` + `attn_split_*` (+combine), `silu_mul_kernel`, `copy_dequant_kernel`, `copy_rows_dequant_kernel`, `qknorm_kernel`, `gemm_tiled_kernel` (scalar FMA fallback), `gemm_mma_impl<BM,BN,WM,WN>` + wrappers (bf16 `mma.sync` m16n8k16), `q35_*` GDN, `moe_*` router/grouped, `kv_demote_*`/`attn_split_lo*` windowed-KV |
+| `arch/kernels/*.cu` (+ generated `arch/cuda_kernels.cu`) | SM86 kernels, split sections amalgamated by `build.rs` into the generated (gitignored) `arch/cuda_kernels.cu` — edit sections, never the amalgamation. Sections: `common.cuh` (dequant_elem), `dequant-gemv.cu`, `gemm.cu`, `attn.cu`, `window.cu`, `gdn.cu`, `moe.cu`, `gemma4.cu`, `graph.cu`, `gemv-smallt.cu` | `gemv_kernel` (scalar dequant), `gemv_int8_kernel` (dp4a q8/q5/q4), `gemv_q6k_int8_kernel` + `gemv_q4k_int8_kernel` (word-trick unpack), `quantize_q8[_batched]_kernel`, `rmsnorm[_batched]_kernel`, `rope[_batched]_kernel`, `attn[_batched]_kernel_q8` (online softmax, direct) + `attn_kernel_q8s128` (shared-staged, decode only), `attn_fa2_*` + `attn_split_*` (+combine), `silu_mul_kernel`, `copy_dequant_kernel`, `copy_rows_dequant_kernel`, `qknorm_kernel`, `gemm_tiled_kernel` (scalar FMA fallback), `gemm_mma_impl<BM,BN,WM,WN>` + wrappers (bf16 `mma.sync` m16n8k16), `q35_*` GDN, `moe_*` router/grouped, `kv_demote_*`/`attn_split_lo*` windowed-KV |
 | `arch/mod.rs` | arch registry + `Decoder` trait + `Backend`/`make_decoder` factory (single dispatch point for CLI+server) | adding an arch = CPU module + CUDA module + Decoder impl in server.rs + ONE match arm here (see ARCH-REFACTOR-REPORT.md checklist) |
-| `arch/cuda_common.rs` | shared CUDA host layer: stream/module/fns/tensors upload, GraphHandle + `try_capture_graph`, gemv/gemm_batched(+bf16)/bias/rmsnorm/qknorm launchers, ONE bf16act gate | `CudaCommon::new(...)`, `launch!` macro; adopted by all four CUDA arch modules |
-| `config.rs` | ArchConfig from `{arch}.*` metadata | `ArchConfig::from_model`, `head_dim()`, `is_swa/layer_window/rope_base_for`, `resolve_swa_pattern` (GGUF pattern > HF qwen2/3 default i>=28) |
-| `tokenizer.rs` | BPE (gpt2/qwen2/llama3 pre-types) + SPM (`llama` GGUF) | `Tokenizer::from_model` (borrowed slices into mmap), `encode`/`encode_spm`/`spm_bpe`, `decode`/`decode_spm`/`decode_seq`, `pretokenize`, `qwen2_pretokenize`, `llama3_pretokenize` |
-| `sample.rs` | Sampler (greedy/temp/top-k/top-p/repeat-penalty, xorshift RNG) | `Sampler::new(temp,top_k,top_p,seed,repeat_penalty)`, `sample`, `sample_penalized`, `argmax` |
+| `arch/cuda_common.rs` | shared CUDA host layer: stream/module/fns/tensors upload, GraphHandle + `capture_graph` helper (per-arch `try_capture_graph` wrappers remain), gemv/gemm_batched(+bf16)/bias/rmsnorm/qknorm launchers, ONE bf16act gate | `CudaCommon::new(...)`, `launch!` macro; adopted by all five CUDA arch modules |
+| `config.rs` | ArchConfig from `{arch}.*` metadata | `ArchConfig::from_model`, `head_dim()`, `is_swa/layer_window/rope_base_for`, `resolve_swa_pattern` (GGUF pattern > HF qwen2/3 default i>=28), `RopeScaling` (linear/yarn/llama3/longrope-tensors), `rope_freq_divisors`, `rope_interleaved`, `is_no_rope_layer` |
+| `tokenizer.rs` | BPE (gpt2/qwen2/llama3/gpt4o pre-types; `smaug-bpe`→llama3; qwen35 aliased to qwen2) + SPM (`llama` GGUF) | `Tokenizer::from_model` (borrowed slices into mmap), `encode`/`encode_spm`/`spm_bpe`, `decode`/`decode_spm`/`decode_seq`, `pretokenize`, `qwen2_pretokenize`, `llama3_pretokenize`, `gpt4o_pretokenize` |
+| `sample.rs` | Sampler (greedy/temp/top-k/top-p/repeat-penalty + presence/frequency, xorshift RNG) | `Sampler::new(temp,top_k,top_p,seed,repeat_penalty)`, `set_penalties(presence,frequency)`, `sample`, `sample_penalized`, `argmax` |
 | `json.rs` | minimal JSON parse/stringify/escape | `parse`, `stringify`, `escape` |
 | `chat.rs` | mini-Jinja chat-template renderer | `render`, `build_context`, `Message`, `Val`, `Env::set_attr_path` (namespace semantics) |
 | `safetensors.rs` | HF safetensors dir → GGUF converter (`squeeze convert`) | `convert_dir`, SPM `.model` protobuf extraction (pieces/scores/types) |
@@ -308,8 +312,10 @@ HF tokenizer json: `../qwen-tokenizer.json`.
     positions ≥ LCP. Rule for any new watermark/state in a CUDA module:
     reset it when `forward_prompt` starts at `start_pos < watermark`
     (demote is idempotent, so re-demotion from fresh Q8 rows is safe).
-    Fix owed by the kv lane; until then `SQUEEZE_KV_WINDOW` is
-    single-session-only on a shared server instance.
+    Resolution (2026-12-30): the ring-KV guard in `CudaQwen2` errors loudly
+    on position rewind under ring KV (cuda_qwen2.rs ring guard) instead of
+    silently reading stale cold KV — `SQUEEZE_KV_WINDOW=0` escapes. Keep
+    the reset rule for any new per-session watermark state.
 18. **New tensor types land in three places together** (audit3 M1):
     `gguf::type_support` + `quant::dequant_row` (CPU) + `dequant_elem`
     cases (CUDA), in the same change. `validate_cuda_tensor_types`
