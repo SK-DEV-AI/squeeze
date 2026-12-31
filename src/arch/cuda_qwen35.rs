@@ -1489,7 +1489,7 @@ impl CudaQwen35 {
                     // sigmoid in f32, bf16 store: identical to classic
                     // sigmoid_mul followed by the convert-inside GEMM.
                     let n = (t_count * q_dim) as i32;
-                    let grid = ((((t_count * q_dim) / 2) as u32) + BLOCK - 1) / BLOCK;
+                    let grid = ((((t_count * q_dim + 1) / 2) as u32) + BLOCK - 1) / BLOCK;
                     crate::launch!(self.common, "q35_sigmoid_mul_bf16_kernel", (grid, 1, 1), BLOCK, 0,
                             [&abuf, &gatebuf, &mut abf16, &n]);
                     self.common.gemm_batched_bf16(f.attn_out, &abf16, &tmpbuf, embd, q_dim, t_count)?;
@@ -1683,7 +1683,7 @@ impl CudaQwen35 {
             {
                 let ni = (t_count * ff) as i32;
                 if bf16act {
-                    let grid = ((((t_count * ff) / 2) as u32) + BLOCK - 1) / BLOCK;
+                    let grid = ((((t_count * ff + 1) / 2) as u32) + BLOCK - 1) / BLOCK;
                     crate::launch!(self.common, "silu_mul_bf16_kernel", (grid, 1, 1), BLOCK, 0,
                             [&gbuf, &ubuf, &mut mbf16, &ni]);
                 } else {

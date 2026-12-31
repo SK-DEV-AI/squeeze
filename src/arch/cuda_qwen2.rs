@@ -1032,7 +1032,7 @@ impl CudaQwen2 {
                 {
                     let ni = (ct * ff) as i32;
                     if bf16act {
-                        let grid = ((((ct * ff) / 2) as u32) + BLOCK - 1) / BLOCK;
+                        let grid = ((((ct * ff + 1) / 2) as u32) + BLOCK - 1) / BLOCK;
                         crate::launch!(self.common, "silu_mul_bf16_kernel", (grid, 1, 1), BLOCK, 0,
                                 [&gbuf, &ubuf, &mut mbf16, &ni]);
                     } else {
@@ -1283,7 +1283,7 @@ impl CudaQwen2 {
             {
                 let ni = (t_count * ff) as i32;
                 if bf16act {
-                    let grid = ((((t_count * ff) / 2) as u32) + BLOCK - 1) / BLOCK;
+                    let grid = ((((t_count * ff + 1) / 2) as u32) + BLOCK - 1) / BLOCK;
                     crate::launch!(self.common, "silu_mul_bf16_kernel", (grid, 1, 1), BLOCK, 0,
                             [&gbuf, &ubuf, &mut mbf16, &ni]);
                 } else {
