@@ -118,7 +118,7 @@ pub fn make_decoder<'m>(
     // Unknown archs are a loud error in both arms — no silent dense
     // fallback (a new family must add its arm here deliberately).
     let unsupported = |arch: &str| -> String {
-        format!("unsupported arch '{arch}' (supported: qwen2, qwen3, llama, smollm3 [CPU], phi3 [CPU], gemma2, gemma3, gemma4, qwen35, qwen3moe)")
+        format!("unsupported arch '{arch}' (supported: qwen2, qwen3, llama, smollm3, phi3 [CPU], gemma2, gemma3, gemma4, qwen35, qwen3moe)")
     };
     Ok(match backend {
         Backend::Cpu => match cfg.arch.as_str() {
@@ -143,7 +143,7 @@ pub fn make_decoder<'m>(
                     let k = hybrid_split.unwrap();
                     Box::new(cuda_qwen2::HybridQwen2::new(m, cfg, kv_cap, k)?)
                 }
-                "qwen2" | "qwen3" | "llama" => Box::new(cuda_qwen2::CudaQwen2::new(m, cfg, kv_cap)?),
+                "qwen2" | "qwen3" | "llama" | "smollm3" => Box::new(cuda_qwen2::CudaQwen2::new(m, cfg, kv_cap)?),
                 other => return Err(unsupported(other)),
             }
         }

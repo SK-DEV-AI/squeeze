@@ -34,6 +34,7 @@ and per-lane reports under `../` (private). Numbers are from this box
 | Q4_K tile-shape variants (T16/T32/T64) | medians within noise @541 (shipped T32 fastest cleanest round, nothing >5%) | null, shipped default kept |
 | Split decode/prefill thread pools | D12/P12 flat confirmed (decode D12 wins; prefill P12≡P4 means) — phase limits already exist on single pool | null, no change |
 | Vision packed-layout GEMM | profile: GEMM 55.8%/attn 41.7% of encode; same-arithmetic cap ~+11% < 20% bar; 8-token blocking −2%, 64-row tiles regressed | measured null, reverted (nothing shipped) |
+| Vision attention QK/PV optimizations (QB128, K-block-outer reorder) | both bitwise, interleaved nulls (+2.1%/+1.3% medians); four independent bottleneck interventions moved nothing — kernels at AVX2 instruction-mix ceiling | irreducible under unchanged arithmetic; trigger = sanctioned numerics lane (Q8-tile VNNI / f16 flash) |
 | ASPM `performance` policy | −0.3% decode / +0.1% prefill on GA107 graphs path | null (RDNA4 +10.8% is Vulkan-doorbell-specific) |
 
 ## Default-off / opt-in features (implemented, measured, off by decision)
