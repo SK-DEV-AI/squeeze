@@ -307,15 +307,18 @@ impl<'m> Embedder<'m> {
         }
     }
 
-    fn rope_rotate_local(v: &mut [f32], heads: usize, hd: usize, cos: &[f32], sin: &[f32]) {
+    fn rope_rotate_local(v: &mut [f32], heads: usize, hd: usize, cos: &[f32], sin: &[f32], interleaved: bool) {
         let half = hd / 2;
         for h in 0..heads {
             let base = h * hd;
             for i in 0..half {
-                let (a, b) = (v[base + i], v[base + i + half]);
+                // GGML_ROPE_TYPE_NORMAL (llama/smollm3): adjacent pairs;
+                // NEOX: split halves. Mirrors trunk Qwen2::rope_rotate.
+                let (ia, ib) = if interleaved { (base + 2 * i, base + 2 * i + 1) } else { (base + i, base + i + half) };
+                let (a, b) = (v[ia], v[ib]);
                 let (c, s) = (cos[i], sin[i]);
-                v[base + i] = a * c - b * s;
-                v[base + i + half] = b * c + a * s;
+                v[ia] = a * c - b * s;
+                v[ib] = b * c + a * s;
             }
         }
     }
@@ -420,12 +423,14 @@ impl<'m> Embedder<'m> {
                         crate::arch::qwen2::qk_norm_inplace(&mut k[hh * hd..(hh + 1) * hd], &w, eps);
                     }
                 }
-                if need_swa_rope && self.cfg.is_swa(li) {
-                    Self::rope_rotate_local(&mut q, heads, hd, &cos_s, &sin_s);
-                    Self::rope_rotate_local(&mut k, kv_heads, hd, &cos_s, &sin_s);
-                } else {
-                    Self::rope_rotate_local(&mut q, heads, hd, &cos, &sin);
-                    Self::rope_rotate_local(&mut k, kv_heads, hd, &cos, &sin);
+                if !self.cfg.is_no_rope_layer(li) {
+                    if need_swa_rope && self.cfg.is_swa(li) {
+                        Self::rope_rotate_local(&mut q, heads, hd, &cos_s, &sin_s, self.cfg.rope_interleaved);
+                        Self::rope_rotate_local(&mut k, kv_heads, hd, &cos_s, &sin_s, self.cfg.rope_interleaved);
+                    } else {
+                        Self::rope_rotate_local(&mut q, heads, hd, &cos, &sin, self.cfg.rope_interleaved);
+                        Self::rope_rotate_local(&mut k, kv_heads, hd, &cos, &sin, self.cfg.rope_interleaved);
+                    }
                 }
                 let kv_off = (li * self.kv_cap + pos) * kv_dim;
                 let kv_soff = (li * self.kv_cap + pos) * (kv_dim / 32);
@@ -627,16 +632,18 @@ impl<'m> Embedder<'m> {
                         crate::arch::qwen2::qk_norm_inplace(&mut k[t * kv_dim + hh * hd..t * kv_dim + (hh + 1) * hd], w, eps);
                     }
                 }
-                if need_swa_rope && self.cfg.is_swa(li) {
-                    Self::rope_rotate_local(&mut q[t * q_dim..(t + 1) * q_dim], heads, hd,
-                                      &cos_swa[t * half..(t + 1) * half], &sin_swa[t * half..(t + 1) * half]);
-                    Self::rope_rotate_local(&mut k[t * kv_dim..(t + 1) * kv_dim], kv_heads, hd,
-                                      &cos_swa[t * half..(t + 1) * half], &sin_swa[t * half..(t + 1) * half]);
-                } else {
-                    Self::rope_rotate_local(&mut q[t * q_dim..(t + 1) * q_dim], heads, hd,
-                                      &cos[t * half..(t + 1) * half], &sin[t * half..(t + 1) * half]);
-                    Self::rope_rotate_local(&mut k[t * kv_dim..(t + 1) * kv_dim], kv_heads, hd,
-                                      &cos[t * half..(t + 1) * half], &sin[t * half..(t + 1) * half]);
+                if !self.cfg.is_no_rope_layer(li) {
+                    if need_swa_rope && self.cfg.is_swa(li) {
+                        Self::rope_rotate_local(&mut q[t * q_dim..(t + 1) * q_dim], heads, hd,
+                                          &cos_swa[t * half..(t + 1) * half], &sin_swa[t * half..(t + 1) * half], self.cfg.rope_interleaved);
+                        Self::rope_rotate_local(&mut k[t * kv_dim..(t + 1) * kv_dim], kv_heads, hd,
+                                          &cos_swa[t * half..(t + 1) * half], &sin_swa[t * half..(t + 1) * half], self.cfg.rope_interleaved);
+                    } else {
+                        Self::rope_rotate_local(&mut q[t * q_dim..(t + 1) * q_dim], heads, hd,
+                                          &cos[t * half..(t + 1) * half], &sin[t * half..(t + 1) * half], self.cfg.rope_interleaved);
+                        Self::rope_rotate_local(&mut k[t * kv_dim..(t + 1) * kv_dim], kv_heads, hd,
+                                          &cos[t * half..(t + 1) * half], &sin[t * half..(t + 1) * half], self.cfg.rope_interleaved);
+                    }
                 }
                 let off = (li * t_count + t) * kv_dim;
                 kv_k[off..off + kv_dim].copy_from_slice(&k[t * kv_dim..(t + 1) * kv_dim]);
@@ -851,6 +858,42 @@ mod tests {
         assert!(pool_hidden(&rows, 3, 2, Pooling::Rank).is_err());
         assert!(pool_hidden(&rows, 3, 2, Pooling::None).is_err());
         assert!(pool_hidden(&rows, 2, 2, Pooling::Last).is_err());
+    }
+
+    #[test]
+    fn rope_rotate_local_pairing_modes() {
+        // F4: embedder rope must honor cfg.rope_interleaved (llama-family
+        // embedding checkpoints store adjacent pairs; halves otherwise).
+        let hd = 8usize;
+        let heads = 2usize;
+        let cos: Vec<f32> = (0..hd / 2).map(|i| (0.3 * i as f32).cos()).collect();
+        let sin: Vec<f32> = (0..hd / 2).map(|i| (0.3 * i as f32).sin()).collect();
+        let orig: Vec<f32> = (0..heads * hd).map(|i| i as f32 * 0.7 - 3.0).collect();
+        // Interleaved reference: pairs (2i, 2i+1) per head.
+        let mut expect_il = orig.clone();
+        for h in 0..heads {
+            for i in 0..hd / 2 {
+                let (a, b) = (orig[h * hd + 2 * i], orig[h * hd + 2 * i + 1]);
+                expect_il[h * hd + 2 * i] = a * cos[i] - b * sin[i];
+                expect_il[h * hd + 2 * i + 1] = b * cos[i] + a * sin[i];
+            }
+        }
+        let mut got = orig.clone();
+        Embedder::rope_rotate_local(&mut got, heads, hd, &cos, &sin, true);
+        assert_eq!(got, expect_il, "interleaved pairing mismatch");
+        // Halves reference: pairs (i, i+half) per head.
+        let mut expect_h = orig.clone();
+        for h in 0..heads {
+            for i in 0..hd / 2 {
+                let (a, b) = (orig[h * hd + i], orig[h * hd + i + hd / 2]);
+                expect_h[h * hd + i] = a * cos[i] - b * sin[i];
+                expect_h[h * hd + i + hd / 2] = b * cos[i] + a * sin[i];
+            }
+        }
+        let mut got = orig.clone();
+        Embedder::rope_rotate_local(&mut got, heads, hd, &cos, &sin, false);
+        assert_eq!(got, expect_h, "halves pairing mismatch");
+        assert_ne!(expect_il, expect_h, "modes must actually differ");
     }
 
     #[test]

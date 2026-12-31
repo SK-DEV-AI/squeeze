@@ -34,6 +34,23 @@ extern "C" __global__ void rope_kernel_graph(float* __restrict__ v, int heads, i
     base[i + half] = b * c + a * s;
 }
 
+// Interleaved-pairing variant (GGML_ROPE_TYPE_NORMAL); see rope_kernel_il.
+extern "C" __global__ void rope_kernel_graph_il(float* __restrict__ v, int heads, int hd,
+                                                const int* __restrict__ pos_ptr,
+                                                const float* __restrict__ inv_freqs, float attn_factor) {
+    int pos = *pos_ptr;
+    int half = hd / 2;
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= heads * half) return;
+    int head = idx / half, i = idx % half;
+    float ang = (float)pos * inv_freqs[i];
+    float c = cosf(ang) * attn_factor, s = sinf(ang) * attn_factor;
+    float* base = v + head * hd;
+    float a = base[2 * i], b = base[2 * i + 1];
+    base[2 * i] = a * c - b * s;
+    base[2 * i + 1] = b * c + a * s;
+}
+
 // KV store for one token: destination row computed device-side from *pos_ptr;
 // codes_off/scales_off are the (capture-constant) per-layer base offsets.
 extern "C" __global__ void quantize_q8_kv_graph_kernel(const float* __restrict__ x, int8_t* __restrict__ codes,

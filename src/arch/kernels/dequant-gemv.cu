@@ -87,6 +87,21 @@ extern "C" __global__ void rope_kernel(float* __restrict__ v, int heads, int hd,
     base[i] = a * c - b * s;
     base[i + half] = b * c + a * s;
 }
+// Interleaved-pairing variant (GGML_ROPE_TYPE_NORMAL, llama/smollm3):
+// pairs are adjacent (2i, 2i+1) instead of halves (i, i+half).
+extern "C" __global__ void rope_kernel_il(float* __restrict__ v, int heads, int hd, int pos,
+                                          const float* __restrict__ inv_freqs, float attn_factor) {
+    int half = hd / 2;
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= heads * half) return;
+    int head = idx / half, i = idx % half;
+    float ang = (float)pos * inv_freqs[i];
+    float c = cosf(ang) * attn_factor, s = sinf(ang) * attn_factor;
+    float* base = v + head * hd;
+    float a = base[2 * i], b = base[2 * i + 1];
+    base[2 * i] = a * c - b * s;
+    base[2 * i + 1] = b * c + a * s;
+}
 // Quantise activations to Q8_0: one warp per 32-block.
 extern "C" __global__ void quantize_q8_kernel(const float* __restrict__ x, int8_t* __restrict__ codes,
                                               float* __restrict__ scales, int cols) {
