@@ -144,7 +144,7 @@ banner is first-person experimental/single-machine — keep it.
 
 ```sh
 cd /home/sk/inference-research/engine
-cargo test --release                                  # 124 pass + 2 integration; 17 ignored (GPU parity incl. kv-window KL tests + benches). Fixtures persisted under ../test-fixtures/ with loud asserts (silent-skip era fixed 2026-12-27; see STATUS debt ledger)
+cargo test --release                                  # 127 pass + 2 integration; 21 ignored (GPU parity incl. kv-window KL tests + benches). Fixtures persisted under ../test-fixtures/ with loud asserts (silent-skip era fixed 2026-12-27; see STATUS debt ledger)
 cargo test --release gpu_matches_cpu_logits -- --ignored --nocapture   # GPU parity (needs GPU+models)
 cargo build --release                                 # target-cpu=native via .cargo/config.toml
 ./target/release/squeeze inspect <model.gguf>         # arch/tensors/tokenizer, parse ms

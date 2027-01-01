@@ -251,18 +251,9 @@ impl<'m> Gemma4<'m> {
                 out_scale[li] = v[0];
             }
         }
-        let rope_dim_full = match globals.rope_freqs {
-            Some(ti) => {
-                let t = &m.tensors()[ti];
-                let n = t.dims[0] as usize;
-                let mut ff = vec![0f32; n];
-                quant::dequant_row(t.ty, m.tensor_bytes(t), &mut ff).map_err(|e| format!("rope_freqs: {e}"))?;
-                let rotated_pairs = ff.iter().take_while(|&&v| v == 1.0).count();
-                if rotated_pairs == 0 { return Err("gemma4: rope_freqs has no rotated pairs".into()); }
-                2 * rotated_pairs
-            }
-            None => cfg.head_dim() as usize,
-        };
+        // Shared with cuda_gemma4 via config (audit L5 dedup: previously
+        // an inline copy here could drift from the CUDA derivation).
+        let rope_dim_full = crate::config::gemma4_rope_dim_full(m, &cfg, &globals)?;
         let full_inv_freq: Vec<f32> = (0..rope_dim_full / 2)
             .map(|i| (cfg.rope_freq_base).powf(-((2 * i) as f64) / rope_dim_full as f64) as f32)
             .collect();
@@ -405,7 +396,7 @@ impl<'m> Gemma4<'m> {
                 Self::rope_rotate_head(&mut self.q[h * hd..h * hd + rot_dim], rot_dim, cos_s, sin_s);
             }
             let src_layer = cfg.kv_source(li);
-            let slot_idx = self.slot_of_layer[cfg.kv_source(li)].unwrap();
+            let slot_idx = self.slot_of_layer[src_layer].unwrap();
             if cfg.has_kv(li) {
                 do_matvec(self.m, l.attn_k.unwrap(), &self.h, &mut self.k[..kv_dim], &mut self.ws)?;
                 if let Some(ti) = l.attn_k_norm {
@@ -482,7 +473,6 @@ impl<'m> Gemma4<'m> {
                 }
             }
             }
-            let _ = src_layer;
             do_matvec(self.m, l.attn_out, &self.attn[..q_dim], &mut self.tmp, &mut self.ws)?;
             do_rmsnorm(self.m, l.attn_post_norm, eps, &self.tmp, &mut self.h, &mut self.norm_w)?;
             for i in 0..embd { self.x[i] += self.h[i]; }
