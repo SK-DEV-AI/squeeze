@@ -1130,6 +1130,131 @@ fn handle_rerank(
     write_response(w, 200, "application/json", &resp)
 }
 
+struct MultipartPart {
+    name: String,
+    data: Vec<u8>,
+}
+
+fn find_bytes(hay: &[u8], needle: &[u8], from: usize) -> Option<usize> {
+    if needle.is_empty() || hay.len() < needle.len() || from > hay.len() - needle.len() {
+        return None;
+    }
+    hay[from..].windows(needle.len()).position(|w| w == needle).map(|p| p + from)
+}
+
+/// Bounded multipart/form-data parser for /v1/audio/transcriptions:
+/// the body is already intake-capped (MAX_BODY_BYTES); every scan is
+/// driven by delimiter positions in the received bytes.
+fn parse_multipart(body: &[u8], content_type: &str) -> Result<Vec<MultipartPart>, String> {
+    let lower = content_type.to_ascii_lowercase();
+    let bpos = lower.find("boundary=")
+        .ok_or("missing multipart boundary in Content-Type")?;
+    let rest = &content_type[bpos + "boundary=".len()..];
+    let bval = rest.split(';').next().unwrap_or("").trim().trim_matches('"');
+    if bval.is_empty() || bval.len() > 200 {
+        return Err("invalid multipart boundary".into());
+    }
+    let mut delim = b"--".to_vec();
+    delim.extend_from_slice(bval.as_bytes());
+    let mut parts = Vec::new();
+    let mut pos = find_bytes(body, &delim, 0)
+        .ok_or("multipart boundary not found in body")?;
+    loop {
+        let after = pos + delim.len();
+        if body.get(after..after + 2) == Some(b"--") { break; }
+        let hstart = if body.get(after..after + 2) == Some(b"\r\n") { after + 2 }
+            else if body.get(after..after + 1) == Some(b"\n") { after + 1 }
+            else { return Err("malformed multipart (expected CRLF after boundary)".into()); };
+        let hend = find_bytes(body, b"\r\n\r\n", hstart)
+            .ok_or("malformed multipart (unterminated part headers)")?;
+        let headers = String::from_utf8_lossy(&body[hstart..hend]).into_owned();
+        let mut name: Option<String> = None;
+        for line in headers.lines() {
+            if line.to_ascii_lowercase().starts_with("content-disposition:") {
+                if let Some(eq) = line.find("name=") {
+                    let v = line[eq + 5..].trim_start_matches('"');
+                    let v = v.split('"').next().unwrap_or("");
+                    if !v.is_empty() { name = Some(v.to_string()); }
+                }
+            }
+        }
+        let dstart = hend + 4;
+        let mut tail = b"\r\n".to_vec();
+        tail.extend_from_slice(&delim);
+        let dend = find_bytes(body, &tail, dstart)
+            .ok_or("malformed multipart (unterminated part body)")?;
+        if let Some(name) = name {
+            parts.push(MultipartPart { name, data: body[dstart..dend].to_vec() });
+        }
+        pos = dend + 2;
+    }
+    Ok(parts)
+}
+
+/// POST /v1/audio/transcriptions (OpenAI shape, whisper models only).
+/// response_format: json (default) | text | verbose_json (window
+/// segments). srt/vtt, word timestamps, and prompt conditioning are
+/// loud 400s in v1 rather than silent approximations.
+fn handle_audio_transcriptions(
+    lm: &mut LoadedModel, canonical: &str, w: &mut impl Write,
+    content_type: &str, body: &[u8],
+) -> Result<(), String> {
+    if !content_type.to_ascii_lowercase().contains("multipart/form-data") {
+        return Err("expected multipart/form-data with a `file` audio part".into());
+    }
+    let parts = parse_multipart(body, content_type)?;
+    let field = |name: &str| -> Option<String> {
+        parts.iter().find(|p| p.name == name)
+            .map(|p| String::from_utf8_lossy(&p.data).trim().to_string())
+    };
+    if let Some(p) = field("prompt") {
+        if !p.is_empty() {
+            return Err("`prompt` conditioning is not supported in v1".into());
+        }
+    }
+    let granularities: Vec<String> = parts.iter()
+        .filter(|p| p.name == "timestamp_granularities[]" || p.name == "timestamp_granularities")
+        .map(|p| String::from_utf8_lossy(&p.data).trim().to_string())
+        .collect();
+    if granularities.iter().any(|g| g == "word") {
+        return Err("word-level timestamps are not supported in v1 (segment granularity only)".into());
+    }
+    let format = field("response_format").unwrap_or_else(|| "json".into());
+    match format.as_str() {
+        "json" | "text" | "verbose_json" => {}
+        other => return Err(format!(
+            "unsupported response_format {other:?} (json|text|verbose_json; srt/vtt not supported in v1)")),
+    }
+    let file = parts.iter().find(|p| p.name == "file")
+        .ok_or("missing `file` audio part")?;
+    if file.data.is_empty() { return Err("empty `file` audio part".into()); }
+    if file.data.len() > 32 * 1024 * 1024 {
+        return Err("audio file too large (32 MiB cap)".into());
+    }
+    let samples = crate::arch::mel::parse_wav(&file.data)?;
+    let language = field("language").filter(|s| !s.is_empty());
+    let r = lm.model.transcribe_audio(&samples, language.as_deref())
+        .map_err(|e| format!("model {canonical}: {e}"))?;
+    match format.as_str() {
+        "text" => write_response(w, 200, "text/plain; charset=utf-8", &r.text),
+        "verbose_json" => {
+            let segs = r.segments.iter().enumerate()
+                .map(|(i, s)| format!(
+                    "{{\"id\":{i},\"object\":\"segment\",\"start\":{},\"end\":{},\"text\":{}}}",
+                    s.start, s.end, json_escape(&s.text)))
+                .collect::<Vec<_>>().join(",");
+            let body = format!(
+                "{{\"text\":{},\"language\":{},\"duration\":{},\"segments\":[{segs}]}}",
+                json_escape(&r.text), json_escape(&r.language), r.duration);
+            write_response(w, 200, "application/json", &body)
+        }
+        _ => {
+            let body = format!("{{\"text\":{}}}", json_escape(&r.text));
+            write_response(w, 200, "application/json", &body)
+        }
+    }
+}
+
 /// Lock-free server info: answered without touching generation state, so
 /// /health and /v1/models stay instant while a generation runs.
 struct ServerInfo {
@@ -1184,7 +1309,11 @@ fn load_model(model_file: &'static Model, kv_cap_req: usize, cuda: bool) -> Resu
     let kv_cap = kv_cap_req.min(cfg.context_length as usize).max(1);
     let model_name = model_file.get_str("general.name").unwrap_or(&cfg.arch).to_string();
     let template = model_file.get_str("tokenizer.chat_template").map(|s| s.to_string());
-    let tok = Tokenizer::from_model(model_file).map_err(|e| e.to_string())?;
+    let is_whisper = cfg.arch == "whisper";
+    // Whisper legacy files carry no GGUF tokenizer metadata; the empty
+    // tokenizer keeps loading working (text encode paths on a whisper
+    // model fail loudly in the arch entry points).
+    let tok = if is_whisper { Tokenizer::empty() } else { Tokenizer::from_model(model_file).map_err(|e| e.to_string())? };
     let is_gemma = matches!(cfg.arch.as_str(), "gemma2" | "gemma3");
     let is_qwen35 = cfg.arch == "qwen35";
     let is_qwen3moe = cfg.arch == "qwen3moe";
@@ -1196,7 +1325,10 @@ fn load_model(model_file: &'static Model, kv_cap_req: usize, cuda: bool) -> Resu
     // concrete-type mapping itself lives in arch::make_decoder.
     let gpu_layers_env = crate::arch::gpu_layers_env();
     let nl = cfg.block_count as usize;
-    let use_cpu_only = !cuda || (gpu_layers_env == Some(0) && !is_gemma && !is_qwen35);
+    let use_cpu_only = !cuda || is_whisper || (gpu_layers_env == Some(0) && !is_gemma && !is_qwen35);
+    if is_whisper && cuda {
+        eprintln!("whisper model {model_name}: CPU-only in v1, ignoring CUDA request");
+    }
     let backend = if use_cpu_only { crate::arch::Backend::Cpu } else { crate::arch::Backend::Cuda };
     if backend == crate::arch::Backend::Cuda && !is_gemma && !is_qwen35 && !is_qwen3moe
         && matches!(gpu_layers_env, Some(k) if k > 0 && k < nl) {
@@ -1314,7 +1446,7 @@ pub fn run(model_paths: &[std::path::PathBuf], port: u16, kv_cap: usize, cuda: b
     let mut model_names: Vec<String> = Vec::new();
     for path in model_paths {
         let model_file: &'static Model = Box::leak(Box::new(
-            Model::open(path).map_err(|e| format!("{}: {e}", path.display()))?));
+            Model::open_any(path).map_err(|e| format!("{}: {e}", path.display()))?));
         let cfg = ArchConfig::from_model(model_file).map_err(|e| format!("{}: {e}", path.display()))?;
         let canonical = model_file.get_str("general.name").map(|s| s.to_string())
             .unwrap_or_else(|| path.file_stem().map(|s| s.to_string_lossy().into_owned())
@@ -1380,6 +1512,7 @@ fn handle_conn(shared: &Mutex<Registry>, info: &ServerInfo, stream: &mut std::ne
     let method = parts.next().unwrap_or("").to_string();
     let path = parts.next().unwrap_or("").to_string();
     let mut content_len: Option<usize> = None;
+    let mut content_type = String::new();
     for hi in 0..MAX_HEADERS {
         let line = match read_line_limited(&mut reader, MAX_HEADER_LINE) {
             Ok(l) => l,
@@ -1387,6 +1520,9 @@ fn handle_conn(shared: &Mutex<Registry>, info: &ServerInfo, stream: &mut std::ne
         };
         if line.is_empty() || line == "\r\n" || line == "\n" { break; }
         if let Some((k, v)) = line.split_once(':') {
+            if k.trim().eq_ignore_ascii_case("content-type") {
+                content_type = v.trim().to_string();
+            }
             if k.trim().eq_ignore_ascii_case("content-length") {
                 let parsed: usize = match v.trim().parse() {
                     Ok(n) => n,
@@ -1492,6 +1628,23 @@ fn handle_conn(shared: &Mutex<Registry>, info: &ServerInfo, stream: &mut std::ne
             let mut reg = shared.lock().unwrap();
             match reg.get_or_load(requested.as_deref()) {
                 Ok((lm, canonical)) => match handle_rerank(lm, &canonical, stream, &body) {
+                    Ok(()) => Ok(()),
+                    Err(e) => err_response(stream, 400, &e),
+                },
+                Err(e) => err_response(stream, if e.starts_with("model not found") { 404 } else { 400 }, &e),
+            }
+        }
+        ("POST", "/v1/audio/transcriptions") => {
+            // Parse first (outside the registry lock) only to resolve
+            // the requested model name; the handler re-parses under the
+            // lock so one code path owns all validation.
+            let requested = parse_multipart(&body_bytes, &content_type).ok()
+                .and_then(|parts| parts.iter().find(|p| p.name == "model")
+                    .map(|p| String::from_utf8_lossy(&p.data).trim().to_string()))
+                .filter(|s| !s.is_empty());
+            let mut reg = shared.lock().unwrap();
+            match reg.get_or_load(requested.as_deref()) {
+                Ok((lm, canonical)) => match handle_audio_transcriptions(lm, &canonical, stream, &content_type, &body_bytes) {
                     Ok(()) => Ok(()),
                     Err(e) => err_response(stream, 400, &e),
                 },

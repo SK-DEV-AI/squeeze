@@ -244,6 +244,16 @@ impl<'a> Tokenizer<'a> {
                     kind, scores, byte_ids, unk_id, add_prefix, prepend_scheme }
     }
 
+    /// Empty tokenizer for encoder-only/seq2seq models with no GGUF
+    /// tokenizer metadata (legacy whisper): text encode paths must not
+    /// be used on such models (their arch entry points fail loudly);
+    /// this exists so server loading can proceed without a vocab.
+    pub fn empty() -> Self {
+        Self::new(Vec::new(), Vec::new(), None, None, None, false,
+                  PreType::Gpt2, TokKind::Bpe, Vec::new(), None, false,
+                  PrependScheme::Never, [-1i32; 256])
+    }
+
     pub fn encode(&mut self, text: &str, add_special: bool) -> Vec<u32> {
         if self.kind == TokKind::Spm { return self.encode_spm(text, add_special); }
         if self.kind == TokKind::Wpm { return self.encode_wpm(text, add_special); }
