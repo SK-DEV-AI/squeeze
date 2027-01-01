@@ -33,6 +33,8 @@ and per-lane reports under `../` (private). Numbers are from this box
 | TurboQuant KV | host-sim vs windowed-K7 on real KV (2026-12-30): symmetric TQ KL 0.17-0.64 (reject); asymmetric beats Q8_0 −28% bytes but loses to our windowed scheme ≥16K + adds ALU | no-go now; triggers: ≥32K-primary use. (Field update: TQ now vLLM-mainline + llama.cpp rotation merged — fork-only note stale) |
 | EAGLE-3 draft (AngelSlim Qwen3-1.7B) | llama.cpp acceptance prose .273/code .197/math .360 (≈0.19-0.36 vs lit. α≈0.7); ≤1.1× ceiling at measured α, break-even α≳0.55 | NO-GO; trigger: α≥0.55 demonstrated on this box |
 | Pool SeqRows job for seq-rows GEMM | quiet-box ABBA pairs: rates tracked host load, no ≥3% pool win; caller reverted to scoped threads (plumbing kept inert) | measured null |
+| Expert streaming (host→device per-token) | Franken force-overflow: resident 127 → streaming 13.1 tok/s, identical text; matches 5.2–5.6 GB/s H2D bound | env-gated only; pays only when experts don't fit resident |
+| Continuous batching (minimal-enable assessment) | concurrent pair wall = serial sum minus prefix overlap; interleaving needs slot-KV scheduler rewrite (U2 phase-2 scope) | designed, not built; trigger = real multi-client demand |
 | Q4_K tile-shape variants (T16/T32/T64) | medians within noise @541 (shipped T32 fastest cleanest round, nothing >5%) | null, shipped default kept |
 | Split decode/prefill thread pools | D12/P12 flat confirmed (decode D12 wins; prefill P12≡P4 means) — phase limits already exist on single pool | null, no change |
 | Vision packed-layout GEMM | profile: GEMM 55.8%/attn 41.7% of encode; same-arithmetic cap ~+11% < 20% bar; 8-token blocking −2%, 64-row tiles regressed | measured null, reverted (nothing shipped) |
