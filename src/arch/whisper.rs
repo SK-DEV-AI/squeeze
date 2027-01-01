@@ -60,7 +60,7 @@ pub struct Transcription {
 
 /// whisper.cpp `g_lang` table (code by language id), extracted from
 /// ggml-org/whisper.cpp src/whisper.cpp.
-const LANG_CODES: [&str; 100] = [
+pub(crate) const LANG_CODES: [&str; 100] = [
     "en", "zh", "de", "es", "ru", "ko", "fr", "ja", "pt", "tr", "pl", "ca", "nl", "ar",
     "sv", "it", "id", "hi", "fi", "vi", "he", "uk", "el", "ms", "cs", "ro", "da", "hu",
     "ta", "no", "th", "ur", "hr", "bg", "lt", "la", "mi", "ml", "cy", "sk", "te", "fa",
@@ -759,6 +759,18 @@ impl<'m> WhisperDecoder<'m> {
             duration,
             segments,
         })
+    }
+}
+
+#[cfg(test)]
+impl WhisperDecoder<'_> {
+    /// Test-only seam for CPU-vs-CUDA stage comparison (cuda_whisper tests).
+    pub(crate) fn test_set_cross(&mut self, enc: &[f32]) -> Res<()> {
+        self.build_cross_kv(enc)
+    }
+    pub(crate) fn test_step_logits(&mut self, id: u32, pos: usize) -> Res<Vec<f32>> {
+        if self.kv_k.is_empty() { self.reset_decoder_kv(); }
+        self.decode_step(id, pos)
     }
 }
 

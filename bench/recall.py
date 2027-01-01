@@ -84,6 +84,7 @@ def server_embed(texts, binary, gguf, env_extra, port, ctx, batch):
     env.pop("SQUEEZE_EMBED_F32KV", None)
     env.pop("SQUEEZE_EMBED_Q8KV", None)
     env.pop("SQUEEZE_EMBED_TOKENLOOP", None)
+    env.pop("SQUEEZE_EMBED_CUDA", None)
     env.update(env_extra)
     proc = subprocess.Popen(
         [binary, "serve", gguf, "--port", str(port), "--ctx", str(ctx)],
@@ -220,8 +221,10 @@ def main():
     mode_env = {
         "default": {},
         "q8kv": {"SQUEEZE_EMBED_Q8KV": "1"},
+        "cuda": {"SQUEEZE_CUDA": "1"},
         "exact": {"SQUEEZE_EMBED_F32": "1", "SQUEEZE_EMBED_F32KV": "1"},
     }
+    mode_arrays = {}
     modes = [m.strip() for m in args.modes.split(",") if m.strip()]
     hf_rankings = hf_m["full_rankings"]
     for mi, mode in enumerate(modes):
@@ -267,12 +270,20 @@ def main():
         entry["cosine_vs_hf"] = cosine_stats(sq, hf_use)
         entry["timing"] = info
         results["modes"][mode] = entry
+        if not exact_subset:
+            mode_arrays[mode] = sq
         print(f"squeeze[{mode}]: recall@1={entry['recall@1']:.3f} recall@10={entry['recall@10']:.3f} "
               f"MRR={entry['mrr']:.3f} gold_rank={entry['mean_gold_rank']:.1f} "
               f"overlap@10={entry['agreement']['overlap@10_vs_hf']:.3f} "
               f"spearman={entry['agreement']['spearman_vs_hf']:.4f} "
               f"cos mean={entry['cosine_vs_hf']['mean']:.6f} min={entry['cosine_vs_hf']['min']:.6f} "
               f"[{info['tok_s']:.1f} tok/s, {info['wall_s']:.1f}s]")
+
+    if "cuda" in mode_arrays and "default" in mode_arrays:
+        cross = cosine_stats(mode_arrays["cuda"], mode_arrays["default"])
+        results["cuda_vs_cpu_default"] = cross
+        print(f"\ncuda vs cpu-default cosine: mean={cross['mean']:.6f} "
+              f"min={cross['min']:.6f} p5={cross['p5']:.6f}")
 
     out = args.out or (args.corpus + ".recall-results.json")
     json.dump(results, open(out, "w"), indent=1)
