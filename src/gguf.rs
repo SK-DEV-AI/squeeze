@@ -233,6 +233,32 @@ pub struct Model {
     pub data_start: u64,
     meta: Vec<(String, MetaValue)>,
     tensors: Vec<TensorInfo>,
+    /// Synthetic `general.architecture` for legacy-whisper models (the
+    /// file carries no GGUF metadata strings; scalar metas are pushed
+    /// into `meta` directly, but MetaValue::Str needs an mmap range).
+    arch_override: Option<String>,
+    /// Parsed legacy header (hparams/mel filters/vocab) for whisper
+    /// files; None for GGUF. See `open_legacy_whisper`.
+    legacy_whisper: Option<Box<LegacyWhisperMeta>>,
+}
+
+/// Legacy GGML whisper header payload (whisper.cpp file format):
+/// hparams [n_vocab, n_audio_ctx, n_audio_state, n_audio_head,
+/// n_audio_layer, n_text_ctx, n_text_state, n_text_head, n_text_layer,
+/// n_mels, ftype], the stored mel filterbank (row-major [n_mel][n_fft],
+/// Slaney), and the vocab token strings (raw bytes, id = index).
+/// Tensor records are normalised into `Model.tensors` under their
+/// whisper.cpp names so arch modules read them like GGUF tensors.
+#[derive(Debug)]
+pub struct LegacyWhisperMeta {
+    pub hparams: [i32; 11],
+    pub mel_n: usize,
+    pub mel_fft: usize,
+    /// n_mel * n_fft f32, row-major [mel][freq_bin].
+    pub mel_filters: Vec<f32>,
+    /// Token byte strings; index = token id (specials beyond the last
+    /// entry are computed ids, no strings — see arch/whisper.rs).
+    pub vocab: Vec<Vec<u8>>,
 }
 
 /// MADV_HUGEPAGE on the model mmap, env-gated (audit2 #9, measure-first):
@@ -263,6 +289,133 @@ impl Model {
         let map = unsafe { memmap2::Mmap::map(&file)? };
         maybe_madvise_hugepage(&map);
         Self::parse(map)
+    }
+
+    /// True when the file starts with the legacy GGML magic
+    /// (`0x67676d6c`, "lmgg") — the whisper.cpp standalone format.
+    pub fn is_legacy_whisper(path: &std::path::Path) -> bool {
+        use std::io::Read;
+        let Ok(mut f) = std::fs::File::open(path) else { return false };
+        let mut b = [0u8; 4];
+        f.read_exact(&mut b).is_ok() && b == [0x6c, 0x6d, 0x67, 0x67]
+    }
+
+    /// Open either a GGUF file or a legacy GGML whisper file (magic
+    /// dispatch). Legacy files become a `Model` with whisper.cpp tensor
+    /// names, synthetic scalar metadata, and the parsed header in
+    /// `legacy_whisper()` — see `parse_legacy_whisper`.
+    pub fn open_any(path: &std::path::Path) -> Result<Self> {
+        if Self::is_legacy_whisper(path) {
+            Self::open_legacy_whisper(path)
+        } else {
+            Self::open(path)
+        }
+    }
+
+    pub fn open_legacy_whisper(path: &std::path::Path) -> Result<Self> {
+        let file = std::fs::File::open(path)?;
+        // SAFETY: same contract as `open` (read-only model file).
+        let map = unsafe { memmap2::Mmap::map(&file)? };
+        maybe_madvise_hugepage(&map);
+        Self::parse_legacy_whisper(map)
+    }
+
+    /// Parse the legacy whisper.cpp format (primary source: whisper.cpp
+    /// `whisper_model_load`): magic, 11 i32 hparams, mel filters
+    /// (n_mel, n_fft, data), vocab (count, per-entry u32 len + bytes),
+    /// then tensor records (n_dims, name_len, ttype, dims, name, data)
+    /// to EOF. All sizes checked against the mapping; trailing or
+    /// truncated bytes are loud errors, never partial loads.
+    pub fn parse_legacy_whisper(map: Mmap) -> Result<Self> {
+        let bytes: &[u8] = &map;
+        if bytes.len() < 4 || &bytes[0..4] != b"lmgg" { return Err(Error::BadMagic); }
+        let mut cur = Cursor { b: bytes, pos: 4 };
+        let mut hparams = [0i32; 11];
+        for h in &mut hparams {
+            *h = cur.u32()? as i32;
+            if *h <= 0 || *h > 1_000_000 { return Err(Error::Overflow("legacy hparams")); }
+        }
+        let (n_vocab, n_audio_ctx, n_audio_state, n_audio_head, n_audio_layer,
+             n_text_ctx, n_text_state, n_text_head, n_text_layer, n_mels, _ftype) =
+            (hparams[0], hparams[1], hparams[2], hparams[3], hparams[4],
+             hparams[5], hparams[6], hparams[7], hparams[8], hparams[9], hparams[10]);
+        if n_text_state != n_audio_state {
+            return Err(Error::Overflow("whisper text/audio state mismatch"));
+        }
+        if n_audio_state % n_audio_head.max(1) != 0 || n_text_state % n_text_head.max(1) != 0 {
+            return Err(Error::Overflow("whisper head split"));
+        }
+        let mel_n = cur.u32()? as i64;
+        let mel_fft = cur.u32()? as i64;
+        if mel_n <= 0 || mel_n > 1024 || mel_fft <= 0 || mel_fft > 65536 {
+            return Err(Error::Overflow("legacy mel filters"));
+        }
+        let mel_count = (mel_n * mel_fft) as usize;
+        let mel_bytes = cur.take(mel_count * 4, "legacy mel filters")?;
+        let mut mel_filters = Vec::with_capacity(mel_count);
+        for c in mel_bytes.chunks_exact(4) {
+            mel_filters.push(f32::from_le_bytes(c.try_into().unwrap()));
+        }
+        let vocab_count = cur.u32()?;
+        if vocab_count == 0 || vocab_count > 1_000_000 {
+            return Err(Error::Overflow("legacy vocab count"));
+        }
+        let mut vocab: Vec<Vec<u8>> = Vec::with_capacity(vocab_count as usize);
+        for _ in 0..vocab_count {
+            let len = cur.u32()? as usize;
+            if len > 1_000_000 { return Err(Error::Overflow("legacy vocab entry")); }
+            vocab.push(cur.take(len, "legacy vocab entry")?.to_vec());
+        }
+        let _ = vocab_count;
+        let mut tensors: Vec<TensorInfo> = Vec::new();
+        while cur.pos < bytes.len() {
+            let nd = cur.u32()?;
+            let name_len = cur.u32()? as usize;
+            let ty = cur.u32()?;
+            if nd > 4 { return Err(Error::Overflow("legacy tensor dims")); }
+            let mut dims = [0u64; 4];
+            for d in dims[..nd as usize].iter_mut() {
+                let v = cur.u32()? as u64;
+                if v == 0 { return Err(Error::Overflow("legacy tensor dim 0")); }
+                *d = v;
+            }
+            if name_len == 0 || name_len > 4096 { return Err(Error::Overflow("legacy tensor name")); }
+            let nr = cur.take(name_len, "legacy tensor name")?;
+            let name = String::from_utf8_lossy(nr).into_owned();
+            let (per_block, block_bytes, _) = type_block(ty).ok_or(Error::BadTensorType(ty))?;
+            let total: u64 = dims[..nd as usize].iter()
+                .try_fold(1u64, |a, d| a.checked_mul(*d)).ok_or(Error::Overflow("legacy tensor dims"))?;
+            if nd > 0 && total % per_block as u64 != 0 {
+                return Err(Error::Overflow("legacy tensor not block-divisible"));
+            }
+            let size_bytes = (total / per_block as u64)
+                .checked_mul(block_bytes as u64).ok_or(Error::Overflow("legacy tensor bytes"))?;
+            let offset = cur.pos as u64;
+            cur.take(size_bytes as usize, "legacy tensor data")?;
+            tensors.push(TensorInfo { name, dims, n_dims: nd as u8, ty, offset, size_bytes });
+        }
+        if tensors.is_empty() { return Err(Error::Overflow("legacy whisper: no tensors")); }
+        // Synthetic scalar metadata so ArchConfig::from_model resolves
+        // arch "whisper" (strings cannot be synthesised: MetaValue::Str
+        // indexes the mmap — see arch_override).
+        let u = |v: i32| MetaValue::U64(v as u64);
+        let meta = vec![
+            ("whisper.block_count".into(), u(n_text_layer)),
+            ("whisper.context_length".into(), u(n_text_ctx)),
+            ("whisper.attention.head_count".into(), u(n_text_head)),
+            ("whisper.attention.head_count_kv".into(), u(n_text_head)),
+            ("whisper.embedding_length".into(), u(n_audio_state)),
+            ("whisper.feed_forward_length".into(), MetaValue::U64(0)),
+        ];
+        let _ = (n_vocab, n_audio_ctx, n_audio_head, n_text_head);
+        Ok(Model {
+            map, version: 2, alignment: 1, data_start: 0, meta, tensors,
+            arch_override: Some("whisper".into()),
+            legacy_whisper: Some(Box::new(LegacyWhisperMeta {
+                hparams, mel_n: mel_n as usize, mel_fft: mel_fft as usize,
+                mel_filters, vocab,
+            })),
+        })
     }
 
     pub fn parse(map: Mmap) -> Result<Self> {
@@ -327,7 +480,8 @@ impl Model {
                 return Err(Error::Truncated("tensor data"));
             }
         }
-        Ok(Model { map, version, alignment, data_start, meta, tensors })
+        Ok(Model { map, version, alignment, data_start, meta, tensors,
+                   arch_override: None, legacy_whisper: None })
     }
 
     pub fn bytes(&self) -> &[u8] { &self.map }
@@ -342,10 +496,19 @@ impl Model {
         self.meta.iter().find(|(k, _)| k == key).map(|(_, v)| v)
     }
     pub fn get_str(&self, key: &str) -> Option<&str> {
+        if key == "general.architecture" {
+            if let Some(a) = &self.arch_override { return Some(a); }
+        }
         match self.meta(key)? {
             MetaValue::Str(r) => std::str::from_utf8(&self.map[r.clone()]).ok(),
             _ => None,
         }
+    }
+
+    /// Legacy whisper header payload, when this model came from a
+    /// legacy GGML whisper file (`open_legacy_whisper`/`open_any`).
+    pub fn legacy_whisper(&self) -> Option<&LegacyWhisperMeta> {
+        self.legacy_whisper.as_deref()
     }
     pub fn get_u64(&self, key: &str) -> Option<u64> { self.meta(key)?.as_u64() }
     pub fn get_f64(&self, key: &str) -> Option<f64> { self.meta(key)?.as_f64() }
@@ -501,6 +664,54 @@ mod tests {
         assert_eq!(m.tensors().len(), 1);
         assert_eq!(m.tensor_bytes(&m.tensors()[0]).len(), 16);
     }
+    #[test]
+    fn legacy_whisper_minimal_parses() {
+        // Minimal legacy whisper file: magic, 11 hparams, mel filters
+        // (2x3), vocab {"a","b"}, one f32 tensor "t" dims [4].
+        let mut v: Vec<u8> = Vec::new();
+        v.extend_from_slice(b"lmgg");
+        for h in [51865i32, 1500, 384, 6, 4, 448, 384, 6, 4, 80, 1] {
+            v.extend_from_slice(&h.to_le_bytes());
+        }
+        v.extend_from_slice(&2i32.to_le_bytes());
+        v.extend_from_slice(&3i32.to_le_bytes());
+        for i in 0..6 { v.extend_from_slice(&(i as f32).to_le_bytes()); }
+        v.extend_from_slice(&2i32.to_le_bytes()); // vocab count
+        for s in ["a", "b"] {
+            v.extend_from_slice(&(s.len() as u32).to_le_bytes());
+            v.extend_from_slice(s.as_bytes());
+        }
+        v.extend_from_slice(&1i32.to_le_bytes()); // n_dims
+        v.extend_from_slice(&1i32.to_le_bytes()); // name len
+        v.extend_from_slice(&0i32.to_le_bytes()); // ty f32
+        v.extend_from_slice(&4u32.to_le_bytes()); // dim0
+        v.extend_from_slice(b"t");
+        for i in 0..4 { v.extend_from_slice(&(10.0 + i as f32).to_le_bytes()); }
+        let path = std::env::temp_dir().join(format!("squeeze-legacy-{}.bin", std::process::id()));
+        std::fs::write(&path, &v).unwrap();
+        let m = Model::open_legacy_whisper(&path);
+        let _ = std::fs::remove_file(&path);
+        let m = m.expect("minimal legacy whisper must parse");
+        let meta = m.legacy_whisper().expect("legacy meta present");
+        assert_eq!(meta.hparams[2], 384);
+        assert_eq!(meta.mel_filters.len(), 6);
+        assert_eq!(meta.vocab, vec![b"a".to_vec(), b"b".to_vec()]);
+        assert_eq!(m.get_str("general.architecture"), Some("whisper"));
+        assert_eq!(m.get_u64("whisper.block_count"), Some(4));
+        let t = m.tensor("t").expect("tensor t");
+        assert_eq!(m.tensor_bytes(t).len(), 16);
+        assert!(Model::is_legacy_whisper(&path) == false, "temp removed -> false");
+    }
+
+    #[test]
+    fn legacy_whisper_bad_magic_rejected() {
+        let path = std::env::temp_dir().join(format!("squeeze-legacy-bad-{}.bin", std::process::id()));
+        std::fs::write(&path, b"GGUFxxxx").unwrap();
+        let r = Model::open_legacy_whisper(&path);
+        let _ = std::fs::remove_file(&path);
+        assert!(r.is_err(), "non-lmgg magic must be rejected");
+    }
+
     #[test]
     fn block_table_spot_checks() {
         assert_eq!(type_block(0), Some((1, 4, "f32")));

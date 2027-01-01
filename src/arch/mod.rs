@@ -37,8 +37,10 @@ pub mod cuda_qwen2;
 pub mod gemma;
 pub mod gemma4;
 pub mod gemma4vision;
+pub mod mel;
 pub mod multimodal;
 pub mod phi3;
+pub mod whisper;
 pub mod qwen2;
 pub mod qwen35;
 pub mod qwen3moe;
@@ -60,6 +62,18 @@ pub trait Decoder: Send {
     /// use the given embedding verbatim instead of the token embedding
     /// lookup (no sqrt(embd) scaling — llama.cpp `build_inp_embd` bypass).
     /// Backends without an embedding-override hook keep the default error.
+    /// Seq2seq encoder-output seam (whisper): store encoder rows
+    /// ([T][d] flattened, passed as (0, rows)) for cross-attention.
+    /// Backends without an encoder keep the default loud error.
+    fn set_encoder_output(&mut self, _rows: &[(usize, &[f32])]) -> Result<(), String> {
+        Err("encoder output not supported by this backend".into())
+    }
+    /// Audio transcription (whisper): full-clip samples -> text.
+    /// Non-ASR backends keep the default loud error.
+    fn transcribe_audio(&mut self, _samples: &[f32], _language: Option<&str>)
+        -> Result<whisper::Transcription, String> {
+        Err("audio transcription not supported by this model".into())
+    }
     fn supports_image_embd(&self) -> bool { false }
     fn forward_prompt_embd(&mut self, _ids: &[u32], _start_pos: usize,
                            _overrides: &[(usize, &[f32])]) -> Result<Vec<f32>, String> {
@@ -119,13 +133,16 @@ pub fn make_decoder<'m>(
     // Unknown archs are a loud error in both arms — no silent dense
     // fallback (a new family must add its arm here deliberately).
     let unsupported = |arch: &str| -> String {
-        format!("unsupported arch '{arch}' (supported: qwen2, qwen3, llama, smollm3, phi3 [CPU], gemma2, gemma3, gemma4, qwen35, qwen3moe)")
+        format!("unsupported arch '{arch}' (supported: qwen2, qwen3, llama, smollm3, phi3 [CPU], gemma2, gemma3, gemma4, qwen35, qwen3moe, whisper [CPU])")
     };
     Ok(match backend {
         Backend::Cpu => match cfg.arch.as_str() {
             // Embed-only encoder: Decoder stub (generation methods Err);
             // real work goes through arch::embed::Embedder dispatch.
             "nomic-bert" | "bert" => Box::new(bert::BertEncoder::new(m, &cfg)?),
+            // Seq2seq ASR (legacy GGML files): generation methods fail
+            // loudly; real work via transcribe_audio/set_encoder_output.
+            "whisper" => Box::new(whisper::WhisperDecoder::new(m)?),
             "gemma4" => Box::new(gemma4::Gemma4::new(m, cfg, kv_cap)?),
             "gemma2" | "gemma3" => Box::new(gemma::Gemma::new(m, cfg, kv_cap)?),
             "qwen35" => Box::new(qwen35::Qwen35::new(m, cfg, kv_cap)?),
@@ -141,6 +158,7 @@ pub fn make_decoder<'m>(
             match cfg.arch.as_str() {
                 // CPU encoder stub (embed-only serving; see CPU arm note).
                 "nomic-bert" | "bert" => Box::new(bert::BertEncoder::new(m, &cfg)?),
+                "whisper" => return Err("whisper: CPU-only in v1 (CUDA backend not implemented; load without --cuda / SQUEEZE_CUDA)".into()),
                 "gemma4" => Box::new(cuda_gemma4::CudaGemma4::new(m, cfg, kv_cap)?),
                 "qwen35" => Box::new(cuda_qwen35::CudaQwen35::new(m, cfg, kv_cap)?),
                 "gemma2" | "gemma3" => Box::new(cuda_gemma::CudaGemma::new(m, cfg, kv_cap)?),

@@ -18,6 +18,7 @@ fn usage() -> ! {
     eprintln!("  squeeze serve <model.gguf> [--port N] [--ctx N]");
     eprintln!("  squeeze embed <model.gguf> [--ctx N] <text...>");
     eprintln!("  squeeze rerank <model.gguf> [--ctx N] <query> <document...>");
+    eprintln!("  squeeze transcribe <whisper-legacy.bin> <audio.wav> [--language CODE] [--json]");
     eprintln!("  squeeze convert <hf-dir> <out.gguf>");
     eprintln!("  squeeze version");
     std::process::exit(2);
@@ -123,6 +124,17 @@ fn real_main() -> i32 {
                 Err(e) => { eprintln!("error: {e}"); 1 }
             }
         }
+        Some("transcribe") => {
+            let path = args.get(2).unwrap_or_else(|| usage());
+            let wav = args.get(3).unwrap_or_else(|| usage());
+            let language = args.iter().position(|a| a == "--language")
+                .and_then(|i| args.get(i + 1)).cloned();
+            let json_out = args.iter().any(|a| a == "--json");
+            match run_transcribe(std::path::Path::new(path), std::path::Path::new(wav), language.as_deref(), json_out) {
+                Ok(()) => 0,
+                Err(e) => { eprintln!("error: {e}"); 1 }
+            }
+        }
         Some("tokenize") => {
             let path = args.get(2).unwrap_or_else(|| usage());
             let text = args[3..].join(" ");
@@ -142,6 +154,37 @@ fn real_main() -> i32 {
         }
         _ => usage(),
     }
+}
+
+fn run_transcribe(path: &std::path::Path, wav: &std::path::Path,
+                  language: Option<&str>, json_out: bool) -> Result<(), String> {
+    let t0 = Instant::now();
+    let m = gguf::Model::open_any(path).map_err(|e| format!("{e}"))?;
+    let cfg = ArchConfig::from_model(&m)?;
+    if cfg.arch != "whisper" {
+        return Err(format!("transcribe: arch {:?} is not whisper (legacy GGML whisper files only)", cfg.arch));
+    }
+    let mut dec = squeeze::arch::make_decoder(squeeze::arch::Backend::Cpu, &m, cfg.clone(), 448, None)
+        .map_err(|e| format!("{e}"))?;
+    let load_s = t0.elapsed().as_secs_f32();
+    let samples = squeeze::arch::mel::read_wav_file(wav)?;
+    let t1 = Instant::now();
+    let r = dec.transcribe_audio(&samples, language)?;
+    let fwd_s = t1.elapsed().as_secs_f32();
+    let audio_s = samples.len() as f32 / squeeze::arch::mel::SAMPLE_RATE as f32;
+    eprintln!("load: {load_s:.3}s  transcribe: {fwd_s:.3}s for {audio_s:.2}s audio \
+               (RTF {:.3}, language {})", fwd_s / audio_s.max(1e-6), r.language);
+    if json_out {
+        let segs = r.segments.iter().enumerate()
+            .map(|(i, s)| format!("{{\"id\":{i},\"start\":{},\"end\":{},\"text\":{}}}",
+                s.start, s.end, squeeze::json::escape(&s.text)))
+            .collect::<Vec<_>>().join(",");
+        println!("{{\"text\":{},\"language\":{},\"duration\":{},\"segments\":[{segs}]}}",
+            squeeze::json::escape(&r.text), squeeze::json::escape(&r.language), r.duration);
+    } else {
+        println!("{}", r.text);
+    }
+    Ok(())
 }
 
 fn run_dequant(path: &std::path::Path, name: &str, row: usize)
