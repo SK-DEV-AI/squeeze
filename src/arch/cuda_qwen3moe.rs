@@ -56,6 +56,8 @@ struct MoeLayer {
 }
 
 pub struct CudaQwen3Moe {
+    /// Host model bytes for expert streaming (mmap slices staged H2D).
+    model: &'static crate::gguf::Model,
     cfg: ArchConfig,
     layers: Vec<MoeLayer>,
     tok_embd: usize,
@@ -95,6 +97,13 @@ pub struct CudaQwen3Moe {
     capturing: bool,
     dev_router_eager: bool, // SQUEEZE_MOE_DEVROUTER=1: eager decode uses device router
     moe_parity: bool,       // SQUEEZE_MOE_PARITY=1: compare device vs host route per layer
+    // Expert streaming prototype (SQUEEZE_MOE_STREAM=1, serving-speed
+    // lane): expert stacks stay host-side; per-expert slices stage into
+    // `exp_stage` on demand in the decode path. Prompt path is loud-
+    // unsupported under streaming (grouped GEMM reads resident stacks).
+    exp_stream: bool,
+    exp_stage: CudaSlice<u8>,
+    exp_stage_bytes: usize,
     logits: CudaSlice<f32>,
     kv_k_codes: CudaSlice<i8>, kv_k_scales: CudaSlice<f32>,
     // Split-KV decode scratch (long-context eager path, mirrors
@@ -129,6 +138,10 @@ impl CudaQwen3Moe {
         if cfg.arch != "qwen3moe" {
             return Err(format!("cuda qwen3moe module: unsupported arch {}", cfg.arch));
         }
+        // SAFETY (streaming prototype): callers leak/own the Model for the
+        // process lifetime (server + CLI both keep it mapped); the ref is
+        // only dereferenced while exp_stream is on.
+        let model: &'static Model = unsafe { &*(m as *const Model) };
         let ctx = CudaContext::new(0).map_err(|e| e.to_string())?;
         let stream = crate::arch::cuda_common::new_stream(&ctx)?;
         // VRAM guard: refuse loudly when weights cannot fit (no silent fallback).
@@ -291,6 +304,7 @@ impl CudaQwen3Moe {
         let graphs_enabled = crate::arch::cuda_common::graphs_enabled_from_env()
             && moe_graphs_wanted(matches!(cfg.expert_gating, crate::config::ExpertGating::SqrtSoftplus));
         Ok(CudaQwen3Moe {
+            model,
             cfg, layers, tok_embd, vocab,
             output_norm: idx("output_norm.weight")?,
             output, output_bias: idx_opt("output.bias"),
@@ -315,6 +329,9 @@ impl CudaQwen3Moe {
             capturing: false,
             dev_router_eager: std::env::var("SQUEEZE_MOE_DEVROUTER").map(|v| v != "0" && !v.is_empty()).unwrap_or(false),
             moe_parity: std::env::var("SQUEEZE_MOE_PARITY").map(|v| v != "0" && !v.is_empty()).unwrap_or(false),
+            exp_stream: std::env::var("SQUEEZE_MOE_STREAM").map(|v| v != "0" && !v.is_empty()).unwrap_or(false),
+            exp_stage: alloc_stream.alloc_zeros::<u8>(64 * 1024 * 1024).map_err(|e| e.to_string())?,
+            exp_stage_bytes: 0,
             logits: alloc(vocab)?,
             part_acc: alloc(q_dim * 16)?,
             part_m: alloc(q_dim / hd_n.max(1) * 16)?,
@@ -338,9 +355,24 @@ impl CudaQwen3Moe {
         Ok(elems / per as usize * bb as usize)
     }
 
-    fn gemv_expert(&self, ti: usize, expert: usize, rows: usize, cols: usize,
+    fn gemv_expert(&mut self, ti: usize, expert: usize, rows: usize, cols: usize,
                    x: &CudaSlice<f32>, y: &CudaSlice<f32>) -> Res<()> {
         let per = self.expert_bytes(ti, rows, cols)?;
+        if self.exp_stream {
+            // Stage this expert's slice from the host mmap into the
+            // device scratch (prototype: pageable H2D per slice).
+            if per > self.exp_stage.len() {
+                return Err(format!("expert streaming: slice {per}B exceeds stage buffer {}B", self.exp_stage.len()));
+            }
+            let t = &self.model.tensors()[ti];
+            let host_all = self.model.tensor_bytes(t);
+            let host = &host_all[expert * per..(expert + 1) * per];
+            let mut stage = self.exp_stage.slice_mut(..per);
+            self.common.stream.memcpy_htod(host, &mut stage).map_err(|e| e.to_string())?;
+            self.exp_stage_bytes += per;
+            return self.common.gemv_slice(&self.exp_stage, 0..per,
+                                          self.common.ty_of(ti), x, y, rows, cols);
+        }
         let total = self.common.tensors_dev[ti].len();
         if total != per * self.n_expert {
             return Err(format!("expert tensor {ti}: {total} bytes != {} experts x {per}", self.n_expert));
@@ -424,11 +456,17 @@ impl CudaQwen3Moe {
             let ff = self.ff_exp;
             for (j, &e) in idx.iter().enumerate() {
                 let e = e as usize;
-                self.gemv_expert(moe.gate_exps, e, ff, embd, &self.h, &self.e_gate)?;
-                self.gemv_expert(moe.up_exps, e, ff, embd, &self.h, &self.e_up)?;
-                self.silu_mul(&self.e_gate, &self.e_up, &self.e_mid, ff)?;
-                self.gemv_expert(moe.down_exps, e, embd, ff, &self.e_mid, &self.tmp)?;
-                self.axpy(&self.tmp, &self.acc, w[j], embd)?;
+                // Disjoint-field ptr locals so gemv_expert(&mut self)
+                // can stage expert slices (streaming prototype).
+                let (hp, egp, eup, emp, tmpp, accp) = (
+                    &self.h as *const CudaSlice<f32>, &self.e_gate as *const CudaSlice<f32>,
+                    &self.e_up as *const CudaSlice<f32>, &self.e_mid as *const CudaSlice<f32>,
+                    &self.tmp as *const CudaSlice<f32>, &self.acc as *const CudaSlice<f32>);
+                self.gemv_expert(moe.gate_exps, e, ff, embd, unsafe { &*hp }, unsafe { &mut *egp.cast_mut() })?;
+                self.gemv_expert(moe.up_exps, e, ff, embd, unsafe { &*hp }, unsafe { &mut *eup.cast_mut() })?;
+                self.silu_mul(unsafe { &*egp }, unsafe { &*eup }, unsafe { &*emp }, ff)?;
+                self.gemv_expert(moe.down_exps, e, embd, ff, unsafe { &*emp }, unsafe { &mut *tmpp.cast_mut() })?;
+                self.axpy(unsafe { &*tmpp }, unsafe { &*accp }, w[j], embd)?;
             }
         } else if let Some((g, u, d)) = l.dense {
             let ff = self.m_dims(g)[1] as usize;
@@ -756,6 +794,12 @@ impl CudaQwen3Moe {
 
     pub fn forward_token(&mut self, token_id: u32, pos: usize) -> Res<Vec<f32>> {
         if pos >= self.kv_cap { return Err("kv cap exceeded".into()); }
+        if self.exp_stream {
+            // Streaming stages expert slices per token on the host —
+            // graph capture/replay cannot contain H2D copies.
+            self.forward_token_launch(token_id, pos, false)?;
+            return self.common.stream.clone_dtoh(&self.logits).map_err(|e| e.to_string());
+        }
         // Long-context decode uses the split-KV eager path (graphs
         // bypassed, CudaQwen2 pattern). Eager launch takes host
         // token/pos directly and never reads dev_state, so crossing
@@ -942,6 +986,24 @@ impl CudaQwen3Moe {
         self.forward_prompt_inner(ids, start_pos, true)
     }
     fn forward_prompt_inner(&mut self, ids: &[u32], start_pos: usize, all_logits: bool) -> Res<Vec<f32>> {
+        if self.exp_stream {
+            // Prototype fallback: token-loop prompt (correct, slow) so
+            // decode can be measured end-to-end. The grouped prefill
+            // path needs resident stacks (or per-token staging there too).
+            if all_logits {
+                let mut all = Vec::new();
+                for (i, &id) in ids.iter().enumerate() {
+                    let lg = self.forward_token(id, start_pos + i)?;
+                    all.extend_from_slice(&lg);
+                }
+                return Ok(all);
+            }
+            let mut last = Vec::new();
+            for (i, &id) in ids.iter().enumerate() {
+                last = self.forward_token(id, start_pos + i)?;
+            }
+            return Ok(last);
+        }
         let t_count = ids.len();
         if t_count == 0 { return Err("empty prompt".into()); }
         if start_pos + t_count > self.kv_cap { return Err("kv cap exceeded".into()); }
