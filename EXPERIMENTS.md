@@ -18,6 +18,7 @@ and per-lane reports under `../` (private). Numbers are from this box
 | CUTLASS grouped tile swizzling | 0.997×@541 / 1.016×@2161 | env-only (`SQUEEZE_MMA_SWIZZLE`) |
 | Persistent-static tile scheduling | 0.89–0.97× (destroys HW-scheduler L2 locality) | env-only (`SQUEEZE_MMA_PERSIST`) |
 | Expanded-byte weight repack (Q4_K→u8 codes) | 0.968×@541, +1435MiB VRAM | env-only (`SQUEEZE_REPACK`) |
+| Marlin-style permuted Q4_K block repack | interleaved vs stock: +≈4% @541, +≈2% @2161 (below ≥5% adoption bar); +645MiB VRAM duplicate upload, ~0.3s load; greedy/bitwise proven | env-gated opt-in (`SQUEEZE_REPACK_MARLIN=1`), default OFF |
 | Hugepages (MADV_HUGEPAGE) decode | 12.86 vs 12.77–12.99 tok/s (noise) | opt-in (`SQUEEZE_HUGEPAGE=1`) |
 | Release-profile variants (thin-LTO, opt2/z/s, ICF, static-reloc, PGO) | all failed guards; current profile optimal | recorded in Cargo.toml |
 | Size-adaptive thread defaults | ±noise (≤3% unprovable under desktop load) | flat 12/12 stands |

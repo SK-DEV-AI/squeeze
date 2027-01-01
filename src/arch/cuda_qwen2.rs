@@ -66,6 +66,9 @@ pub struct CudaQwen2 {
     // Repacked Q4_K GEMM tensors (SQUEEZE_REPACK=1): per-tensor-index
     // (codes u8 [rows][cols], scales f32 pairs [rows][cols/32][2]).
     repacked: Vec<Option<(CudaSlice<u8>, CudaSlice<f32>)>>,
+    // Marlin-permuted Q4_K blocks (SQUEEZE_REPACK_MARLIN=1): per-tensor-index
+    // tile-major duplicate upload; stock slices stay for decode GEMV.
+    marlin_rpk: Vec<Option<CudaSlice<u8>>>,
     graph: GraphHandle,
     graph_stage: u8, // 0=warm token 1 (eager) next, 1=warm token 2 (graph kernels eager) next, 2=capture attempted
     graphs_enabled: bool,
@@ -106,7 +109,7 @@ impl CudaQwen2 {
             "attn_batched_window_kernel_q8_128", "attn_batched_window_kernel_q8_64", "attn_batched_window_kernel_q8_128k7", "attn_batched_window_kernel_q8_64k7",
             "attn_fa2_window_kernel_q8_128", "attn_fa2_window_kernel_q8_64", "attn_fa2_window_kernel_q8_128k7", "attn_fa2_window_kernel_q8_64k7",
             "attn_fa2_window_bf16_kernel_q8_128", "attn_fa2_window_bf16_kernel_q8_64", "attn_fa2_window_bf16_kernel_q8_128k7", "attn_fa2_window_bf16_kernel_q8_64k7",
-            "rmsnorm_batched_kernel", "rmsnorm_batched_bf16_kernel", "silu_mul_bf16_kernel", "attn_fa2_bf16_kernel_q8_128", "attn_fa2_bf16_kernel_q8_256", "attn_fa2_qb32_kernel_q8_128", "attn_fa2_qb48_kernel_q8_128", "attn_fa2_qb32_bf16_kernel_q8_128", "attn_fa2_qb48_bf16_kernel_q8_128", "gemm_tiled_kernel", "gemm_mma_kernel", "gemm_mma_128x64", "gemm_mma_64x128", "gemm_mma_128x128", "f32_to_bf16_kernel", "gemm_mma_bf16x_64x128", "gemm_mma_bf16x_64x128swz8", "gemm_mma_bf16x_64x128swz16", "gemm_mma_bf16x_64x128persist", "repack_q4k_kernel", "gemm_mma_bf16x_64x128rpk", "gemm_mma_bf16x_64x256", "gemm_mma_bf16x_64x256w2", "gemm_mma_bf16x_64x128k64", "add_bias_batched_kernel", "qknorm_kernel", "gemv_q4k_int8_kernel",
+            "rmsnorm_batched_kernel", "rmsnorm_batched_bf16_kernel", "silu_mul_bf16_kernel", "attn_fa2_bf16_kernel_q8_128", "attn_fa2_bf16_kernel_q8_256", "attn_fa2_qb32_kernel_q8_128", "attn_fa2_qb48_kernel_q8_128", "attn_fa2_qb32_bf16_kernel_q8_128", "attn_fa2_qb48_bf16_kernel_q8_128", "gemm_tiled_kernel", "gemm_mma_kernel", "gemm_mma_128x64", "gemm_mma_64x128", "gemm_mma_128x128", "f32_to_bf16_kernel", "gemm_mma_bf16x_64x128", "gemm_mma_bf16x_64x128swz8", "gemm_mma_bf16x_64x128swz16", "gemm_mma_bf16x_64x128persist", "repack_q4k_kernel", "gemm_mma_bf16x_64x128rpk", "gemm_mma_bf16x_64x128mrpk", "gemm_mma_bf16x_64x256", "gemm_mma_bf16x_64x256w2", "gemm_mma_bf16x_64x128k64", "add_bias_batched_kernel", "qknorm_kernel", "gemv_q4k_int8_kernel",
             "rope_batched_kernel", "rope_batched_kernel_il", "copy_rows_dequant_kernel",
             "copy_dequant_token_graph_kernel", "rope_kernel_graph", "rope_kernel_graph_il",
             "quantize_q8_kv_graph_kernel", "attn_kernel_q8_graph", "attn_kernel_q8s128_graph"])?;
@@ -158,6 +161,28 @@ impl CudaQwen2 {
             if std::env::var_os("SQUEEZE_REPACK_DEBUG").is_some() {
                 eprintln!("squeeze: repack_q4k {:.1}ms, +{} MiB VRAM", t0.elapsed().as_secs_f64() * 1e3, extra_bytes / 1048576);
             }
+        }
+        // Marlin-style permuted Q4_K blocks (SQUEEZE_REPACK_MARLIN=1):
+        // tile-major duplicate upload for the bf16x MMA staging path;
+        // stock slices stay resident for decode GEMV (untouched).
+        // Ineligible tensors (type/shape) fall back to stock staging and
+        // are counted in the log line — never silently.
+        let mut marlin_rpk: Vec<Option<CudaSlice<u8>>> =
+            (0..m.tensors().len()).map(|_| None).collect();
+        if crate::arch::cuda_common::marlin_repack_enabled() {
+            let t0 = std::time::Instant::now();
+            let mut cand: Vec<bool> = vec![false; m.tensors().len()];
+            for l in &layers {
+                for ti in [l.attn_q, l.attn_k, l.attn_v, l.attn_out, l.ffn_gate, l.ffn_up, l.ffn_down] {
+                    cand[ti] = true;
+                }
+            }
+            let (rpk, extra_bytes, skipped) =
+                crate::arch::cuda_common::upload_marlin_repacks(&stream, m, &common.tensors_dev, &cand)?;
+            marlin_rpk = rpk;
+            stream.synchronize().map_err(|e| e.to_string())?;
+            eprintln!("squeeze: marlin repack {:.1}ms, +{} MiB VRAM, {} candidate tensor(s) fell back to stock staging",
+                t0.elapsed().as_secs_f64() * 1e3, extra_bytes / 1048576, skipped);
         }
         let embd = cfg.embedding_length as usize;
         let ff = cfg.feed_forward_length as usize;
@@ -231,6 +256,7 @@ impl CudaQwen2 {
             kv_k_lo, kv_v_lo, kv_window, kv_kbits, kv_demoted: 0, kv_rows, kv_max_pos: 0,
             dev_state: alloc_stream.alloc_zeros::<i32>(2).map_err(|e| e.to_string())?,
             repacked,
+            marlin_rpk,
             graph: GraphHandle(None),
             graph_stage: 0,
             // Escape hatch SQUEEZE_NO_GRAPHS=1; debug dtoh paths (SQUEEZE_DEBUG_LOGITS)
@@ -302,6 +328,18 @@ impl CudaQwen2 {
                 let grid = (((rows as u32) + 63) / 64, ((t_count as u32) + 127) / 128, 1);
                 crate::launch!(self.common, "gemm_mma_bf16x_64x128rpk", grid, BLOCK, 0,
                         [codes, scales, xb, y, &rows_i, &cols_i, &t_i]);
+                return Ok(());
+            }
+        }
+        if crate::arch::cuda_common::marlin_repack_enabled()
+            && self.common.bf16x_tile.0 == "gemm_mma_bf16x_64x128" {
+            if let Some(w) = &self.marlin_rpk[ti] {
+                let ty = self.common.ty_of(ti) as i32;
+                let row_bytes = self.common.row_bytes(ti, cols) as i32;
+                let (rows_i, cols_i, t_i) = (rows as i32, cols as i32, t_count as i32);
+                let grid = (((rows as u32) + 63) / 64, ((t_count as u32) + 127) / 128, 1);
+                crate::launch!(self.common, "gemm_mma_bf16x_64x128mrpk", grid, BLOCK, 0,
+                        [w, xb, y, &rows_i, &cols_i, &ty, &row_bytes, &t_i]);
                 return Ok(());
             }
         }
