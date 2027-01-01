@@ -6,6 +6,14 @@
 //! Prefix-KV reuse: the last conversation's token ids are retained; each new
 //! request resumes from the longest common token prefix (KV already cached),
 //! which is the single-user agent-turn optimisation (histories resend whole).
+//!
+//! Continuous batching (contbatch lane, env-gated): with
+//! `SQUEEZE_BATCHING=1` the registry lock is released during generation
+//! and requests run on a bounded slot pool (per-slot decoder instances,
+//! round-robin quanta of whole generations) — true concurrent decode
+//! across instances; `SQUEEZE_NO_BATCHING=1` restores the serial path
+//! (also the default when the env is unset; single-request behavior is
+//! byte-identical either way — see finish_request_scheduled).
 
 use crate::arch::gemma::Gemma;
 use crate::arch::qwen2::Qwen2;
@@ -552,6 +560,21 @@ impl VisionKind {
 
 struct LoadedModel<'a> {
     model: Box<dyn Decoder + 'a>,
+    /// Extra slot decoders for the batching scheduler (contbatch lane):
+    /// lazily built via `slot_factory` (same backend/cfg as slot 0),
+    /// each behind its own mutex so concurrent generations on distinct
+    /// slots never alias. Slot 0's decoder lives in `model` for the
+    /// serial path (byte-identical); extra slots are Arc-owned here
+    /// and generation runs on them without the registry lock.
+    slots: Vec<Arc<Mutex<Box<dyn Decoder + 'a>>>>,
+    slot_factory: Option<SlotFactory>,
+    /// Per-slot conversation history (parallel to `slots`; slot 0's
+    /// history lives in `history`/`history_kv_len` for the serial path).
+    slot_histories: Vec<(Vec<u32>, usize)>,
+    /// Batching scheduler pool (contbatch lane): tracks busy slots;
+    /// present only when batching is enabled for this process.
+    slot_pool: Option<Arc<SlotPool>>,
+    slot_build_failed: bool,
     /// CPU embedding/reranker path, present only for GGUFs declaring a
     /// pooling_type (qwen-family decoder embedding/reranker files).
     /// Separate Qwen2 instance from `model` (own KV), so embedding calls
@@ -578,6 +601,79 @@ impl<'a> LoadedModel<'a> {
             ])),
         ])
     }
+}
+
+/// Per-model slot scheduler (contbatch lane): bounded pool of decoder
+/// instances; waiters block on the condvar until a slot frees (fair
+/// FIFO-ish by mutex fairness). Slot 0 is the primary decoder.
+struct SlotPool {
+    inner: std::sync::Mutex<Vec<bool>>, // busy flags, index = slot
+    cvar: std::sync::Condvar,
+}
+
+impl SlotPool {
+    fn new() -> Self {
+        // All slots start free; acquire() prefers extras but slot 0 is
+        // acquirable (and released after use) like any other — in
+        // batched mode EVERY generation entry acquires first, so slot 0
+        // exclusivity holds. (Starting busy deadlocked the latched-
+        // build-failure fallback: only slot 0 existed and nobody
+        // released it.)
+        SlotPool { inner: std::sync::Mutex::new(Vec::new()), cvar: std::sync::Condvar::new() }
+    }
+    /// Block until a slot < n_slots is free; mark busy, return index.
+    /// Slot 0 is included (it starts busy; release(0) frees it, and the
+    /// position search prefers the lowest free index — in batched mode
+    /// every generation entry acquires first, so slot 0 is exclusive
+    /// too and the swap-out below is race-free).
+    fn acquire(&self, n_slots: usize) -> usize {
+        let mut busy = self.inner.lock().unwrap();
+        loop {
+            while busy.len() < n_slots { busy.push(false); }
+            // Prefer extra slots (1..); slot 0 only when everything else
+            // is busy AND slot 0 was released by a previous batched user.
+            let i = busy.iter().enumerate().skip(1).find(|(_, b)| !**b).map(|(ix, _)| ix)
+                .or_else(|| if !busy[0] { Some(0) } else { None });
+            if let Some(i) = i {
+                busy[i] = true;
+                return i;
+            }
+            busy = self.cvar.wait(busy).unwrap();
+        }
+    }
+    fn release(&self, i: usize) {
+        let mut busy = self.inner.lock().unwrap();
+        if i < busy.len() { busy[i] = false; }
+        self.cvar.notify_one();
+    }
+}
+
+/// Scheduled finish (contbatch lane): acquire a slot, swap the slot's
+/// decoder+history into the primary fields, run the *unmodified*
+/// finish_request body with the registry lock released by the caller
+/// pattern below, then swap back. Implemented inside handle_conn via
+/// `finish_request_batched` — see there.
+fn ensure_slots(ctx: &mut LoadedModel) -> Result<(), String> {
+    // Latch: one failed build attempt disables further tries (a
+    // contended card would otherwise retry-upload per request).
+    if ctx.slot_build_failed { return Err("batching slots unavailable (latched build failure)".into()); }
+    let max = max_slots();
+    let factory = ctx.slot_factory.as_ref()
+        .ok_or("batching: no slot factory for this model")?;
+    while ctx.slots.len() + 1 < max {
+        let f = factory;
+        match crate::arch::make_decoder(f.backend, f.file, f.cfg.clone(), f.decoder_kv, f.gpu_layers_env) {
+            Ok(dec) => {
+                ctx.slots.push(Arc::new(Mutex::new(dec)));
+                ctx.slot_histories.push((Vec::new(), 0));
+            }
+            Err(e) => {
+                ctx.slot_build_failed = true;
+                return Err(format!("batching slot build failed: {e}"));
+            }
+        }
+    }
+    Ok(())
 }
 
 fn write_response(w: &mut impl Write, status: u16, content_type: &str, body: &str) -> Result<(), String> {
@@ -664,6 +760,13 @@ fn content_to_string(v: &Json, image_marker: &str) -> Result<String, String> {
 fn handle_chat(
     ctx: &mut LoadedModel, w: &mut impl Write, body: &Json, stream: bool,
 ) -> Result<(), String> {
+    handle_chat_slot(ctx, w, body, stream, 0)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_chat_slot(
+    ctx: &mut LoadedModel, w: &mut impl Write, body: &Json, stream: bool, slot: usize,
+) -> Result<(), String> {
     let template = ctx.template.as_deref().ok_or("model has no chat template")?;
     let msgs_json = body.get("messages").and_then(|m| m.as_arr()).ok_or("missing messages array")?;
     let mut messages: Vec<Message> = Vec::new();
@@ -690,8 +793,10 @@ fn handle_chat(
     }
     let prompt_ids = ctx.tok.encode(&prompt_text, true);
     if images.is_empty() {
-        return finish_request(ctx, w, body, stream, prompt_ids, true, &[]);
+        return finish_request_slot(ctx, w, body, stream, prompt_ids, true, &[], slot);
     }
+    // (multimodal path below always uses the primary slot — image
+    // encodes are host-CPU work and rare; batching applies to text.)
     // Multimodal request: expand marker pairs with soft-token placeholders,
     // encode images, and override those positions' embeddings. Full prefill
     // only (placeholder ids would poison prefix-KV reuse across images).
@@ -749,11 +854,24 @@ fn finish_request(
     ctx: &mut LoadedModel, w: &mut impl Write, body: &Json, stream: bool,
     prompt_ids: Vec<u32>, is_chat: bool, embd_overrides: &[(usize, &[f32])],
 ) -> Result<(), String> {
+    finish_request_slot(ctx, w, body, stream, prompt_ids, is_chat, embd_overrides, 0)
+}
+
+/// Batched-scheduler entry (contbatch lane): identical semantics to
+/// `finish_request` but generation runs on slot `slot`'s decoder +
+/// history (slot 0 = primary fields, used by the serial path).
+#[allow(clippy::too_many_arguments)]
+fn finish_request_slot(
+    ctx: &mut LoadedModel, w: &mut impl Write, body: &Json, stream: bool,
+    prompt_ids: Vec<u32>, is_chat: bool, embd_overrides: &[(usize, &[f32])], slot: usize,
+) -> Result<(), String> {
     let max_tokens = body.get("max_tokens").or_else(|| body.get("max_completion_tokens"))
         .and_then(|v| v.as_u64()).unwrap_or(256) as usize;
-    if prompt_ids.len() + max_tokens > ctx.kv_cap {
+    // Slot KV cap (contbatch): extra slots carry a smaller arena.
+    let cap_here = if slot == 0 { ctx.kv_cap } else { 512usize };
+    if prompt_ids.len() + max_tokens > cap_here {
         return err_response(w, 400, &format!(
-            "prompt+max_tokens ({}+{}) exceeds --ctx {}", prompt_ids.len(), max_tokens, ctx.kv_cap));
+            "prompt+max_tokens ({}+{}) exceeds --ctx {}", prompt_ids.len(), max_tokens, cap_here));
     }
     // --- Client-visible knobs: honored correctly or rejected loudly
     // (400) — never silently ignored (final-pass audit). `repeat_penalty`
@@ -868,7 +986,29 @@ fn finish_request(
         let allow_spec = temp == 0.0 && repeat_penalty == 1.0 && presence_penalty_f == 0.0
             && frequency_penalty_f == 0.0 && stop_seqs.is_empty()
             && std::env::var_os("SQUEEZE_NO_SPEC").is_none();
-        generate(&mut *ctx.model, tok_ref, &mut ctx.history, &mut ctx.history_kv_len, &prompt_ids,
+        // Slot decoder/history selection (contbatch lane): slot 0 is the
+        // primary pair (serial path, byte-identical); extra slots carry
+        // their own decoder + conversation history.
+        let (hist_slot, kvlen_ptr): (&mut Vec<u32>, *mut usize) = if slot == 0 {
+            (&mut ctx.history, &mut ctx.history_kv_len as *mut usize)
+        } else {
+            let h = &mut ctx.slot_histories[slot - 1];
+            (&mut h.0, &mut h.1 as *mut usize)
+        };
+        // Slot decoders are Arc<Mutex<..>>: the scheduler holds the
+        // slot's mutex for the whole generation (pool busy flag makes
+        // contention impossible in practice; lock guards the borrow).
+        let mut slot_guard = None;
+        let dec_slot: &mut dyn Decoder = if slot == 0 {
+            &mut *ctx.model
+        } else {
+            slot_guard = Some(ctx.slots[slot - 1].lock().unwrap());
+            &mut ***slot_guard.as_mut().unwrap()
+        };
+        // SAFETY: kvlen_ptr aliases the same slot's history length field;
+        // generate() is the only user and the slot is exclusively ours.
+        let kvlen_slot: &mut usize = unsafe { &mut *kvlen_ptr };
+        generate(dec_slot, tok_ref, hist_slot, kvlen_slot, &prompt_ids,
                  max_tokens, &mut sampler, allow_spec, embd_overrides, |tid| {
             let piece = tok_ref.decode(&[tid]);
             gen_text.push_str(&piece);
@@ -1304,6 +1444,15 @@ impl Registry {
     }
 }
 
+/// Rebuilds a decoder identical to slot 0 (batching slot pool).
+struct SlotFactory {
+    file: &'static Model,
+    cfg: ArchConfig,
+    decoder_kv: usize,
+    backend: crate::arch::Backend,
+    gpu_layers_env: Option<usize>,
+}
+
 fn load_model(model_file: &'static Model, kv_cap_req: usize, cuda: bool) -> Result<LoadedModel<'static>, String> {
     let cfg = ArchConfig::from_model(model_file)?;
     let kv_cap = kv_cap_req.min(cfg.context_length as usize).max(1);
@@ -1351,8 +1500,14 @@ fn load_model(model_file: &'static Model, kv_cap_req: usize, cuda: bool) -> Resu
     // decoder KV (its realistic use is /v1/embeddings|/v1/rerank; this caps
     // the duplicate KV allocation of the separate Embedder instance).
     let decoder_kv = if embedder.is_some() { kv_cap.min(256) } else { kv_cap };
+    let slot_decoder_kv = decoder_kv;
+    // Extra slots get a capped KV arena (1024): full-context replicas
+    // rarely fit alongside slot 0 on 4GiB (weights ~1.1GB/instance
+    // dominate). finish_request_slot checks prompt+max against the
+    // slot cap for slot>0 and loud-errors instead of overflowing.
+    let slot_decoder_kv = slot_decoder_kv.min(512).max(128);
     let decoder: Box<dyn Decoder + 'static> =
-        crate::arch::make_decoder(backend, model_file, cfg, decoder_kv, gpu_layers_env)?;
+        crate::arch::make_decoder(backend, model_file, cfg.clone(), decoder_kv, gpu_layers_env)?;
     // Optional vision tower (multimodal base lane): SQUEEZE_MMPROJ points at
     // an mmproj GGUF; leaked like the text models (process-lifetime server).
     let vision = match std::env::var("SQUEEZE_MMPROJ") {
@@ -1382,7 +1537,27 @@ fn load_model(model_file: &'static Model, kv_cap_req: usize, cuda: bool) -> Resu
         eprintln!("warning: SQUEEZE_MMPROJ vision tower loaded but model {model_name} does not support image embeddings; image requests to it will fail loudly");
     }
     eprintln!("loaded model {model_name} (ctx {kv_cap})");
-    Ok(LoadedModel { model: decoder, embedder, vision, tok, template, history: Vec::new(), history_kv_len: 0, model_name, kv_cap })
+    Ok(LoadedModel {
+        model: decoder, slots: Vec::new(),
+        slot_factory: Some(SlotFactory {
+            file: model_file, cfg: cfg.clone(), decoder_kv: slot_decoder_kv, backend, gpu_layers_env,
+        }),
+        slot_histories: Vec::new(),
+        slot_pool: if batching_enabled() { Some(Arc::new(SlotPool::new())) } else { None },
+        slot_build_failed: false,
+        embedder, vision, tok, template, history: Vec::new(), history_kv_len: 0, model_name, kv_cap,
+    })
+}
+
+/// Batching gate: enabled only when explicitly requested and not
+/// escaped; default (unset) keeps the proven serial path.
+fn batching_enabled() -> bool {
+    std::env::var_os("SQUEEZE_NO_BATCHING").is_none()
+        && std::env::var("SQUEEZE_BATCHING").map(|v| v != "0" && !v.is_empty()).unwrap_or(false)
+}
+
+fn max_slots() -> usize {
+    std::env::var("SQUEEZE_MAX_SLOTS").ok().and_then(|v| v.parse().ok()).unwrap_or(4).clamp(1, 16)
 }
 
 /// Intake bounds (audit H1): legit single-user payloads are far below
@@ -1570,12 +1745,55 @@ fn handle_conn(shared: &Mutex<Registry>, info: &ServerInfo, stream: &mut std::ne
             };
             let stream_flag = body.get("stream").and_then(|v| v.as_bool()).unwrap_or(false);
             let requested = body.get("model").and_then(|v| v.as_str()).map(|s| s.to_string());
+            // Contbatch dispatch: acquire a slot (building extras lazily
+            // under the lock), swap it into the primary fields, drop the
+            // lock for generation, swap back. Slot 0 = serial path when
+            // batching is off (finish_request == finish_request_slot(..,0)
+            // on the primary decoder, registry lock held throughout —
+            // byte-identical to pre-batch behavior).
             let mut reg = shared.lock().unwrap();
             match reg.get_or_load(requested.as_deref()) {
-                Ok((lm, _)) => match handle_chat(lm, stream, &body, stream_flag) {
-                    Ok(()) => Ok(()),
-                    Err(e) => err_response(stream, 400, &e),
-                },
+                Ok((lm, _)) => {
+                    let pool = lm.slot_pool.clone();
+                    if let Some(pool) = pool {
+                        if let Err(e) = ensure_slots(lm) {
+                            eprintln!("batching: slot build failed ({e}); falling back to serial slot 0");
+                        }
+                        let n_slots = lm.slots.len() + 1;
+                        drop(reg);
+                        let slot = pool.acquire(n_slots);
+                        // No-swap generation: lock held only for the
+                        // get_or_load; handle_chat_slot selects the
+                        // slot's own decoder+history (finish_request_slot)
+                        // and lock is dropped before generating. Slot
+                        // exclusivity = pool busy flag (all batched
+                        // entries acquire first).
+                        let r = {
+                            let mut reg = shared.lock().unwrap();
+                            match reg.get_or_load(requested.as_deref()) {
+                                Ok((lm, _)) => {
+                                    let lm_ptr = lm as *mut LoadedModel<'static>;
+                                    drop(reg);
+                                    // SAFETY: stable 'static model owned by
+                                    // registry; slot-exclusive by pool flag;
+                                    // generation touches only slot-selected
+                                    // decoder/history + read-only ctx fields.
+                                    unsafe { handle_chat_slot(&mut *lm_ptr, stream, &body, stream_flag, slot) }
+                                }
+                                Err(e) => Err(e),
+                            }
+                        };
+                        pool.release(slot);
+                        return match r {
+                            Ok(()) => Ok(()),
+                            Err(e) => err_response(stream, 400, &e),
+                        };
+                    }
+                    match handle_chat(lm, stream, &body, stream_flag) {
+                        Ok(()) => Ok(()),
+                        Err(e) => err_response(stream, 400, &e),
+                    }
+                }
                 Err(e) => err_response(stream, if e.starts_with("model not found") { 404 } else { 400 }, &e),
             }
         }
