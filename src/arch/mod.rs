@@ -49,6 +49,23 @@ pub mod qwen3moe;
 use crate::config::ArchConfig;
 use crate::gguf::Model;
 
+/// Never-called placeholder installed in a slot's Arc<Mutex> while its
+/// real decoder is swapped into the primary field (contbatch scheduler).
+/// Every method errors loudly so an accidental call cannot pass silently.
+pub struct PlaceholderDecoder;
+impl Decoder for PlaceholderDecoder {
+    fn vocab(&self) -> usize { 0 }
+    fn forward_prompt(&mut self, _ids: &[u32], _p: usize) -> Result<Vec<f32>, String> {
+        Err("placeholder decoder: slot swap invariant violated".into())
+    }
+    fn forward_prompt_all(&mut self, _ids: &[u32], _p: usize) -> Result<Vec<f32>, String> {
+        Err("placeholder decoder: slot swap invariant violated".into())
+    }
+    fn forward_token(&mut self, _id: u32, _p: usize) -> Result<Vec<f32>, String> {
+        Err("placeholder decoder: slot swap invariant violated".into())
+    }
+}
+
 /// Backend interface: CPU (arch::qwen2) or CUDA (arch::cuda_qwen2).
 /// forward_* return owned logits (CPU copies its internal buffer; CUDA dtoh).
 /// Implementations live in `src/server.rs`; construction lives in

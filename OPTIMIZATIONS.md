@@ -25,7 +25,7 @@ Legend: ✅ applied+measured · 🟡 partial/env-only · ✗ measured null/rejec
 | Prefix-KV reuse (server) | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | — |
 | Prompt-lookup speculation (greedy, JSON-guarded) | ✅ | ✅ | 🟡 hybrids excluded by design | ✅ | ⬜ | ✅ | — | — |
 | Safetensors→GGUF converter | ✅ | ✅ | ⬜ | ✅ | ⬜ | ✅ | 🟡 text-only (gemma3) | ⬜ |
-| Q8_0 KV (CPU f16-scales / CUDA f32-scales) | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | 🟡 CPU f32-KV batched default (0.999-class); CUDA embedder env-opt-in only (Q8-KV ceiling 0.9971 mean — f32-KV CUDA kernel is the trigger) |
+| Q8_0 KV (CPU f16-scales / CUDA f32-scales) | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | 🟡 CPU f32-KV batched default (0.999-class); CUDA embedder f32-KV default-on when CUDA requested (0.999621 mean / 0.999363 min vs CPU on FiQA 192; `SQUEEZE_EMBED_CUDA=0` escapes) |
 
 ## Per-family CUDA (port + measure each time — never assume transfer)
 
@@ -54,7 +54,7 @@ Legend: ✅ applied+measured · 🟡 partial/env-only · ✗ measured null/rejec
 | Vision SigLIP+projector (CPU encode ~42s post-hardening; CUDA embd hook landed — override rows via copy_rows_dequant launches, server CUDA answer byte-identical to CPU) | gemma3-4b only | new VLM = new tower research; remaining: token-prefix parity is inherent class (STATUS multimodal bullet) |
 | Gemma4 vision tower (dyn-res bicubic, ClippableLinear projector; encode 2.6s; CPU+CUDA hooks) | gemma4 E2B (E4B untested — no mmproj on disk) | audio tower = separate streaming-conformer lane (design in finalready) |
 | Embedding pooling (last-token ✅ measured / mean+CLS 🟡 unit-tested, ⬜ real-file) | embed.rs; RANK decoder head ✅ (Qwen3-Reranker) | BERT-family encoders (mean/CLS) = v2 candidate (nomic/minilm/bge) |
-| Bidirectional attention encoder | ✅ nomic-bert/bert CPU (src/arch/bert.rs, WordPiece, mean pooling; cosine ≥0.99935 vs llama.cpp on 8 texts) | CUDA BERT encoder not implemented; CUDA embedder remains Qwen-trunk only, env-opt-in |
+| Bidirectional attention encoder | ✅ nomic-bert/bert CPU (src/arch/bert.rs, WordPiece, mean pooling; cosine ≥0.99935 vs llama.cpp on 8 texts) | CUDA BERT encoder not implemented; CUDA embedder remains Qwen-trunk only (default-on f32-KV) |
 | NoPE layers (rope-free every Nth) | SmolLM3-3B CPU (fork of qwen2 trunk) | CUDA via interleaved-rope kernel mode (trigger) |
 | Longrope (short/long factor switch by ctx) | Phi-4-mini CPU (new phi3.rs module; exact 64/64 @ctx4096+8192; attn-par ported 1.67–1.84× bitwise) | CUDA phi3 deferred (trigger) |
 | Interleaved rope pairing (llama) | ✅ CPU (config-driven `rope_interleaved`) | CUDA llama arm still halves — wrong on CUDA llama files until kernel mode (STATUS debt) |
@@ -71,4 +71,6 @@ Legend: ✅ applied+measured · 🟡 partial/env-only · ✗ measured null/rejec
 - Stream-K/split-K: decided against 2026-12-27 (bitwise exactness default).
 - Cross-layer KV sharing (MiniCache / trained codec): ✗ measured dead on qwen3-1.7b + gemma3 (cosine ≈0.00).
 - Double-buffered MMA staging: measured worse (occupancy), reverted. B-ldmatrix.trans: failed empirical tests.
-- TurboQuant KV: deferred (upstream fork-only); windowed low-bit KV is the pursue path.
+- TurboQuant KV: measured no-go vs shipped windowed-K7 at equal bytes; revisit only on ≥32K-primary evidence.
+- SSD cold-tier spill: lossless file-backed K7/V5 rows when cold rows exceed `SQUEEZE_KV_SPILL_GPU_ROWS` (default 16384); synchronous pread cost measured, async prefetch follow-up.
+- Continuous batching: opt-in slot scheduler for chat (`SQUEEZE_BATCHING=1`); shared-GEMM seq-masked kernels remain follow-up.
