@@ -54,7 +54,7 @@ Legend: ✅ applied+measured · 🟡 partial/env-only · ✗ measured null/rejec
 | Vision SigLIP+projector (CPU encode ~42s post-hardening; CUDA embd hook landed — override rows via copy_rows_dequant launches, server CUDA answer byte-identical to CPU) | gemma3-4b only | new VLM = new tower research; remaining: token-prefix parity is inherent class (STATUS multimodal bullet) |
 | Gemma4 vision tower (dyn-res bicubic, ClippableLinear projector; encode 2.6s; CPU+CUDA hooks) | gemma4 E2B (E4B untested — no mmproj on disk) | audio tower = separate streaming-conformer lane (design in finalready) |
 | Embedding pooling (last-token ✅ measured / mean+CLS 🟡 unit-tested, ⬜ real-file) | embed.rs; RANK decoder head ✅ (Qwen3-Reranker) | BERT-family encoders (mean/CLS) = v2 candidate (nomic/minilm/bge) |
-| Bidirectional attention encoder | ⬜ none | BERT/XLM-R families need new encoder module; pooling code ready |
+| Bidirectional attention encoder | ✅ nomic-bert/bert CPU (src/arch/bert.rs, WordPiece, mean pooling; cosine ≥0.99935 vs llama.cpp on 8 texts) | CUDA BERT encoder not implemented; CUDA embedder remains Qwen-trunk only, env-opt-in |
 | NoPE layers (rope-free every Nth) | SmolLM3-3B CPU (fork of qwen2 trunk) | CUDA via interleaved-rope kernel mode (trigger) |
 | Longrope (short/long factor switch by ctx) | Phi-4-mini CPU (new phi3.rs module; exact 64/64 @ctx4096+8192; attn-par ported 1.67–1.84× bitwise) | CUDA phi3 deferred (trigger) |
 | Interleaved rope pairing (llama) | ✅ CPU (config-driven `rope_interleaved`) | CUDA llama arm still halves — wrong on CUDA llama files until kernel mode (STATUS debt) |
