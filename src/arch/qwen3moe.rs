@@ -22,8 +22,8 @@
 //! Prompt path is per-token expert dispatch over batched attention
 //! (v1; honest measurement in commit notes).
 
-use crate::arch::qwen2::{do_add_bias, do_matmat, do_matvec, do_rmsnorm, kv_accum, kv_dot,
-                         qk_norm_inplace, softmax};
+use crate::arch::qwen2::{attn_par_on, do_add_bias, do_matmat, do_matvec, do_rmsnorm, kv_accum, kv_dot,
+                         qk_norm_inplace, run_attn_parallel, softmax, ATTN_PAR_MIN_POS, ATTN_PAR_MIN_WORK};
 use crate::config::{ArchConfig, ExpertGating};
 use crate::gguf::{Model, TensorInfo};
 use crate::quant;
@@ -581,6 +581,23 @@ impl<'m> Qwen3Moe<'m> {
                 Some(w) => (pos + 1).saturating_sub(w as usize),
                 None => 0,
             };
+            // Parallel-heads decode attention (pool; bitwise vs serial).
+            if attn_par_on() && pos >= ATTN_PAR_MIN_POS && heads >= 2
+                && crate::pool::decode_threads() > 1 {
+                let lo = li * self.kv_cap * kv_dim;
+                let so = li * self.kv_cap * (kv_dim / 32);
+                run_attn_parallel(
+                    self.q.as_ptr() as usize, heads * hd, hd, heads * hd,
+                    unsafe { self.kv_k_codes.as_ptr().add(lo) } as usize,
+                    unsafe { self.kv_k_scales.as_ptr().add(so) } as usize,
+                    unsafe { self.kv_v_codes.as_ptr().add(lo) } as usize,
+                    unsafe { self.kv_v_scales.as_ptr().add(so) } as usize,
+                    self.attn.as_mut_ptr() as usize, 0, 0,
+                    self.kv_cap, kv_dim, hd, group,
+                    pos, 0, 1, heads,
+                    self.cfg.layer_window(li).unwrap_or(0) as usize,
+                    scale, 0.0, true)?;
+            } else {
             for head in 0..heads {
                 let kvh = head / group;
                 let qb = head * hd;
@@ -603,6 +620,7 @@ impl<'m> Qwen3Moe<'m> {
                                          &self.kv_v_scales[srow..srow + kv_dim / 32]);
                     kv_accum(dst, p, vc, vs, kvh * hd, hd);
                 }
+            }
             }
             do_matvec(self.m, l.attn_out, &self.attn, &mut self.tmp, &mut self.ws)?;
             for i in 0..embd { self.x[i] += self.tmp[i]; }
@@ -729,6 +747,24 @@ impl<'m> Qwen3Moe<'m> {
                 }
             }
             let scale = (hd as f32).sqrt().recip();
+            // Parallel prefill attention (pool; bitwise vs serial).
+            let attn_work = t_count.saturating_mul(start_pos + t_count / 2);
+            if attn_par_on() && attn_work >= ATTN_PAR_MIN_WORK
+                && crate::pool::prefill_threads() > 1 {
+                let lo = li * self.kv_cap * kv_dim;
+                let so = li * self.kv_cap * (kv_dim / 32);
+                run_attn_parallel(
+                    q.as_ptr() as usize, q_dim, hd, q_dim,
+                    unsafe { self.kv_k_codes.as_ptr().add(lo) } as usize,
+                    unsafe { self.kv_k_scales.as_ptr().add(so) } as usize,
+                    unsafe { self.kv_v_codes.as_ptr().add(lo) } as usize,
+                    unsafe { self.kv_v_scales.as_ptr().add(so) } as usize,
+                    a.as_mut_ptr() as usize, 0, 0,
+                    self.kv_cap, kv_dim, hd, group,
+                    start_pos, 0, t_count, heads,
+                    self.cfg.layer_window(li).unwrap_or(0) as usize,
+                    scale, 0.0, false)?;
+            } else {
             for t in 0..t_count {
                 let pos = start_pos + t;
                 let start = match self.cfg.layer_window(li) {
@@ -758,6 +794,7 @@ impl<'m> Qwen3Moe<'m> {
                         kv_accum(&mut a[t * q_dim + qb..t * q_dim + qb + hd], p, vc, vs, kvh * hd, hd);
                     }
                 }
+            }
             }
             do_matmat(self.m, l.attn_out, &a, t_count, &mut hh, &mut self.ws)?;
             for i in 0..t_count * embd { x[i] += hh[i]; }
@@ -889,5 +926,38 @@ mod tests {
         // Q8_0: rows=1 cols=32 -> 34 B per expert.
         let q8 = vec![0u8; 34 * 2];
         assert_eq!(expert_slice(&q8, 8, 1, 32, 1, 2).unwrap().len(), 34);
+    }
+
+    /// Parallel-heads attention must be BITWISE identical to serial
+    /// (mirrors gemma.rs test; env toggling is race-safe by construction).
+    #[test]
+    fn attn_parallel_bitwise_matches_serial_tiny() {
+        let path = "/home/sk/inference-research/test-fixtures/tiny-qwen3moe.gguf";
+        assert!(std::path::Path::new(path).exists(),
+            "tiny qwen3moe fixture missing at {path} — regenerate: python3 ../test-fixtures/mkmoe.py");
+        let ids: Vec<u32> = (0..600u32).map(|i| 1 + (i * 37) % 300).collect();
+        let run_decode = |par: bool| -> Vec<f32> {
+            unsafe { std::env::set_var("SQUEEZE_CPU_ATTN_PAR", if par { "1" } else { "0" }) };
+            let m = crate::gguf::Model::open(std::path::Path::new(path)).unwrap();
+            let cfg = crate::config::ArchConfig::from_model(&m).unwrap();
+            let mut g = Qwen3Moe::new(&m, cfg, 700).unwrap();
+            let mut lg = Vec::new();
+            for (pos, &id) in ids.iter().enumerate() {
+                lg = g.forward_token(id, pos).unwrap().to_vec();
+            }
+            lg
+        };
+        let run_prompt = |par: bool| -> Vec<f32> {
+            unsafe { std::env::set_var("SQUEEZE_CPU_ATTN_PAR", if par { "1" } else { "0" }) };
+            let m = crate::gguf::Model::open(std::path::Path::new(path)).unwrap();
+            let cfg = crate::config::ArchConfig::from_model(&m).unwrap();
+            let mut g = Qwen3Moe::new(&m, cfg, 700).unwrap();
+            g.forward_prompt(&ids, 0).unwrap().to_vec()
+        };
+        assert_eq!(run_decode(false), run_decode(true),
+            "parallel decode logits must be bitwise-identical to serial");
+        assert_eq!(run_prompt(false), run_prompt(true),
+            "parallel prefill logits must be bitwise-identical to serial");
+        unsafe { std::env::remove_var("SQUEEZE_CPU_ATTN_PAR") };
     }
 }
