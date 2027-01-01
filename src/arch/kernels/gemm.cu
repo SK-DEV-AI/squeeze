@@ -605,7 +605,54 @@ __device__ __forceinline__ void gemm_stage_weights_bf16x(int kb, uint32_t* Ws,
         }
 }
 
-template <int BM, int BN, int WM, int WN, int GROUP_M = 0, int PERSIST = 0>
+// ---- Marlin-style permuted Q4_K staging (SQUEEZE_REPACK_MARLIN=1) ----
+// Weights uploaded in tile-major block order [tile_m][blk256][row_in_tile]
+// with the 144B Q4_K blocks byte-identical (pure permutation, see
+// cuda_common::permute_q4k_blocks). Per BK=32 step the 64 rows of the
+// (tile_m, blk256) pair are contiguous, so warp loads coalesce, and the
+// block header (dw/mm per row) is read once into shared instead of once
+// per (row, kw) thread. Nibble math identical to the ty12 packed staging
+// above, so bf16 tiles are bit-identical. Fixed BM=64 (wrapper below);
+// host eligibility rows%64==0 && cols%256==0 (marlin_q4k_eligible).
+__device__ __forceinline__ void gemm_stage_weights_mrpk(int kb, uint32_t* Ws,
+                                                        const uint8_t* __restrict__ w,
+                                                        int r0, int tid, int rows, int cols) {
+        __shared__ float s_dw[64];
+        __shared__ float s_mm[64];
+        const int cb = kb / 32;
+        const int g = cb % 8, chunk = g / 2, half = g % 2;
+        const int nblk256 = cols / 256;
+        const int tile_base = ((r0 / 64) * nblk256 + cb / 8) * 64;
+        if (tid < 64) {
+            const uint8_t* rp = w + (size_t)(tile_base + tid) * 144;
+            float d = half_at(rp, 0), mn = half_at(rp, 2);
+            uint8_t sc, m;
+            scale_min_k4(g, rp + 4, &sc, &m);
+            s_dw[tid] = d * (float)sc;
+            s_mm[tid] = mn * (float)m;
+        }
+        __syncthreads();
+        const int sh = half * 4;
+        for (int idx = tid; idx < 64 * 8; idx += 256) {
+            int rr = idx / 8, kw = idx % 8;
+            uint32_t p0 = 0, p1 = 0;
+            if (r0 + rr < rows) {
+                const uint8_t* rp = w + (size_t)(tile_base + rr) * 144;
+                uint32_t qw = *(const uint32_t*)(rp + 16 + chunk * 32 + 4 * kw);
+                float dw = s_dw[rr], mm = s_mm[rr];
+                float v0 = dw * (float)((qw >> sh) & 0xFu) - mm;
+                float v1 = dw * (float)((qw >> (sh + 8)) & 0xFu) - mm;
+                float v2 = dw * (float)((qw >> (sh + 16)) & 0xFu) - mm;
+                float v3 = dw * (float)((qw >> (sh + 24)) & 0xFu) - mm;
+                p0 = pack_bf16_pair(v0, v1);
+                p1 = pack_bf16_pair(v2, v3);
+            }
+            Ws[rr * 20 + 2 * kw] = p0;
+            Ws[rr * 20 + 2 * kw + 1] = p1;
+        }
+}
+
+template <int BM, int BN, int WM, int WN, int GROUP_M = 0, int PERSIST = 0, int MARLIN = 0>
 __device__ __forceinline__ void gemm_mma_bf16x_impl(const uint8_t* __restrict__ w, const uint16_t* __restrict__ xb,
                                                     float* __restrict__ y, int rows, int cols, int ty,
                                                     int row_bytes, int t_count) {
@@ -673,7 +720,13 @@ __device__ __forceinline__ void gemm_mma_bf16x_impl(const uint8_t* __restrict__ 
                          :: "r"(saddr), "l"((const void*)srcp), "r"(bytes));
         }
         asm volatile("cp.async.commit_group;\n");
-        gemm_stage_weights_bf16x(kbase, &Ws[0], w, r0, tid, rows, ty, row_bytes);
+        if (MARLIN) {
+            // w points at the permuted (tile-major) Q4_K upload; ty/row_bytes
+            // are unused on this branch (host dispatch guarantees ty==12).
+            gemm_stage_weights_mrpk(kbase, &Ws[0], w, r0, tid, rows, cols);
+        } else {
+            gemm_stage_weights_bf16x(kbase, &Ws[0], w, r0, tid, rows, ty, row_bytes);
+        }
         asm volatile("cp.async.wait_group 0;\n");
         __syncthreads();
         #pragma unroll
@@ -897,6 +950,14 @@ extern "C" __global__ void gemm_mma_bf16x_64x128rpk(const uint8_t* __restrict__ 
                                                    const uint16_t* __restrict__ xb,
                                                    float* __restrict__ y, int rows, int cols, int t_count) {
     gemm_mma_bf16xrpk_impl<64, 128, 4, 2>(codes, scales, xb, y, rows, cols, t_count);
+}
+
+// Marlin-permuted variant: same signature as gemm_mma_bf16x_64x128, but w
+// points at the tile-major permuted upload (ty/row_bytes ignored inside).
+extern "C" __global__ void gemm_mma_bf16x_64x128mrpk(const uint8_t* __restrict__ w, const uint16_t* __restrict__ xb,
+                                                     float* __restrict__ y, int rows, int cols, int ty,
+                                                     int row_bytes, int t_count) {
+    gemm_mma_bf16x_impl<64, 128, 4, 2, 0, 0, 1>(w, xb, y, rows, cols, ty, row_bytes, t_count);
 }
 
 // BN=256 variants (weight tiles restaged ceil(T/256) times instead of

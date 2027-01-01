@@ -270,6 +270,68 @@ pub fn bf16x_tile_from_env() -> (&'static str, u32, u32) {
     }
 }
 
+/// Marlin-style permuted-Q4_K prefill repack gate: env-gated prototype,
+/// default off. SQUEEZE_REPACK_MARLIN unset/0/empty disables.
+pub fn marlin_repack_enabled() -> bool {
+    std::env::var("SQUEEZE_REPACK_MARLIN").map(|v| v != "0" && !v.is_empty()).unwrap_or(false)
+}
+
+pub const MARLIN_TILE_ROWS: usize = 64;
+pub const Q4K_BLOCK_BYTES: usize = 144;
+pub const Q4K_BLOCK_ELEMS: usize = 256;
+
+/// Eligibility for the permuted upload: Q4_K whose rows tile exactly at
+/// BM=64 and whose cols are whole 256-elem blocks. Everything else keeps
+/// the stock upload + stock staging (counted loudly by the caller).
+pub fn marlin_q4k_eligible(ty: u32, rows: usize, cols: usize) -> bool {
+    ty == 12 && rows > 0 && cols > 0 && rows % MARLIN_TILE_ROWS == 0 && cols % Q4K_BLOCK_ELEMS == 0
+}
+
+/// Pure host-side block permutation: stock row-major Q4_K blocks
+/// [row][blk256] -> tile-major [tile_m][blk256][row_in_tile]. Block bytes
+/// are copied verbatim (dequantised values bit-identical by construction);
+/// `src` must hold rows*(cols/256) 144B blocks.
+pub fn permute_q4k_blocks(src: &[u8], rows: usize, cols: usize) -> Vec<u8> {
+    debug_assert!(marlin_q4k_eligible(12, rows, cols));
+    debug_assert_eq!(src.len(), rows * (cols / Q4K_BLOCK_ELEMS) * Q4K_BLOCK_BYTES);
+    let nblk = cols / Q4K_BLOCK_ELEMS;
+    let mut dst = vec![0u8; src.len()];
+    for tm in 0..rows / MARLIN_TILE_ROWS {
+        for blk in 0..nblk {
+            for rr in 0..MARLIN_TILE_ROWS {
+                let s = ((tm * MARLIN_TILE_ROWS + rr) * nblk + blk) * Q4K_BLOCK_BYTES;
+                let d = ((tm * nblk + blk) * MARLIN_TILE_ROWS + rr) * Q4K_BLOCK_BYTES;
+                dst[d..d + Q4K_BLOCK_BYTES].copy_from_slice(&src[s..s + Q4K_BLOCK_BYTES]);
+            }
+        }
+    }
+    dst
+}
+
+/// Upload permuted duplicates for candidate tensors (stock uploads stay
+/// resident for the decode GEMV path, untouched). Returns per-index
+/// slices (None where ineligible/not uploaded), total extra bytes, and
+/// the count of candidates that fell back to stock staging.
+pub fn upload_marlin_repacks(stream: &Arc<CudaStream>, m: &Model, stock: &[CudaSlice<u8>], cand: &[bool])
+    -> Res<(Vec<Option<CudaSlice<u8>>>, usize, usize)>
+{
+    let mut out: Vec<Option<CudaSlice<u8>>> = (0..m.tensors().len()).map(|_| None).collect();
+    let (mut bytes, mut skipped) = (0usize, 0usize);
+    for ti in 0..m.tensors().len() {
+        if !cand[ti] { continue; }
+        let t = &m.tensors()[ti];
+        let (cols, rows) = (t.dims[0] as usize, t.dims[1] as usize);
+        if stock[ti].len() == 0 || !marlin_q4k_eligible(t.ty, rows, cols) {
+            skipped += 1;
+            continue;
+        }
+        let perm = permute_q4k_blocks(m.tensor_bytes(t), rows, cols);
+        bytes += perm.len();
+        out[ti] = Some(stream.clone_htod(&perm[..]).map_err(|e| e.to_string())?);
+    }
+    Ok((out, bytes, skipped))
+}
+
 /// Shared CUDA host state owned by every arch module: stream, loaded kernel
 /// module, function table, uploaded weights (+ type cache), activation
 /// quantisation scratch, bf16 conversion scratch, RMS eps, and the arch's
@@ -600,6 +662,58 @@ mod tests {
         let nl = ok.tensors().iter().filter_map(|t| t.name.strip_prefix("blk."))
             .filter_map(|r| r.split('.').next()?.parse::<usize>().ok()).max().unwrap_or(0) + 1;
         assert!(validate_cuda_tensor_types(&ok, &(0..nl), nl).is_ok());
+    }
+
+    /// Marlin permute: pure block permutation — unpermute is identity and
+    /// dequantised values are bit-identical to the stock layout, full rows.
+    #[test]
+    fn marlin_q4k_permute_roundtrip_and_dequant() {
+        let (rows, cols) = (128usize, 512usize);
+        let nblk = cols / 256;
+        let row_bytes = nblk * 144;
+        // Deterministic pseudo-random Q4_K payload (LCG).
+        let mut state: u64 = 0x9E3779B97F4A7C15;
+        let mut next = move || {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (state >> 33) as u8
+        };
+        let src: Vec<u8> = (0..rows * row_bytes).map(|_| next()).collect();
+        let perm = super::permute_q4k_blocks(&src, rows, cols);
+        assert_eq!(perm.len(), src.len());
+        // Eligibility gate.
+        assert!(super::marlin_q4k_eligible(12, rows, cols));
+        assert!(!super::marlin_q4k_eligible(14, rows, cols));
+        assert!(!super::marlin_q4k_eligible(12, rows + 1, cols));
+        assert!(!super::marlin_q4k_eligible(12, rows, cols - 32));
+        // Unpermute (inverse index math) == identity, byte for byte.
+        let mut back = vec![0u8; src.len()];
+        for tm in 0..rows / 64 {
+            for blk in 0..nblk {
+                for rr in 0..64 {
+                    let d = ((tm * nblk + blk) * 64 + rr) * 144;
+                    let s = ((tm * 64 + rr) * nblk + blk) * 144;
+                    back[s..s + 144].copy_from_slice(&perm[d..d + 144]);
+                }
+            }
+        }
+        assert_eq!(back, src, "permute/unpermute must round-trip");
+        // Dequant equality: gather each stock row from the permuted buffer
+        // (kernel addressing) and compare full-row values bit-exactly.
+        let mut a = vec![0f32; cols];
+        let mut b = vec![0f32; cols];
+        for row in [0usize, 1, 63, 64, 65, 127] {
+            crate::quant::dequant_row(12, &src[row * row_bytes..(row + 1) * row_bytes], &mut a).unwrap();
+            let mut gathered = vec![0u8; row_bytes];
+            let (tm, rr) = (row / 64, row % 64);
+            for blk in 0..nblk {
+                let d = ((tm * nblk + blk) * 64 + rr) * 144;
+                gathered[blk * 144..blk * 144 + 144].copy_from_slice(&perm[d..d + 144]);
+            }
+            crate::quant::dequant_row(12, &gathered, &mut b).unwrap();
+            for (x, y) in a.iter().zip(&b) {
+                assert_eq!(x.to_bits(), y.to_bits(), "row {row} dequant mismatch");
+            }
+        }
     }
 
     /// Audit F5: bf16-pair producer kernels must write odd tail elements
