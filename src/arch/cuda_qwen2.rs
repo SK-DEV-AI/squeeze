@@ -715,6 +715,14 @@ impl CudaQwen2 {
     pub fn forward_prompt_cuda_all(&mut self, ids: &[u32], start_pos: usize) -> Res<Vec<f32>> {
         Ok(self.forward_prompt_cuda_inner(ids, start_pos, true, 0..self.layers.len(), None)?.0)
     }
+    /// Hidden rows for every position ([T][embd], pre-final-norm) with no
+    /// lm_head computation — the CUDA embedding seam (cuda-embed lane).
+    /// Mirrors CPU `Qwen2::forward_prompt_hidden`; KV is the trunk's Q8_0
+    /// device KV (not the CPU default's exact f32 KV — see embed.rs mode
+    /// docs for the measured parity consequence).
+    pub fn forward_prompt_cuda_hidden(&mut self, ids: &[u32], start_pos: usize) -> Res<Vec<f32>> {
+        Ok(self.forward_prompt_cuda_inner_skip(ids, start_pos, false, 0..self.layers.len(), None, true)?.1)
+    }
     /// Batched prompt over a layer range (split decode). With x_in=None the
     /// embedding is computed here; returns (logits-if-final-range, hidden).
     pub fn forward_prompt_cuda_range(&mut self, ids: &[u32], start_pos: usize, all_logits: bool,
@@ -1087,9 +1095,17 @@ impl CudaQwen2 {
 
     fn forward_prompt_cuda_inner(&mut self, ids: &[u32], start_pos: usize, all_logits: bool,
                                  range: std::ops::Range<usize>, x_in: Option<&[f32]>) -> Res<(Vec<f32>, Vec<f32>)> {
-        if self.kv_k_lo.is_some() && range.start == 0 && range.end == self.layers.len() && x_in.is_none() {
+        self.forward_prompt_cuda_inner_skip(ids, start_pos, all_logits, range, x_in, false)
+    }
+    fn forward_prompt_cuda_inner_skip(&mut self, ids: &[u32], start_pos: usize, all_logits: bool,
+                                 range: std::ops::Range<usize>, x_in: Option<&[f32]>, skip_head: bool) -> Res<(Vec<f32>, Vec<f32>)> {
+        if self.kv_k_lo.is_some() && range.start == 0 && range.end == self.layers.len() && x_in.is_none() && !skip_head {
             return self.forward_prompt_window_inner(ids, start_pos, all_logits);
         }
+        // skip_head (embedding seam) deliberately takes the plain path
+        // below: the windowed path returns no hidden rows, and embedding
+        // forwards are short (fresh KV per call), so the plain Q8 path
+        // is both correct and sufficient here.
         let t_count = ids.len();
         if t_count == 0 { return Err("empty prompt".into()); }
         if start_pos + t_count > self.kv_cap { return Err("kv cap exceeded".into()); }
@@ -1299,9 +1315,11 @@ impl CudaQwen2 {
             }
             self.common.add_inplace(&xbuf, &hbuf, t_count * embd)?;
         }
-        if range.end != self.layers.len() {
+        if range.end != self.layers.len() || skip_head {
             // Split-decode prefix on GPU (unused by current hybrid wiring,
             // which runs the prefix on CPU): hidden states back to host.
+            // skip_head (embedding seam): full range, no lm_head — same
+            // early return as CPU forward_prompt_inner.
             let x = self.common.stream.clone_dtoh(&xbuf).map_err(|e| e.to_string())?;
             return Ok((Vec::new(), x));
         }

@@ -9,7 +9,8 @@
 //! CPU-only in v1: CUDA registration deferred (trigger: CUDA phi3 graph
 //! with partial-rope + longrope factors; kernels.cu untouched by design).
 
-use crate::arch::qwen2::{do_matmat, do_matvec, do_rmsnorm, kv_accum, kv_dot, rmsnorm_into, softmax};
+use crate::arch::qwen2::{attn_par_on, do_matmat, do_matvec, do_rmsnorm, kv_accum, kv_dot,
+                         rmsnorm_into, run_attn_parallel, softmax, ATTN_PAR_MIN_POS, ATTN_PAR_MIN_WORK};
 use crate::config::ArchConfig;
 use crate::gguf::Model;
 use crate::quant;
@@ -199,6 +200,23 @@ impl<'m> Phi3<'m> {
                     &self.v[c * 32..(c + 1) * 32], &mut self.kv_v_codes[kv_off + c * 32..kv_off + (c + 1) * 32]);
             }
             let scale = (hd as f32).sqrt().recip();
+            // Parallel-heads decode attention (pool; bitwise vs serial).
+            // Phi3 has no SWA (config resolves all-Full) -> window 0.
+            if attn_par_on() && pos >= ATTN_PAR_MIN_POS && heads >= 2
+                && crate::pool::decode_threads() > 1 {
+                let lo = li * self.kv_cap * kv_dim;
+                let so = li * self.kv_cap * (kv_dim / 32);
+                run_attn_parallel(
+                    self.q.as_ptr() as usize, heads * hd, hd, heads * hd,
+                    unsafe { self.kv_k_codes.as_ptr().add(lo) } as usize,
+                    unsafe { self.kv_k_scales.as_ptr().add(so) } as usize,
+                    unsafe { self.kv_v_codes.as_ptr().add(lo) } as usize,
+                    unsafe { self.kv_v_scales.as_ptr().add(so) } as usize,
+                    self.attn.as_mut_ptr() as usize, 0, 0,
+                    self.kv_cap, kv_dim, hd, group,
+                    pos, 0, 1, heads, 0,
+                    scale, 0.0, true)?;
+            } else {
             for head in 0..heads {
                 let kvh = head / group;
                 let qb = head * hd;
@@ -219,6 +237,7 @@ impl<'m> Phi3<'m> {
                     let vs = &self.kv_v_scales[srow..srow + kv_dim / 32];
                     kv_accum(&mut self.attn[qb..qb + hd], p, vc, vs, kvh * hd, hd);
                 }
+            }
             }
             do_matvec(self.m, l.attn_output, &self.attn, &mut self.tmp, &mut self.ws)?;
             for i in 0..embd { self.x[i] += self.tmp[i]; }
@@ -320,6 +339,23 @@ impl<'m> Phi3<'m> {
                 }
             }
             let scale = (hd as f32).sqrt().recip();
+            // Parallel prefill attention (pool; bitwise vs serial).
+            let attn_work = t_count.saturating_mul(start_pos + t_count / 2);
+            if attn_par_on() && attn_work >= ATTN_PAR_MIN_WORK
+                && crate::pool::prefill_threads() > 1 {
+                let lo = li * self.kv_cap * kv_dim;
+                let so = li * self.kv_cap * (kv_dim / 32);
+                run_attn_parallel(
+                    q.as_ptr() as usize, q_dim, hd, q_dim,
+                    unsafe { self.kv_k_codes.as_ptr().add(lo) } as usize,
+                    unsafe { self.kv_k_scales.as_ptr().add(so) } as usize,
+                    unsafe { self.kv_v_codes.as_ptr().add(lo) } as usize,
+                    unsafe { self.kv_v_scales.as_ptr().add(so) } as usize,
+                    a.as_mut_ptr() as usize, 0, 0,
+                    self.kv_cap, kv_dim, hd, group,
+                    start_pos, 0, t_count, heads, 0,
+                    scale, 0.0, false)?;
+            } else {
             for t in 0..t_count {
                 let pos = start_pos + t;
                 for head in 0..heads {
@@ -344,6 +380,7 @@ impl<'m> Phi3<'m> {
                         kv_accum(&mut a[t * q_dim + qb..t * q_dim + qb + hd], p, vc, vs, kvh * hd, hd);
                     }
                 }
+            }
             }
             do_matmat(self.m, l.attn_output, &a, t_count, &mut h, &mut self.ws)?;
             for i in 0..t_count * embd { x[i] += h[i]; }

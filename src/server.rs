@@ -1207,7 +1207,7 @@ fn load_model(model_file: &'static Model, kv_cap_req: usize, cuda: bool) -> Resu
     // other arch still loads for generation and 400s on embed endpoints.
     let pooling = crate::arch::embed::pooling_of(model_file, &cfg)?;
     let embedder = if pooling != crate::arch::embed::Pooling::None
-        && matches!(cfg.arch.as_str(), "qwen2" | "qwen3" | "llama") {
+        && matches!(cfg.arch.as_str(), "qwen2" | "qwen3" | "llama" | "nomic-bert" | "bert") {
         let emb = crate::arch::embed::Embedder::new(model_file, cfg.clone(), kv_cap)?;
         eprintln!("loaded {} model {model_name} (pooling {}, dim {}, embed ctx {kv_cap})",
             if emb.is_reranker() { "reranker" } else { "embedding" },

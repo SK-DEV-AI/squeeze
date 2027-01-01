@@ -144,7 +144,7 @@ banner is first-person experimental/single-machine — keep it.
 
 ```sh
 cd /home/sk/inference-research/engine
-cargo test --release                                  # 124 pass + 2 integration; 17 ignored (GPU parity incl. kv-window KL tests + benches). Fixtures persisted under ../test-fixtures/ with loud asserts (silent-skip era fixed 2026-12-27; see STATUS debt ledger)
+cargo test --release                                  # 127 pass + 2 integration; 21 ignored (GPU parity incl. kv-window KL tests + benches). Fixtures persisted under ../test-fixtures/ with loud asserts (silent-skip era fixed 2026-12-27; see STATUS debt ledger)
 cargo test --release gpu_matches_cpu_logits -- --ignored --nocapture   # GPU parity (needs GPU+models)
 cargo build --release                                 # target-cpu=native via .cargo/config.toml
 ./target/release/squeeze inspect <model.gguf>         # arch/tensors/tokenizer, parse ms
@@ -162,7 +162,8 @@ SQUEEZE_REPACK=expanded | SQUEEZE_HUGEPAGE=1 (opt-in, measured null) | SQUEEZE_N
 SQUEEZE_KV_WINDOW=N (1=2048, min 512; windowed low-bit KV, qwen2 CUDA hd128/64, DEFAULT ON 2048/K7 since 2026-12-30, =0 escapes; graphs cover pre-window segment only) | SQUEEZE_KV_KBITS=7 (K7 cold tier default; 6 via =6)
 SQUEEZE_EMBED_F32=1 (exact f32 embed token loop) | SQUEEZE_EMBED_F32KV=1 (f32 KV with F32) | SQUEEZE_EMBED_Q8KV=1 (v1 Q8-KV embed) | SQUEEZE_EMBED_INT8ACT=1 | SQUEEZE_EMBED_TOKENLOOP=1 | SQUEEZE_EMBED_NO_EOS=1
 SQUEEZE_MMPROJ=<path> (--image fallback) | SQUEEZE_NO_HUGEPAGE=1 (escape) | SQUEEZE_NO_NFKC=1 (SPM identity normalize) | SQUEEZE_PERSIST_BLOCKS=k
-debug/test-only: SQUEEZE_REPACK_DEBUG=1 | SQUEEZE_VISION_PROFILE=1 | SQUEEZE_VISION_DUMP[_STAGES|_LAYERS]=<dir> | SQUEEZE_VISION_GELU_TABLE=1 (table GELU; default exact formula) | SQUEEZE_KVWIN_SKIP_CPU=1 (kv-window KL test)
+SQUEEZE_CPU_ATTN_PAR=0 (escape parallel CPU attention; default ON ≥512 pos) | SQUEEZE_CLI_PREFILL_CHUNK=<tokens> (CLI chunked-prefill override) | SQUEEZE_KV_DIRECT_ATTN=1 (window-prefill direct-kernel A/B escape) | SQUEEZE_Q35_GATED_BF16=1 (opt-in qwen35 gated-norm fusion) | SQUEEZE_CLOCK_LOCK_SM=<MHz> + SQUEEZE_CLOCK_LOCK_HELPER=<path> (opt-in NVML clock lock; helper also reads SQUEEZE_CLOCK_LOCK_ALLOW=1 internally)
+debug/test-only: SQUEEZE_REPACK_DEBUG=1 | SQUEEZE_VISION_PROFILE=1 | SQUEEZE_VISION_DEBUG=1 | SQUEEZE_VISION_DUMP[_STAGES|_LAYERS]=<dir> | SQUEEZE_VISION_GELU_TABLE=1 (table GELU; default exact formula) | SQUEEZE_KVWIN_SKIP_CPU=1 (kv-window KL test)
 ```
 
 Models on disk (`../models/`, 20 GGUFs): qwen2.5-0.5b-instruct-q4_k_m (469 MB) + q8_0,

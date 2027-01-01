@@ -20,12 +20,12 @@ Legend: ✅ applied+measured · 🟡 partial/env-only · ✗ measured null/rejec
 | Tokenizer dispatch (BPE/SPM per file; UGM ⬜ global gap) | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
 | CPU quant kernels (per type, incl. Q5_K/IQ4) | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | 🟡 Q8_0 measured, other quants ⬜ |
 | Phase-aware thread pool (12/12, measured) | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
-| CPU parallel-heads attention (pool job, default-on ≥512) | ✅ | ✅ | ✅ attn layers | ⬜ own loop (follow-up) | ✅ | ✅ | ⬜ own loops (follow-up) | ✅ via trunk |
+| CPU parallel-heads attention (pool job, default-on ≥512) | ✅ | ✅ | ✅ attn layers | ✅ (1.77–1.79×, bitwise) | ✅ | ✅ | ✗ already parallel in-tower (spawn share ≤0.14%, pool-ize below bar) | ✅ via trunk |
 | Sampling + repeat penalty | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | — |
 | Prefix-KV reuse (server) | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | — |
 | Prompt-lookup speculation (greedy, JSON-guarded) | ✅ | ✅ | 🟡 hybrids excluded by design | ✅ | ⬜ | ✅ | — | — |
 | Safetensors→GGUF converter | ✅ | ✅ | ⬜ | ✅ | ⬜ | ✅ | 🟡 text-only (gemma3) | ⬜ |
-| Q8_0 KV (CPU f16-scales / CUDA f32-scales) | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | 🟡 CPU: f32-KV batched is default (0.999-class cosine); Q8 KV env-only (`SQUEEZE_EMBED_Q8KV=1`); — CUDA |
+| Q8_0 KV (CPU f16-scales / CUDA f32-scales) | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | 🟡 CPU f32-KV batched default (0.999-class); CUDA embedder env-opt-in only (Q8-KV ceiling 0.9971 mean — f32-KV CUDA kernel is the trigger) |
 
 ## Per-family CUDA (port + measure each time — never assume transfer)
 
@@ -54,9 +54,9 @@ Legend: ✅ applied+measured · 🟡 partial/env-only · ✗ measured null/rejec
 | Vision SigLIP+projector (CPU encode ~42s post-hardening; CUDA embd hook landed — override rows via copy_rows_dequant launches, server CUDA answer byte-identical to CPU) | gemma3-4b only | new VLM = new tower research; remaining: token-prefix parity is inherent class (STATUS multimodal bullet) |
 | Gemma4 vision tower (dyn-res bicubic, ClippableLinear projector; encode 2.6s; CPU+CUDA hooks) | gemma4 E2B (E4B untested — no mmproj on disk) | audio tower = separate streaming-conformer lane (design in finalready) |
 | Embedding pooling (last-token ✅ measured / mean+CLS 🟡 unit-tested, ⬜ real-file) | embed.rs; RANK decoder head ✅ (Qwen3-Reranker) | BERT-family encoders (mean/CLS) = v2 candidate (nomic/minilm/bge) |
-| Bidirectional attention encoder | ⬜ none | BERT/XLM-R families need new encoder module; pooling code ready |
+| Bidirectional attention encoder | ✅ nomic-bert/bert CPU (src/arch/bert.rs, WordPiece, mean pooling; cosine ≥0.99935 vs llama.cpp on 8 texts) | CUDA BERT encoder not implemented; CUDA embedder remains Qwen-trunk only, env-opt-in |
 | NoPE layers (rope-free every Nth) | SmolLM3-3B CPU (fork of qwen2 trunk) | CUDA via interleaved-rope kernel mode (trigger) |
-| Longrope (short/long factor switch by ctx) | Phi-4-mini CPU (new phi3.rs module; exact 64/64 @ctx4096+8192) | CUDA phi3 deferred (trigger) |
+| Longrope (short/long factor switch by ctx) | Phi-4-mini CPU (new phi3.rs module; exact 64/64 @ctx4096+8192; attn-par ported 1.67–1.84× bitwise) | CUDA phi3 deferred (trigger) |
 | Interleaved rope pairing (llama) | ✅ CPU (config-driven `rope_interleaved`) | CUDA llama arm still halves — wrong on CUDA llama files until kernel mode (STATUS debt) |
 | Recall@k harness (embeddings yardstick) | ✅ bench/recall.py (FiQA subset; default ≡ HF recall) | standing eval for any future embedder change |
 | Skip-logits trunk forward (embed waste) | ✅ −156 MB RSS, bitwise-identical outputs | generation path untouched (flag defaults off there) |

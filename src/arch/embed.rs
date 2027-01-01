@@ -14,9 +14,14 @@
 //! (last-token row -> cls_out -> softmax -> prob of the "yes" label) and
 //! HF's Qwen3-Reranker recipe (log_softmax over the yes/no logits).
 //!
-//! CPU-only by design (brief: CPU-first, no new kernels). The trunk
+//! CPU by default (brief: CPU-first, no new kernels). The trunk
 //! forward runs with skip-logits (`forward_prompt_hidden`): no lm_head
 //! matvec is computed for embedding sequences (v1 discarded one).
+//! `SQUEEZE_EMBED_CUDA=1` routes the trunk through CudaQwen2
+//! (`forward_prompt_cuda_hidden`, cuda-embed lane): parity vs the CPU
+//! default is capped by the trunk's Q8_0 device KV (measured mean
+//! ~0.997 class — below the 0.999 bar the CPU f32-KV default meets),
+//! so it stays env-opt-in until an f32-KV CUDA attention exists.
 //!
 //! Compute modes (env-selected):
 //! - default (hardening lane): `hidden_batched_f32kv` — trunk int8-act
@@ -40,6 +45,7 @@
 //! `SQUEEZE_EMBED_INT8ACT=1` (with F32) swaps the scalar f32 dots for the
 //! trunk int8 kernels — the candidate-B measurement path.
 
+use crate::arch::bert::BertEncoder;
 use crate::arch::qwen2::{rmsnorm_into, Qwen2};
 use crate::config::ArchConfig;
 use crate::gguf::Model;
@@ -179,9 +185,20 @@ pub fn format_rerank_prompt(tmpl: &str, query: &str, document: &str) -> String {
 /// `tokenizer.chat_template.rerank` (the ggml-org GGUF does).
 pub const HF_RERANK_TEMPLATE: &str = "<|im_start|>system\nJudge whether the Document meets the requirements based on the Query and the Instruct provided. Note that the answer can only be \"yes\" or \"no\".<|im_end|>\n<|im_start|>user\n<Instruct>: Given a web search query, retrieve relevant passages that answer the query\n<Query>: {query}\n<Document>: {document}<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n";
 
+/// Trunk dispatch: decoder trunk (Qwen3-Embedding/Reranker, existing
+/// path, unchanged) vs BERT-family encoder (nomic-bert/bert, CPU).
+pub enum Trunk<'m> {
+    Qwen(Qwen2<'m>),
+    Bert(BertEncoder<'m>),
+}
+
 pub struct Embedder<'m> {
     model: &'m Model,
-    inner: Qwen2<'m>,
+    trunk: Trunk<'m>,
+    /// Lazily constructed CUDA trunk for SQUEEZE_EMBED_CUDA mode
+    /// (cuda-embed lane; Qwen trunk only): construction uploads all
+    /// weights, so it is cached across calls instead of rebuilt per sequence.
+    cuda_inner: Option<crate::arch::cuda_qwen2::CudaQwen2>,
     cfg: ArchConfig,
     pooling: Pooling,
     embd: usize,
@@ -212,6 +229,24 @@ impl<'m> Embedder<'m> {
             return Err(format!("not an embedding/reranker model: no {}.pooling_type in GGUF", cfg.arch));
         }
         let embd = cfg.embedding_length as usize;
+        // BERT-family encoder path (nomic-bert/bert): bidirectional
+        // encoder trunk, no output_norm/cls head; pooling from GGUF.
+        if cfg.arch == "nomic-bert" || cfg.arch == "bert" {
+            if pooling == Pooling::Rank {
+                return Err("bert: rank pooling (reranker) not supported".into());
+            }
+            let bert = BertEncoder::new(m, &cfg)?;
+            return Ok(Embedder {
+                model: m, trunk: Trunk::Bert(bert), cuda_inner: None, cfg, pooling, embd, kv_cap,
+                output_norm: 0, cls_out: None, cls_labels: Vec::new(),
+                add_eos: m.get_bool("tokenizer.ggml.add_eos_token").unwrap_or(false),
+                rerank_template: None, ws: quant::Workspace::new(), layers: Vec::new(),
+                tok_embd: 0,
+                kvf_k_f32: Vec::new(), kvf_v_f32: Vec::new(),
+                kvf_k_codes: Vec::new(), kvf_k_scales: Vec::new(),
+                kvf_v_codes: Vec::new(), kvf_v_scales: Vec::new(),
+            });
+        }
         let idx = |name: &str| -> Res<usize> {
             m.tensors().iter().position(|t| t.name == name)
                 .ok_or_else(|| format!("missing tensor {name}"))
@@ -237,7 +272,7 @@ impl<'m> Embedder<'m> {
         let tok_embd = idx("token_embd.weight")?;
         let inner = Qwen2::new(m, cfg.clone(), kv_cap)?;
         Ok(Embedder {
-            model: m, inner, cfg, pooling, embd, kv_cap, output_norm,
+            model: m, trunk: Trunk::Qwen(inner), cuda_inner: None, cfg, pooling, embd, kv_cap, output_norm,
             cls_out, cls_labels, add_eos, rerank_template,
             ws: quant::Workspace::new(), layers, tok_embd,
             kvf_k_f32: Vec::new(), kvf_v_f32: Vec::new(),
@@ -731,23 +766,69 @@ impl<'m> Embedder<'m> {
     /// Forward + final RMSNorm for every position -> rows [T][embd].
     /// (Norming every row is O(T*embd) and trivial next to the trunk.)
     fn normed_hidden(&mut self, ids: &[u32]) -> Res<Vec<f32>> {
+        // BERT-family encoder: rows are already post-final-LN (last
+        // layer's layer_output_norm); no output_norm RMSNorm applies.
+        if matches!(self.trunk, Trunk::Bert(_)) {
+            let Trunk::Bert(b) = &mut self.trunk else { unreachable!() };
+            let x = b.forward(ids)?;
+            if x.len() != ids.len() * self.embd {
+                return Err(format!("bert hidden rows {} != {}*{}", x.len(), ids.len(), self.embd));
+            }
+            return Ok(x);
+        }
         let nl = self.cfg.block_count as usize;
         // Mode precedence: F32 (scalar exact-ish token loop) >
-        // TOKENLOOP (trunk matvec, Q8 KV) > Q8KV (trunk batched, Q8 KV)
+        // TOKENLOOP (trunk matvec, Q8 KV) > CUDA (trunk batched, Q8 KV —
+        // env opt-in, parity-capped) > Q8KV (trunk batched, Q8 KV)
         // > default batched f32-KV. See module header.
         let x = if std::env::var_os("SQUEEZE_EMBED_F32").is_some() {
             self.hidden_f32(ids)?
         } else if std::env::var_os("SQUEEZE_EMBED_TOKENLOOP").is_some() {
+            let Trunk::Qwen(inner) = &mut self.trunk else { unreachable!() };
             let mut acc = vec![0.0f32; ids.len() * self.embd];
             for (pos, &id) in ids.iter().enumerate() {
-                self.inner.embed_pos(id, pos)?;
-                self.inner.run_layers(0..nl, pos)?;
-                acc[pos * self.embd..(pos + 1) * self.embd].copy_from_slice(&self.inner.take_hidden());
+                inner.embed_pos(id, pos)?;
+                inner.run_layers(0..nl, pos)?;
+                acc[pos * self.embd..(pos + 1) * self.embd].copy_from_slice(&inner.take_hidden());
             }
             acc
+        } else if std::env::var_os("SQUEEZE_EMBED_CUDA").is_some()
+            && std::env::var_os("SQUEEZE_CUDA").is_some_and(|v| v != "0") {
+            // CUDA trunk via the hidden seam; Q8 device KV caps parity
+            // below the CPU f32-KV default (see module header) — loud
+            // construction errors name the cause, never silent vectors.
+            if self.cuda_inner.is_none() {
+                let cfg2 = self.cfg.clone();
+                // Window-KV ring buffers are sized for generation reuse;
+                // the plain prompt path's per-layer KV slices assume
+                // linear rows and panic (slice_mut unwrap) against
+                // ring-sized buffers. Embedding forwards are fresh-KV
+                // per call (short inputs), so disable ring for this
+                // construction only (serialized by the server model
+                // mutex / single-threaded CLI).
+                let prev_win = std::env::var_os("SQUEEZE_KV_WINDOW");
+                // SAFETY: embed calls are serialized (server model mutex /
+                // single-threaded CLI); no other thread reads the env here.
+                unsafe { std::env::set_var("SQUEEZE_KV_WINDOW", "0"); }
+                let gpu_new = crate::arch::cuda_qwen2::CudaQwen2::new(self.model, cfg2, self.kv_cap);
+                unsafe {
+                    match prev_win {
+                        Some(v) => std::env::set_var("SQUEEZE_KV_WINDOW", v),
+                        None => std::env::remove_var("SQUEEZE_KV_WINDOW"),
+                    }
+                }
+                self.cuda_inner = Some(gpu_new.map_err(|e| format!("CUDA embedder unavailable: {e}"))?);
+            }
+            self.cuda_inner.as_mut().unwrap().forward_prompt_cuda_hidden(ids, 0)?
+        } else if std::env::var_os("SQUEEZE_EMBED_CUDA").is_some()
+            && std::env::var_os("SQUEEZE_CUDA").is_none() {
+            return Err("SQUEEZE_EMBED_CUDA=1 requires SQUEEZE_CUDA=1 (CUDA embedder opt-in)".into());
         } else if std::env::var_os("SQUEEZE_EMBED_Q8KV").is_some() {
             // v1 default: skip-logits trunk forward, Q8_0 KV.
-            self.inner.forward_prompt_hidden(ids, 0)?
+            match &mut self.trunk {
+                Trunk::Qwen(inner) => inner.forward_prompt_hidden(ids, 0)?,
+                Trunk::Bert(_) => unreachable!(),
+            }
         } else {
             self.hidden_batched_f32kv(ids)?
         };
@@ -772,7 +853,9 @@ impl<'m> Embedder<'m> {
         const EMBED_BATCH_TOKENS: usize = 1024;
         let default_batched = std::env::var_os("SQUEEZE_EMBED_F32").is_none()
             && std::env::var_os("SQUEEZE_EMBED_TOKENLOOP").is_none()
-            && std::env::var_os("SQUEEZE_EMBED_Q8KV").is_none();
+            && std::env::var_os("SQUEEZE_EMBED_Q8KV").is_none()
+            && std::env::var_os("SQUEEZE_EMBED_CUDA").is_none()
+            && matches!(self.trunk, Trunk::Qwen(_)); // BERT: sequential per-seq forwards
         if default_batched && !seqs.is_empty() {
             for s in seqs { self.check_len(s)?; }
             let mut out: Vec<Vec<f32>> = Vec::with_capacity(seqs.len());
