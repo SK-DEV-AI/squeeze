@@ -17,11 +17,13 @@
 //! CPU by default (brief: CPU-first, no new kernels). The trunk
 //! forward runs with skip-logits (`forward_prompt_hidden`): no lm_head
 //! matvec is computed for embedding sequences (v1 discarded one).
-//! `SQUEEZE_EMBED_CUDA=1` routes the trunk through CudaQwen2
-//! (`forward_prompt_cuda_hidden`, cuda-embed lane): parity vs the CPU
-//! default is capped by the trunk's Q8_0 device KV (measured mean
-//! ~0.997 class — below the 0.999 bar the CPU f32-KV default meets),
-//! so it stays env-opt-in until an f32-KV CUDA attention exists.
+//! CUDA trunk (`forward_prompt_cuda_hidden_f32kv`, feat/cuda-embed-f32kv):
+//! DEFAULT-ON whenever CUDA is requested (`SQUEEZE_CUDA=1` / server
+//! `--cuda`); `SQUEEZE_EMBED_CUDA=0` escapes to the CPU path. The trunk
+//! uses an embed-only exact-f32-KV attention kernel (fresh KV per call),
+//! meeting the CPU-default ≥0.999-class parity the Q8-KV CUDA trunk
+//! missed (0.997 class, CUDA-EMBED-REPORT). Explicit
+//! `SQUEEZE_EMBED_CUDA=1` without `SQUEEZE_CUDA` is a loud error.
 //!
 //! Compute modes (env-selected):
 //! - default (hardening lane): `hidden_batched_f32kv` — trunk int8-act
@@ -190,6 +192,15 @@ pub const HF_RERANK_TEMPLATE: &str = "<|im_start|>system\nJudge whether the Docu
 pub enum Trunk<'m> {
     Qwen(Qwen2<'m>),
     Bert(BertEncoder<'m>),
+}
+
+/// CUDA embedder gate: on whenever CUDA is requested server/CLI-wide
+/// (`SQUEEZE_CUDA` set and != "0"), unless explicitly escaped with
+/// `SQUEEZE_EMBED_CUDA=0`. Diagnostic CPU env modes (F32/TOKENLOOP/Q8KV)
+/// keep precedence in `normed_hidden`.
+fn cuda_embed_wanted() -> bool {
+    std::env::var_os("SQUEEZE_CUDA").is_some_and(|v| v != "0")
+        && std::env::var("SQUEEZE_EMBED_CUDA").map(|v| v != "0").unwrap_or(true)
 }
 
 pub struct Embedder<'m> {
@@ -792,11 +803,10 @@ impl<'m> Embedder<'m> {
                 acc[pos * self.embd..(pos + 1) * self.embd].copy_from_slice(&inner.take_hidden());
             }
             acc
-        } else if std::env::var_os("SQUEEZE_EMBED_CUDA").is_some()
-            && std::env::var_os("SQUEEZE_CUDA").is_some_and(|v| v != "0") {
-            // CUDA trunk via the hidden seam; Q8 device KV caps parity
-            // below the CPU f32-KV default (see module header) — loud
-            // construction errors name the cause, never silent vectors.
+        } else if cuda_embed_wanted() {
+            // CUDA trunk via the hidden seam with exact f32 KV
+            // (parity class of the CPU default — see module header);
+            // loud construction errors name the cause, never silent vectors.
             if self.cuda_inner.is_none() {
                 let cfg2 = self.cfg.clone();
                 // Window-KV ring buffers are sized for generation reuse;
@@ -819,10 +829,10 @@ impl<'m> Embedder<'m> {
                 }
                 self.cuda_inner = Some(gpu_new.map_err(|e| format!("CUDA embedder unavailable: {e}"))?);
             }
-            self.cuda_inner.as_mut().unwrap().forward_prompt_cuda_hidden(ids, 0)?
-        } else if std::env::var_os("SQUEEZE_EMBED_CUDA").is_some()
+            self.cuda_inner.as_mut().unwrap().forward_prompt_cuda_hidden_f32kv(ids, 0)?
+        } else if std::env::var("SQUEEZE_EMBED_CUDA").map(|v| v != "0").unwrap_or(false)
             && std::env::var_os("SQUEEZE_CUDA").is_none() {
-            return Err("SQUEEZE_EMBED_CUDA=1 requires SQUEEZE_CUDA=1 (CUDA embedder opt-in)".into());
+            return Err("SQUEEZE_EMBED_CUDA=1 requires SQUEEZE_CUDA=1 (CUDA embedder requested explicitly)".into());
         } else if std::env::var_os("SQUEEZE_EMBED_Q8KV").is_some() {
             // v1 default: skip-logits trunk forward, Q8_0 KV.
             match &mut self.trunk {
@@ -854,7 +864,7 @@ impl<'m> Embedder<'m> {
         let default_batched = std::env::var_os("SQUEEZE_EMBED_F32").is_none()
             && std::env::var_os("SQUEEZE_EMBED_TOKENLOOP").is_none()
             && std::env::var_os("SQUEEZE_EMBED_Q8KV").is_none()
-            && std::env::var_os("SQUEEZE_EMBED_CUDA").is_none()
+            && !cuda_embed_wanted()
             && matches!(self.trunk, Trunk::Qwen(_)); // BERT: sequential per-seq forwards
         if default_batched && !seqs.is_empty() {
             for s in seqs { self.check_len(s)?; }

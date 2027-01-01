@@ -111,7 +111,7 @@ impl CudaQwen2 {
         let fns = crate::arch::cuda_common::load_fns(&module, &[
             "gemv_kernel", "copy_dequant_kernel", "rmsnorm_kernel", "add_bias_kernel",
             "add_inplace_kernel", "silu_mul_kernel", "copy_f32_kernel", "rope_kernel", "rope_kernel_il",
-            "attn_kernel_q8", "attn_batched_kernel_q8", "attn_fa2_kernel_q8_128", "attn_fa2_kernel_q8_256", "attn_split_kernel_q8_128", "attn_split_kernel_q8_256", "attn_split_combine_kernel", "attn_kernel_q8s128", "quantize_q8_batched_kernel", "quantize_q8_kernel", "gemv_int8_kernel", "gemv_q6k_int8_kernel",
+            "attn_kernel_q8", "attn_batched_kernel_q8", "attn_fa2_kernel_q8_128", "attn_fa2_kernel_q8_256", "attn_split_kernel_q8_128", "attn_split_kernel_q8_256", "attn_split_combine_kernel", "attn_kernel_q8s128", "quantize_q8_batched_kernel", "quantize_q8_kernel", "gemv_int8_kernel", "gemv_q6k_int8_kernel", "attn_batched_f32_kernel",
             "kv_demote_ring_k6_kernel", "kv_demote_ring_v5_kernel", "attn_split_lo_kernel_q8_128", "attn_split_q8off_kernel_q8_128", "attn_split_lo_kernel_q8_64", "attn_split_q8off_kernel_q8_64",
             "kv_demote_ring_k7_kernel", "attn_split_lo7_kernel_q8_128", "attn_split_lo7_kernel_q8_64",
             "kv_store_ring_k6_kernel", "kv_store_ring_k7_kernel", "kv_store_ring_v5_kernel",
@@ -862,7 +862,21 @@ impl CudaQwen2 {
     /// device KV (not the CPU default's exact f32 KV — see embed.rs mode
     /// docs for the measured parity consequence).
     pub fn forward_prompt_cuda_hidden(&mut self, ids: &[u32], start_pos: usize) -> Res<Vec<f32>> {
-        Ok(self.forward_prompt_cuda_inner_skip(ids, start_pos, false, 0..self.layers.len(), None, true)?.1)
+        Ok(self.forward_prompt_cuda_inner_skip(ids, start_pos, false, 0..self.layers.len(), None, true, false)?.1)
+    }
+    /// Embed-only hidden rows with exact f32 KV (feat/cuda-embed-f32kv):
+    /// attention reads this call's own f32 K/V buffers via
+    /// `attn_batched_f32_kernel` instead of the Q8_0 device KV, matching
+    /// the CPU default's exact-KV numerics class (embeddings-lane
+    /// REPORT2: Q8 KV is the dominant parity error term). Contract:
+    /// single-shot fresh sequence — `start_pos` must be 0 (loud error
+    /// otherwise) and the Q8 KV buffers are neither read nor written.
+    /// Generation entry points never take this path.
+    pub fn forward_prompt_cuda_hidden_f32kv(&mut self, ids: &[u32], start_pos: usize) -> Res<Vec<f32>> {
+        if start_pos != 0 {
+            return Err("cuda embed f32-KV forward requires start_pos=0 (single-shot fresh KV)".into());
+        }
+        Ok(self.forward_prompt_cuda_inner_skip(ids, start_pos, false, 0..self.layers.len(), None, true, true)?.1)
     }
     /// Batched prompt over a layer range (split decode). With x_in=None the
     /// embedding is computed here; returns (logits-if-final-range, hidden).
@@ -1269,10 +1283,10 @@ impl CudaQwen2 {
 
     fn forward_prompt_cuda_inner(&mut self, ids: &[u32], start_pos: usize, all_logits: bool,
                                  range: std::ops::Range<usize>, x_in: Option<&[f32]>) -> Res<(Vec<f32>, Vec<f32>)> {
-        self.forward_prompt_cuda_inner_skip(ids, start_pos, all_logits, range, x_in, false)
+        self.forward_prompt_cuda_inner_skip(ids, start_pos, all_logits, range, x_in, false, false)
     }
     fn forward_prompt_cuda_inner_skip(&mut self, ids: &[u32], start_pos: usize, all_logits: bool,
-                                 range: std::ops::Range<usize>, x_in: Option<&[f32]>, skip_head: bool) -> Res<(Vec<f32>, Vec<f32>)> {
+                                 range: std::ops::Range<usize>, x_in: Option<&[f32]>, skip_head: bool, f32_kv: bool) -> Res<(Vec<f32>, Vec<f32>)> {
         if self.kv_k_lo.is_some() && range.start == 0 && range.end == self.layers.len() && x_in.is_none() && !skip_head {
             return self.forward_prompt_window_inner(ids, start_pos, all_logits);
         }
@@ -1311,7 +1325,7 @@ impl CudaQwen2 {
         let mut hbf16 = if bf16act { alloc16(t_count * embd)? } else { alloc16(0)? };
         let mut abf16 = if bf16act { alloc16(t_count * q_dim)? } else { alloc16(0)? };
         let mut mbf16 = if bf16act { alloc16(t_count * ff)? } else { alloc16(0)? };
-        let fa2_ok = (hd == 128 || hd == 256) && std::env::var_os("SQUEEZE_NO_FA2").is_none();
+        let fa2_ok = !f32_kv && (hd == 128 || hd == 256) && std::env::var_os("SQUEEZE_NO_FA2").is_none();
         let fa2_bf16 = bf16act && fa2_ok;
         // embedding rows (or caller-provided hidden states for split decode)
         if let Some(xin) = x_in {
@@ -1373,8 +1387,10 @@ impl CudaQwen2 {
                 crate::launch!(self.common, gname, ((pairs_k + BLOCK - 1) / BLOCK, 1, 1), BLOCK, 0,
                         [&mut kbuf, &kh_i, &hd_i, &pos_i, if use_swa_rope { self.freqs_swa_dev.as_ref().unwrap() } else { &self.freqs_main_dev }, &attn_f, &stride_k, &pairs_k_i]);
             }
-            // kv store batched (Q8_0 quantize)
-            {
+            // kv store batched (Q8_0 quantize). Skipped on the embed
+            // f32-KV path: kbuf/vbuf already hold this call's exact f32
+            // K/V and the f32 attention kernel reads them directly.
+            if !f32_kv {
                 let loff = li * self.kv_cap * kv_dim + start_pos * kv_dim;
                 let soff = li * self.kv_cap * (kv_dim / 32) + start_pos * (kv_dim / 32);
                 let (t_i, kvd_i) = (t_count as i32, kv_dim as i32);
@@ -1404,7 +1420,12 @@ impl CudaQwen2 {
                 // kernel fallback for other head dims.
                 let swin = self.cfg.layer_window(li).map(|w| w as i32).unwrap_or(0);
                 let softcap0 = 0.0f32;
-                if fa2_ok {
+                if f32_kv {
+                    // Embed-only exact-f32 attention over this call's
+                    // kbuf/vbuf (start_pos=0 enforced by the entry point).
+                    crate::launch!(self.common, "attn_batched_f32_kernel", (heads as u32, t_count as u32, 1), 128, 0,
+                            [&qbuf, &kbuf, &vbuf, &mut abuf, &pos_i, &hd_i, &group, &kvd_i, &scale, &embd_i, &swin, &softcap0]);
+                } else if fa2_ok {
                     let t_i = t_count as i32;
                     // Query-block variant (SQUEEZE_FA2_QB=32|48, hd128 only):
                     // same per-query accumulation order, KV tiles staged

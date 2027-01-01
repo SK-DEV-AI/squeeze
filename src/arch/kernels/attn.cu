@@ -942,3 +942,73 @@ extern "C" __global__ void gemv_q4k_int8_kernel(const uint8_t* __restrict__ w, c
     if (lane == 0) y[row] = acc;
 }
 
+
+// ---- Embed-only f32-KV batched attention (2026-12-29, feat/cuda-embed-f32kv) ----
+// Direct online-softmax over exact f32 K/V buffers of ONE forward call
+// (token-major [T][kv_dim]); mirrors attn_batched_kernel_q8's structure
+// (128-position tiles, same rescale order) minus Q8 scales. Used only by
+// the embedding trunk's skip-head hidden forward, where each call is a
+// fresh single-shot sequence (start_pos=0 enforced host-side) so the
+// call's own f32 K/V buffers ARE the whole KV history — no persistent
+// KV cache needed. Grid (heads, T), block 128; 4 accumulators cover
+// hd up to 1024. Generation paths never launch this kernel.
+extern "C" __global__ void attn_batched_f32_kernel(const float* __restrict__ q, const float* __restrict__ k,
+                                                   const float* __restrict__ v, float* __restrict__ out,
+                                                   int pos0, int hd, int group, int kv_dim, float scale,
+                                                   int qstride, int swa_window, float softcap) {
+    __shared__ float scores[128];
+    __shared__ float red[4];
+    int head = blockIdx.x;
+    int ttoken = blockIdx.y;
+    int pos = pos0 + ttoken;
+    int kvh = (head / group) * hd;
+    int tid = threadIdx.x;
+    const float* qh = q + (size_t)ttoken * qstride + head * hd;
+    float m = -1e30f, l = 0.0f;
+    float accs[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    int start0 = (swa_window > 0 && pos - swa_window + 1 > 0) ? pos - swa_window + 1 : 0;
+    // Buffers are local to this call: local index = global pos - pos0.
+    int lstart = start0 - pos0;
+    if (lstart < 0) lstart = 0;
+    for (int base = lstart; base <= ttoken; base += 128) {
+        int tt = base + tid;
+        if (tt <= ttoken) {
+            const float* krow = k + (size_t)tt * kv_dim + kvh;
+            float s = 0.0f;
+            #pragma unroll 8
+            for (int j = 0; j < hd; ++j) s += qh[j] * krow[j];
+            { float ss = s * scale; scores[tid] = (softcap > 0.0f) ? softcap * tanhf(ss / softcap) : ss; }
+        } else {
+            scores[tid] = -1e30f;
+        }
+        float tmax = block_reduce_max_128(scores[tid], red);
+        float newm = fmaxf(m, tmax);
+        float alpha = (m <= -1e29f) ? 0.0f : expf(m - newm);
+        accs[0] *= alpha; accs[1] *= alpha; accs[2] *= alpha; accs[3] *= alpha; l *= alpha;
+        float p = (tt <= ttoken) ? expf(scores[tid] - newm) : 0.0f;
+        scores[tid] = p;
+        l += block_reduce_sum_128(p, red);
+        m = newm;
+        __syncthreads();
+        for (int tti = 0; tti < 128; ++tti) {
+            int tt2 = base + tti;
+            if (tt2 > ttoken) break;
+            float pp = scores[tti];
+            if (pp == 0.0f) continue;
+            const float* vrow = v + (size_t)tt2 * kv_dim + kvh;
+            for (int jb = 0; jb < hd; jb += 256) {
+                int jj0 = jb + tid, jj1 = jb + tid + 128;
+                if (jj0 < hd) accs[(jb >> 8) * 2 + 0] += pp * vrow[jj0];
+                if (jj1 < hd) accs[(jb >> 8) * 2 + 1] += pp * vrow[jj1];
+            }
+        }
+        __syncthreads();
+    }
+    float inv = (l > 0.0f) ? 1.0f / l : 0.0f;
+    float* orow = out + (size_t)ttoken * qstride + head * hd;
+    for (int jb = 0; jb < hd; jb += 256) {
+        int jj0 = jb + tid, jj1 = jb + tid + 128;
+        if (jj0 < hd) orow[jj0] = accs[(jb >> 8) * 2 + 0] * inv;
+        if (jj1 < hd) orow[jj1] = accs[(jb >> 8) * 2 + 1] * inv;
+    }
+}
