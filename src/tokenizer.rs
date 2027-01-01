@@ -17,7 +17,7 @@ pub enum PreType { Gpt2, Qwen2, Llama3, Gpt4o }
 /// (`llama` GGUF model: score-priority merges over UTF-8 chars, ▁-escaped
 /// spaces, `<0xXX>` byte-fallback tokens).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TokKind { Bpe, Spm }
+pub enum TokKind { Bpe, Spm, Wpm }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PrependScheme { Never, First, Always }
@@ -107,6 +107,54 @@ fn gpt2_byte_maps() -> ([char; 256], HashMap<char, u8>) {
     (encoder, decoder)
 }
 
+/// BERT WordPiece basic pre-tokenization (llama.cpp WPM `preprocess`):
+/// NFD + strip combining marks + lowercase (normalizer defaults
+/// lowercase/strip=true when GGUF carries no normalizer keys), whitespace
+/// split, punctuation/symbol/CJK chars as single-char words, control and
+/// U+FFFD dropped. Punctuation approximation: non-alphanumeric,
+/// non-whitespace chars (std has no unicode category tables; validated
+/// end-to-end against llama-server /tokenize ids on the oracle texts).
+fn preprocess_wpm(text: &str) -> Vec<String> {
+    let is_accent_mark = |c: char| {
+        let u = c as u32;
+        (0x0300..=0x036F).contains(&u) || (0x1AB0..=0x1AFF).contains(&u)
+            || (0x1DC0..=0x1DFF).contains(&u) || (0x20D0..=0x20FF).contains(&u)
+            || (0xFE20..=0xFE2F).contains(&u)
+    };
+    let is_cjk = |c: char| {
+        let u = c as u32;
+        (0x04E00..=0x09FFF).contains(&u) || (0x03400..=0x04DBF).contains(&u)
+            || (0x20000..=0x2A6DF).contains(&u) || (0x2A700..=0x2B73F).contains(&u)
+            || (0x2B740..=0x2B81F).contains(&u) || (0x2B920..=0x2CEAF).contains(&u)
+            || (0x0F900..=0x0FAFF).contains(&u) || (0x2F800..=0x2FA1F).contains(&u)
+    };
+    let mut words: Vec<String> = vec![String::new()];
+    for c0 in text.nfd() {
+        if c0.is_whitespace() {
+            if !words.last().unwrap().is_empty() { words.push(String::new()); }
+            continue;
+        }
+        if c0 == '\0' || c0 == '\u{FFFD}' || c0.is_control() || is_accent_mark(c0) {
+            continue;
+        }
+        let mut lowered = c0.to_lowercase();
+        let c = lowered.next().unwrap_or(c0);
+        let _ = lowered.next();
+        let single = !c.is_alphanumeric() || is_cjk(c);
+        if single {
+            if !words.last().unwrap().is_empty() { words.push(String::new()); }
+            let mut s = String::new();
+            s.push(c);
+            words.last_mut().unwrap().push_str(&s);
+            words.push(String::new());
+        } else {
+            words.last_mut().unwrap().push(c);
+        }
+    }
+    if words.last().map(|w| w.is_empty()).unwrap_or(false) { words.pop(); }
+    words
+}
+
 impl<'a> Tokenizer<'a> {
     pub fn from_model(m: &'a Model) -> GResult<Self> {
         let tokens: Vec<&'a [u8]> = m.string_array("tokenizer.ggml.tokens")
@@ -117,6 +165,7 @@ impl<'a> Tokenizer<'a> {
         let eos = m.get_u64("tokenizer.ggml.eos_token_id").map(|v| v as u32);
         let kind = match m.get_str("tokenizer.ggml.model") {
             Some("llama") | Some("gemma4") => TokKind::Spm,
+            Some("bert") => TokKind::Wpm,
             _ => TokKind::Bpe,
         };
         // `pre` only matters for BPE; SPM GGUFs may carry "default" (llama.cpp
@@ -134,7 +183,7 @@ impl<'a> Tokenizer<'a> {
             }
         };
         // llama.cpp defaults: SPM and llama3-BPE add BOS unless the file says otherwise.
-        let bos_default = kind == TokKind::Spm || pre == PreType::Llama3;
+        let bos_default = kind == TokKind::Spm || kind == TokKind::Wpm || pre == PreType::Llama3;
         let add_bos = m.get_bool("tokenizer.ggml.add_bos_token").unwrap_or(bos_default);
         let scores = if kind == TokKind::Spm {
             match m.f32_array("tokenizer.ggml.scores") {
@@ -197,6 +246,7 @@ impl<'a> Tokenizer<'a> {
 
     pub fn encode(&mut self, text: &str, add_special: bool) -> Vec<u32> {
         if self.kind == TokKind::Spm { return self.encode_spm(text, add_special); }
+        if self.kind == TokKind::Wpm { return self.encode_wpm(text, add_special); }
         let mut out: Vec<u32> = Vec::new();
         if add_special && self.add_bos {
             if let Some(b) = self.bos_id { out.push(b); }
@@ -276,6 +326,49 @@ impl<'a> Tokenizer<'a> {
     // Semantics mirror llama.cpp's llm_tokenizer_spm_session: UTF-8 char
     // symbols, priority-queue merges by token score (highest first, ties by
     // leftmost), unknown spans resegmented to <0xXX> byte tokens.
+    /// WordPiece (llama.cpp `llama_tokenizer_wpm_session` semantics):
+    /// preprocess (NFD + strip accents + lowercase, whitespace split,
+    /// punctuation/symbol/CJK chars as single-char words), then greedy
+    /// longest-match over "▁"+word against the vocab (GGUF bert vocabs are
+    /// stored ▁-prefixed with bare continuations). Unmatched word → one UNK
+    /// (partial matches discarded). BOS prepended and SEP ([SEP]=eos_id)
+    /// appended when add_special (llama.cpp bert `add_sep = true`).
+    fn encode_wpm(&self, text: &str, add_special: bool) -> Vec<u32> {
+        let mut out: Vec<u32> = Vec::new();
+        if add_special && self.add_bos {
+            if let Some(b) = self.bos_id { out.push(b); }
+        }
+        for word in preprocess_wpm(text) {
+            if word.is_empty() { continue; }
+            let word1 = format!("\u{2581}{word}");
+            let bytes = word1.as_bytes();
+            let start = out.len();
+            let mut i = 0usize;
+            while i < bytes.len() {
+                let mut matched = false;
+                let mut j = bytes.len();
+                while j > i {
+                    if let Some(&id) = self.vocab.get(&bytes[i..j]) {
+                        out.push(id);
+                        i = j;
+                        matched = true;
+                        break;
+                    }
+                    j -= 1;
+                }
+                if !matched {
+                    out.truncate(start);
+                    out.push(self.unk_id.unwrap_or(0));
+                    break;
+                }
+            }
+        }
+        if add_special {
+            if let Some(e) = self.eos_id { out.push(e); }
+        }
+        out
+    }
+
     fn encode_spm(&mut self, text: &str, add_special: bool) -> Vec<u32> {
         let mut out: Vec<u32> = Vec::new();
         if add_special && self.add_bos {

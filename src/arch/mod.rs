@@ -26,6 +26,7 @@
 //! 6. Verify: `cargo test --release`, ignored GPU parity test
 //!    (`gpu_matches_cpu_logits` pattern per arch module), greedy spot
 //!    checks CPU+CUDA vs a known-good baseline on a real file.
+pub mod bert;
 pub mod embed;
 pub mod cuda_common;
 pub mod cuda_gemma;
@@ -122,6 +123,9 @@ pub fn make_decoder<'m>(
     };
     Ok(match backend {
         Backend::Cpu => match cfg.arch.as_str() {
+            // Embed-only encoder: Decoder stub (generation methods Err);
+            // real work goes through arch::embed::Embedder dispatch.
+            "nomic-bert" | "bert" => Box::new(bert::BertEncoder::new(m, &cfg)?),
             "gemma4" => Box::new(gemma4::Gemma4::new(m, cfg, kv_cap)?),
             "gemma2" | "gemma3" => Box::new(gemma::Gemma::new(m, cfg, kv_cap)?),
             "qwen35" => Box::new(qwen35::Qwen35::new(m, cfg, kv_cap)?),
@@ -135,6 +139,8 @@ pub fn make_decoder<'m>(
                 return Err("qwen3moe: hybrid GPU-layer split not implemented; use full CUDA or SQUEEZE_GPU_LAYERS=0 (CPU)".into());
             }
             match cfg.arch.as_str() {
+                // CPU encoder stub (embed-only serving; see CPU arm note).
+                "nomic-bert" | "bert" => Box::new(bert::BertEncoder::new(m, &cfg)?),
                 "gemma4" => Box::new(cuda_gemma4::CudaGemma4::new(m, cfg, kv_cap)?),
                 "qwen35" => Box::new(cuda_qwen35::CudaQwen35::new(m, cfg, kv_cap)?),
                 "gemma2" | "gemma3" => Box::new(cuda_gemma::CudaGemma::new(m, cfg, kv_cap)?),
