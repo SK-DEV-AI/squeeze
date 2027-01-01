@@ -2,6 +2,7 @@ pub mod arch;
 pub mod chat;
 pub mod config;
 pub mod json;
+pub mod kv_spill;
 pub mod sample;
 pub mod server;
 pub mod spec;

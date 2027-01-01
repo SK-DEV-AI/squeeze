@@ -46,6 +46,16 @@ pub struct CudaQwen2 {
     // the retained prefix — see forward_prompt_window_inner.
     kv_k_lo: Option<CudaSlice<u8>>,
     kv_v_lo: Option<CudaSlice<u8>>,
+    // SSD spill tier (kv_spill.rs): engaged when cold rows exceed the
+    // device budget (SQUEEZE_KV_SPILL_GPU_ROWS, default 16384). When on,
+    // kv_k_lo/kv_v_lo are zero-length placeholders (is_some() window
+    // semantics unchanged) and packed cold rows live in files; the
+    // stage buffers (one layer × all cold rows, shared sequentially)
+    // mediate demote packing (absolute-row writes) and attention
+    // fetches (decode: rebased segment launches; prefill: absolute).
+    spill: Option<crate::kv_spill::SpillTier>,
+    spill_stage_k: CudaSlice<u8>,
+    spill_stage_v: CudaSlice<u8>,
     kv_window: usize,
     kv_kbits: usize, // cold K bits: 7 (default) or 6 (SQUEEZE_KV_KBITS=6)
     kv_demoted: usize,
@@ -232,11 +242,38 @@ impl CudaQwen2 {
         let kv_rows = if kv_ring_on { kv_window } else { kv_cap };
         let k_group_bytes = if kv_kbits == 7 { 30 } else { 26 };
         let kv_cold_rows = kv_cap.saturating_sub(kv_window);
-        let (kv_k_lo, kv_v_lo) = if kv_ring_on {
+        // SSD spill decision (measured pressure point: unspilled cold at
+        // kv_cap 40960 = 3281 MiB device on an empty box — fits solo but
+        // OOMs alongside resident services; spill engages beyond the
+        // device cold budget so long contexts keep working). Env:
+        // SQUEEZE_KV_SPILL_GPU_ROWS (default 16384; 0 = always spill).
+        let spill_gpu_rows: usize = std::env::var("SQUEEZE_KV_SPILL_GPU_ROWS")
+            .ok().and_then(|v| v.parse().ok()).unwrap_or(16384);
+        let spill_on = kv_ring_on && kv_cold_rows > spill_gpu_rows;
+        let (kv_k_lo, kv_v_lo, spill, spill_stage_k, spill_stage_v) = if spill_on {
+            let g = kv_dim / 32;
+            let tier = crate::kv_spill::SpillTier::create(
+                nl, kv_cold_rows, g * k_group_bytes, g * 22)?;
+            eprintln!("squeeze: kv-window SSD spill ON (cold {} rows > device budget {}, \
+                       file tier; SQUEEZE_KV_SPILL_GPU_ROWS raises the GPU-resident share)",
+                kv_cold_rows, spill_gpu_rows);
+            (Some(alloc_stream.alloc_zeros::<u8>(0).map_err(|e| e.to_string())?),
+             Some(alloc_stream.alloc_zeros::<u8>(0).map_err(|e| e.to_string())?),
+             Some(tier),
+             alloc_stream.alloc_zeros::<u8>(kv_cold_rows * g * k_group_bytes).map_err(|e| e.to_string())?,
+             alloc_stream.alloc_zeros::<u8>(kv_cold_rows * g * 22).map_err(|e| e.to_string())?)
+        } else if kv_ring_on {
             let g = kv_dim / 32;
             (Some(alloc_stream.alloc_zeros::<u8>(nl * kv_cold_rows * g * k_group_bytes + 64).map_err(|e| e.to_string())?),
-             Some(alloc_stream.alloc_zeros::<u8>(nl * kv_cold_rows * g * 22 + 64).map_err(|e| e.to_string())?))
-        } else { (None, None) };
+             Some(alloc_stream.alloc_zeros::<u8>(nl * kv_cold_rows * g * 22 + 64).map_err(|e| e.to_string())?),
+             None,
+             alloc_stream.alloc_zeros::<u8>(0).map_err(|e| e.to_string())?,
+             alloc_stream.alloc_zeros::<u8>(0).map_err(|e| e.to_string())?)
+        } else {
+            (None, None, None,
+             alloc_stream.alloc_zeros::<u8>(0).map_err(|e| e.to_string())?,
+             alloc_stream.alloc_zeros::<u8>(0).map_err(|e| e.to_string())?)
+        };
         Ok(CudaQwen2 {
             cfg, layers, tok_embd, vocab,
             output_norm: idx("output_norm.weight")?,
@@ -253,7 +290,8 @@ impl CudaQwen2 {
             part_acc: alloc(n_heads * 16 * hd_n)?,
             part_m: alloc(n_heads * 16)?,
             part_l: alloc(n_heads * 16)?,
-            kv_k_lo, kv_v_lo, kv_window, kv_kbits, kv_demoted: 0, kv_rows, kv_max_pos: 0,
+            kv_k_lo, kv_v_lo, spill, spill_stage_k, spill_stage_v,
+            kv_window, kv_kbits, kv_demoted: 0, kv_rows, kv_max_pos: 0,
             dev_state: alloc_stream.alloc_zeros::<i32>(2).map_err(|e| e.to_string())?,
             repacked,
             marlin_rpk,
@@ -386,6 +424,34 @@ impl CudaQwen2 {
         let k_row = (kv_dim / 32 * if self.kv_kbits == 7 { 30 } else { 26 }) as i32;
         let v_row = (kv_dim / 32 * 22) as i32;
         let k_kernel = if self.kv_kbits == 7 { "kv_demote_ring_k7_kernel" } else { "kv_demote_ring_k6_kernel" };
+        // SSD spill: pack into the shared staging buffers (absolute-row
+        // writes fit by construction), copy the chunk back to host, and
+        // pwrite it to the tier files. Bytes are identical to the
+        // GPU-resident cold buffers (same demote kernels).
+        if self.spill.is_some() {
+            let kc = self.kv_k_codes.slice(li * ring * kv_dim..(li + 1) * ring * kv_dim);
+            let ks = self.kv_k_scales.slice(li * ring * (kv_dim / 32)..(li + 1) * ring * (kv_dim / 32));
+            let vc = self.kv_v_codes.slice(li * ring * kv_dim..(li + 1) * ring * kv_dim);
+            let vs = self.kv_v_scales.slice(li * ring * (kv_dim / 32)..(li + 1) * ring * (kv_dim / 32));
+            let mut done = 0usize;
+            while done < to - from {
+                let rows = ((to - from - done) as u32).min(32768);
+                let p0 = (from + done) as i32;
+                crate::launch!(self.common, k_kernel, (groups, rows, 1), 32, 0,
+                        [&kc, &ks, &self.spill_stage_k, &kvd_i, &ring_i, &p0, &k_row]);
+                crate::launch!(self.common, "kv_demote_ring_v5_kernel", (groups, rows, 1), 32, 0,
+                        [&vc, &vs, &self.spill_stage_v, &kvd_i, &ring_i, &p0, &v_row]);
+                let kslice = self.spill_stage_k.slice(
+                    (from + done) * k_row as usize..(from + done + rows as usize) * k_row as usize);
+                let vslice = self.spill_stage_v.slice(
+                    (from + done) * v_row as usize..(from + done + rows as usize) * v_row as usize);
+                let kbytes: Vec<u8> = self.common.stream.clone_dtoh(&kslice).map_err(|e| e.to_string())?;
+                let vbytes: Vec<u8> = self.common.stream.clone_dtoh(&vslice).map_err(|e| e.to_string())?;
+                self.spill.as_ref().unwrap().write_rows(li, from + done, &kbytes, &vbytes)?;
+                done += rows as usize;
+            }
+            return Ok(());
+        }
         let klo = klo_full.slice(li * cold_rows * (k_row as usize)..(li + 1) * cold_rows * (k_row as usize));
         let vlo = vlo_full.slice(li * cold_rows * (v_row as usize)..(li + 1) * cold_rows * (v_row as usize));
         let kc = self.kv_k_codes.slice(li * ring * kv_dim..(li + 1) * ring * kv_dim);
@@ -648,7 +714,44 @@ impl CudaQwen2 {
                     let total_splits = cold_splits + hot_splits;
                     let (k_row, v_row) = ((kv_dim / 32 * if self.kv_kbits == 7 { 30 } else { 26 }) as i32, (kv_dim / 32 * 22) as i32);
                     let mut slot_base = 0i32;
-                    if cold_len > 0 {
+                    if cold_len > 0 && self.spill.is_some() {
+                        // SSD fetch path: per-split segment fetch into the
+                        // shared staging buffers, launched with rebased
+                        // ranges (0..seg_len, splits=1) — kernel math only
+                        // depends on row order, so partials/combine match
+                        // the resident launch bitwise. Synchronous pread
+                        // (page-cache hot after first token; async prefetch
+                        // is a follow-up, see REPORT).
+                        let lo_name = match (hd, self.kv_kbits) {
+                            (128, 7) => "attn_split_lo7_kernel_q8_128",
+                            (128, _) => "attn_split_lo_kernel_q8_128",
+                            (_, 7) => "attn_split_lo7_kernel_q8_64",
+                            _ => "attn_split_lo_kernel_q8_64",
+                        };
+                        let slice_len = (cold_len + cold_splits as usize - 1) / cold_splits as usize;
+                        for s in 0..cold_splits as usize {
+                            let seg_a = start0 as usize + s * slice_len;
+                            let seg_b = (seg_a + slice_len).min(cold_end as usize);
+                            let seg_len = seg_b - seg_a;
+                            if seg_len == 0 { continue; }
+                            let (kb, vb) = self.spill.as_ref().unwrap().read_rows(li, seg_a, seg_len)?;
+                            {
+                                let mut kd = self.spill_stage_k.slice_mut(0..kb.len());
+                                self.common.stream.memcpy_htod(&kb, &mut kd).map_err(|e| e.to_string())?;
+                                let mut vd = self.spill_stage_v.slice_mut(0..vb.len());
+                                self.common.stream.memcpy_htod(&vb, &mut vd).map_err(|e| e.to_string())?;
+                            }
+                            let klo = self.spill_stage_k.slice(0..kb.len());
+                            let vlo = self.spill_stage_v.slice(0..vb.len());
+                            let (r0, r1, one) = (0i32, seg_len as i32, 1i32);
+                            let sb = slot_base + s as i32;
+                            crate::launch!(self.common, lo_name, (heads as u32, 1, 1), 128, 0,
+                                    [&self.q, &klo, &vlo, &mut self.part_acc, &mut self.part_m, &mut self.part_l,
+                                     &r0, &r1, &one, &total_splits, &sb, &hd_i, &group, &kvd_i,
+                                     &k_row, &v_row, &scale, &softcap0]);
+                        }
+                        slot_base += cold_splits;
+                    } else if cold_len > 0 {
                         let cold_rows = self.kv_cap - ring;
                         let klo_full = self.kv_k_lo.as_ref().unwrap();
                         let vlo_full = self.kv_v_lo.as_ref().unwrap();
@@ -914,8 +1017,18 @@ impl CudaQwen2 {
                     let mut ks = self.kv_k_scales.slice_mut(li * ring * (kv_dim / 32)..(li + 1) * ring * (kv_dim / 32));
                     let mut vc = self.kv_v_codes.slice_mut(li * ring * kv_dim..(li + 1) * ring * kv_dim);
                     let mut vs = self.kv_v_scales.slice_mut(li * ring * (kv_dim / 32)..(li + 1) * ring * (kv_dim / 32));
-                    let mut klo = self.kv_k_lo.as_mut().unwrap().slice_mut(li * cold_rows * (k_row as usize)..(li + 1) * cold_rows * (k_row as usize));
-                    let mut vlo = self.kv_v_lo.as_mut().unwrap().slice_mut(li * cold_rows * (v_row as usize)..(li + 1) * cold_rows * (v_row as usize));
+                    // Spill: no-demote store never writes packed rows;
+                    // pass the staging buffers as the (unused) packed ptrs.
+                    let mut klo = if self.spill.is_some() {
+                        self.spill_stage_k.slice_mut(..)
+                    } else {
+                        self.kv_k_lo.as_mut().unwrap().slice_mut(li * cold_rows * (k_row as usize)..(li + 1) * cold_rows * (k_row as usize))
+                    };
+                    let mut vlo = if self.spill.is_some() {
+                        self.spill_stage_v.slice_mut(..)
+                    } else {
+                        self.kv_v_lo.as_mut().unwrap().slice_mut(li * cold_rows * (v_row as usize)..(li + 1) * cold_rows * (v_row as usize))
+                    };
                     crate::launch!(self.common, store_k, grid, 32, 0,
                             [&kbuf, &mut kc, &mut ks, &mut klo, &t_i, &kvd_i, &ring_i, &spos_i, &k_row]);
                     crate::launch!(self.common, "kv_store_ring_v5nd_kernel", grid, 32, 0,
@@ -985,8 +1098,21 @@ impl CudaQwen2 {
                                     [&qbuf, &kk, &ks, &vv, &vs, &mut abuf, &pos_i, &hd_i, &group, &kvd_i, &cap_i, &scale, &embd_i, &swin, &softcap0]);
                         }
                     } else {
-                        let klo = self.kv_k_lo.as_ref().unwrap().slice(li * cold_rows * (k_row as usize)..(li + 1) * cold_rows * (k_row as usize));
-                        let vlo = self.kv_v_lo.as_ref().unwrap().slice(li * cold_rows * (v_row as usize)..(li + 1) * cold_rows * (v_row as usize));
+                        // Spill: fetch this chunk's cold range [0, fetch_n)
+                        // into the shared staging buffers (absolute-row
+                        // layout preserved for the window kernels).
+                        let (klo, vlo) = if self.spill.is_some() {
+                            let fetch_n = chunk_end.saturating_sub(ring);
+                            let (kb, vb) = self.spill.as_ref().unwrap().read_rows(li, 0, fetch_n)?;
+                            let mut kd = self.spill_stage_k.slice_mut(0..fetch_n * k_row as usize);
+                            self.common.stream.memcpy_htod(&kb, &mut kd).map_err(|e| e.to_string())?;
+                            let mut vd = self.spill_stage_v.slice_mut(0..fetch_n * v_row as usize);
+                            self.common.stream.memcpy_htod(&vb, &mut vd).map_err(|e| e.to_string())?;
+                            (self.spill_stage_k.slice(..), self.spill_stage_v.slice(..))
+                        } else {
+                            (self.kv_k_lo.as_ref().unwrap().slice(li * cold_rows * (k_row as usize)..(li + 1) * cold_rows * (k_row as usize)),
+                             self.kv_v_lo.as_ref().unwrap().slice(li * cold_rows * (v_row as usize)..(li + 1) * cold_rows * (v_row as usize)))
+                        };
                         let (ring_i, win_i) = (ring as i32, ring as i32);
                         let t_i = ct as i32;
                         if std::env::var_os("SQUEEZE_KV_DIRECT_ATTN").is_some() {
@@ -1043,8 +1169,18 @@ impl CudaQwen2 {
                     let mut ks = self.kv_k_scales.slice_mut(li * ring * (kv_dim / 32)..(li + 1) * ring * (kv_dim / 32));
                     let mut vc = self.kv_v_codes.slice_mut(li * ring * kv_dim..(li + 1) * ring * kv_dim);
                     let mut vs = self.kv_v_scales.slice_mut(li * ring * (kv_dim / 32)..(li + 1) * ring * (kv_dim / 32));
-                    let mut klo = self.kv_k_lo.as_mut().unwrap().slice_mut(li * cold_rows * (k_row as usize)..(li + 1) * cold_rows * (k_row as usize));
-                    let mut vlo = self.kv_v_lo.as_mut().unwrap().slice_mut(li * cold_rows * (v_row as usize)..(li + 1) * cold_rows * (v_row as usize));
+                    // Spill: no-demote store never writes packed rows;
+                    // pass the staging buffers as the (unused) packed ptrs.
+                    let mut klo = if self.spill.is_some() {
+                        self.spill_stage_k.slice_mut(..)
+                    } else {
+                        self.kv_k_lo.as_mut().unwrap().slice_mut(li * cold_rows * (k_row as usize)..(li + 1) * cold_rows * (k_row as usize))
+                    };
+                    let mut vlo = if self.spill.is_some() {
+                        self.spill_stage_v.slice_mut(..)
+                    } else {
+                        self.kv_v_lo.as_mut().unwrap().slice_mut(li * cold_rows * (v_row as usize)..(li + 1) * cold_rows * (v_row as usize))
+                    };
                     crate::launch!(self.common, store_k, grid, 32, 0,
                             [&kbuf, &mut kc, &mut ks, &mut klo, &t_i, &kvd_i, &ring_i, &spos_i, &k_row]);
                     crate::launch!(self.common, "kv_store_ring_v5nd_kernel", grid, 32, 0,
