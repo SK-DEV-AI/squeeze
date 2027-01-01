@@ -144,7 +144,7 @@ banner is first-person experimental/single-machine — keep it.
 
 ```sh
 cd /home/sk/inference-research/engine
-cargo test --release                                  # 127 pass + 2 integration; 21 ignored (GPU parity incl. kv-window KL tests + benches). Fixtures persisted under ../test-fixtures/ with loud asserts (silent-skip era fixed 2026-12-27; see STATUS debt ledger)
+cargo test --release                                  # 128 pass + 2 integration; 22 ignored (GPU parity incl. kv-window KL tests + benches). Fixtures persisted under ../test-fixtures/ with loud asserts (silent-skip era fixed 2026-12-27; see STATUS debt ledger)
 cargo test --release gpu_matches_cpu_logits -- --ignored --nocapture   # GPU parity (needs GPU+models)
 cargo build --release                                 # target-cpu=native via .cargo/config.toml
 ./target/release/squeeze inspect <model.gguf>         # arch/tensors/tokenizer, parse ms
@@ -166,7 +166,7 @@ SQUEEZE_CPU_ATTN_PAR=0 (escape parallel CPU attention; default ON ≥512 pos) | 
 debug/test-only: SQUEEZE_REPACK_DEBUG=1 | SQUEEZE_VISION_PROFILE=1 | SQUEEZE_VISION_DEBUG=1 | SQUEEZE_VISION_DUMP[_STAGES|_LAYERS]=<dir> | SQUEEZE_VISION_GELU_TABLE=1 (table GELU; default exact formula) | SQUEEZE_KVWIN_SKIP_CPU=1 (kv-window KL test)
 ```
 
-Models on disk (`../models/`, 20 GGUFs): qwen2.5-0.5b-instruct-q4_k_m (469 MB) + q8_0,
+Models on disk (`../models/`, 21 GGUFs): qwen2.5-0.5b-instruct-q4_k_m (469 MB) + q8_0,
 qwen3-1.7b-q4_k_m (1.1 GB), gemma-3-1b-it-q4_k_m (769 MB, ggml-org),
 gemma-3-4b-it-Q4_K_M + mmproj-f16, gemma-2-2b-it-q4_k_m (bartowski),
 gemma-4-E2B-it-Q4_0 (2.84 GB) + mmproj-gemma-4-E2B-it-Q8_0, gemma-4-E4B-it-Q4_0 (4.59 GB),
@@ -174,7 +174,7 @@ qwen3.5-0.8b-q4_0 (537 MB, ggml-org), qwen3.5-2b-mtp-q4_k_m (1.3 GB),
 qwen3moe-4x0.6b-q4_k_m (877 MB, Franken-MoE),
 Llama-3.2-1B-Instruct-Q4_K_M (+ unsloth duplicate), Llama-3.2-3B-Instruct-Q4_K_M,
 SmolLM3-Q4_K_M, Phi-4-mini-instruct-Q4_K_M,
-Qwen3-Embedding-0.6B-Q8_0, Qwen3-Reranker-0.6B-Q8_0.
+Qwen3-Embedding-0.6B-Q8_0, Qwen3-Reranker-0.6B-Q8_0, nomic-embed-text-v1.5.Q8_0.
 llama.cpp reference: `../vendor-ref/llama.cpp/build/bin/{llama-cli,llama-server,llama-bench}`
 (CPU-only build). Python oracle venv (persistent): `../tokvenv/bin/python`
 (tokenizers + gguf + jinja2 + sentencepiece + protobuf, via uv);
