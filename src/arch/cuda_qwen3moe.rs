@@ -97,13 +97,26 @@ pub struct CudaQwen3Moe {
     capturing: bool,
     dev_router_eager: bool, // SQUEEZE_MOE_DEVROUTER=1: eager decode uses device router
     moe_parity: bool,       // SQUEEZE_MOE_PARITY=1: compare device vs host route per layer
-    // Expert streaming prototype (SQUEEZE_MOE_STREAM=1, serving-speed
-    // lane): expert stacks stay host-side; per-expert slices stage into
-    // `exp_stage` on demand in the decode path. Prompt path is loud-
-    // unsupported under streaming (grouped GEMM reads resident stacks).
+    // Expert streaming (productionized from the serving-speed
+    // prototype): expert stacks stay host-side (mmap); per-expert
+    // slice-sets stage into per-layer LRU cache slots in VRAM on
+    // demand (decode GEMV + grouped prefill share the cache).
+    // Auto-engages when stacks exceed the budget (see new()); graphs
+    // bypass while streaming (H2D copies cannot be captured).
     exp_stream: bool,
     exp_stage: CudaSlice<u8>,
     exp_stage_bytes: usize,
+    // Expert cache (production streaming): per-layer LRU slots in VRAM.
+    // `exp_cache` holds one device buffer per layer sized
+    // (cache_experts_per_layer x slice-set bytes); slot 0 is the bound
+    // scratch (uncached staging target), slots 1.. are LRU-resident.
+    exp_cache: Vec<CudaSlice<u8>>,
+    exp_cache_experts: Vec<Vec<Option<usize>>>, // [layer][slot] -> expert id
+    exp_cache_age: Vec<Vec<u64>>,              // [layer][slot] -> last-use tick
+    exp_cache_tick: u64,
+    exp_cache_cap_bytes: usize,
+    exp_stream_hits: u64,
+    exp_stream_misses: u64,
     logits: CudaSlice<f32>,
     kv_k_codes: CudaSlice<i8>, kv_k_scales: CudaSlice<f32>,
     // Split-KV decode scratch (long-context eager path, mirrors
@@ -144,18 +157,55 @@ impl CudaQwen3Moe {
         let model: &'static Model = unsafe { &*(m as *const Model) };
         let ctx = CudaContext::new(0).map_err(|e| e.to_string())?;
         let stream = crate::arch::cuda_common::new_stream(&ctx)?;
-        // VRAM guard: refuse loudly when weights cannot fit (no silent fallback).
-        let total_bytes: u64 = m.tensors().iter().map(|t| t.size_bytes).sum();
+        // Expert-streaming policy (production): stream when the expert
+        // stacks exceed the VRAM budget — forced by env, or automatically
+        // when a resident upload would not fit. NEVER silent: engagement
+        // is logged, and SQUEEZE_MOE_STREAM=0 disables it entirely
+        // (back to the loud OOM error below). Budget envs:
+        //   SQUEEZE_MOE_STREAM=0|1     force off / force on
+        //   SQUEEZE_MOE_STREAM_BUDGET_MB=N  expert-stack budget (MiB);
+        //                                   unset = fit-based auto-engage
+        //   SQUEEZE_MOE_STREAM_CACHE_MB=N   per-layer expert cache total
+        //                                   across layers (default 256)
+        let stream_env = std::env::var("SQUEEZE_MOE_STREAM")
+            .map(|v| !(v == "0" || v.is_empty())).ok();
+        let budget_mb: Option<u64> = std::env::var("SQUEEZE_MOE_STREAM_BUDGET_MB").ok()
+            .and_then(|v| v.parse().ok());
+        let is_expert_stack = |name: &str| -> bool {
+            name.contains("ffn_gate_exps") || name.contains("ffn_up_exps") || name.contains("ffn_down_exps")
+        };
+        let expert_bytes: u64 = m.tensors().iter()
+            .filter(|t| is_expert_stack(&t.name)).map(|t| t.size_bytes).sum();
+        let non_expert_bytes: u64 = m.tensors().iter()
+            .filter(|t| !is_expert_stack(&t.name)).map(|t| t.size_bytes).sum();
         let (mut free_bytes, mut total_mem) = (0usize, 0usize);
         let rc = unsafe { cudarc::driver::sys::cuMemGetInfo_v2(&mut free_bytes, &mut total_mem) };
-        if rc == cudarc::driver::sys::CUresult::CUDA_SUCCESS {
-            // Reserve headroom for KV + activations + workspace.
-            let reserve: u64 = 256 * 1024 * 1024;
+        // Reserve headroom for KV + activations + workspace.
+        let reserve: u64 = 256 * 1024 * 1024;
+        let mut exp_stream = false;
+        if stream_env == Some(true) {
+            exp_stream = true;
+        } else if stream_env != Some(false) {
+            let over_budget = match budget_mb {
+                Some(mb) => expert_bytes > mb * 1024 * 1024,
+                None => rc == cudarc::driver::sys::CUresult::CUDA_SUCCESS
+                    && non_expert_bytes + reserve + expert_bytes > free_bytes as u64,
+            };
+            if over_budget {
+                exp_stream = true;
+                eprintln!("squeeze: qwen3moe expert streaming engaged (expert stacks {expert_bytes}B, \
+                           budget {}): experts stage from host mmap with VRAM LRU cache; \
+                           SQUEEZE_MOE_STREAM=0 disables",
+                    match budget_mb { Some(mb) => format!("{mb}MiB"), None => "card-fit".into() });
+            }
+        }
+        if !exp_stream && rc == cudarc::driver::sys::CUresult::CUDA_SUCCESS {
+            let total_bytes = non_expert_bytes + expert_bytes;
             if total_bytes + reserve > free_bytes as u64 {
                 return Err(format!(
                     "qwen3moe: weights need {total_bytes} bytes but only {free_bytes} free on GPU \
-                     ({} total) — stacked experts do not fit this card; run on CPU instead \
-                     (official Qwen3-30B-A3B Q4 ~17GB cannot fit 4GiB VRAM)",
+                     ({} total) — stacked experts do not fit this card; run on CPU, or allow \
+                     expert streaming (default auto-engages on overflow; SQUEEZE_MOE_STREAM=1 forces)",
                     total_mem));
             }
         }
@@ -176,9 +226,16 @@ impl CudaQwen3Moe {
             "moe_router_kernel", "moe_sigmoid_kernel", "f32_axpy_dev_kernel",
             "gemv_kernel_graph", "gemv_int8_kernel_graph", "gemv_q6k_int8_kernel_graph",
             "gemv_q4k_int8_kernel_graph"])?;
-        // Upload all weights once (stacked experts included).
+        // Upload all weights once (stacked experts included) — except
+        // expert stacks stay host-side when streaming engages.
         let nl_all = cfg.block_count as usize;
-        let tensors_dev = crate::arch::cuda_common::upload_tensors(&stream, m, &(0..nl_all), nl_all)?;
+        let expert_names: Vec<String> = if exp_stream {
+            m.tensors().iter().filter(|t| is_expert_stack(&t.name))
+                .map(|t| t.name.clone()).collect()
+        } else { Vec::new() };
+        let exclude_refs: Vec<&str> = expert_names.iter().map(|s| s.as_str()).collect();
+        let tensors_dev = crate::arch::cuda_common::upload_tensors_excluding(
+            &stream, m, &(0..nl_all), nl_all, &exclude_refs)?;
         let mut common = CudaCommon::new(stream.clone(), module, fns, tensors_dev,
             m.tensors().iter().map(|t| t.ty).collect(),
             cfg.norm_rms_eps as f32, ("gemm_mma_bf16x_64x128", 64, 128))?;
@@ -287,6 +344,38 @@ impl CudaQwen3Moe {
         }
         let kv_dim = (cfg.head_count_kv * cfg.head_dim()) as usize;
         let nl = layers.len();
+        // Expert cache allocation (streaming only): per-layer LRU slots.
+        // Total budget split evenly across MoE layers; slot 0 = bound
+        // scratch (uncached staging), slots 1.. hold cached experts.
+        let (exp_cache, exp_cache_experts, exp_cache_age, exp_cache_cap_bytes): (
+            Vec<CudaSlice<u8>>, Vec<Vec<Option<usize>>>, Vec<Vec<u64>>, usize) = if exp_stream && ff_exp > 0 {
+            let cache_mb: u64 = std::env::var("SQUEEZE_MOE_STREAM_CACHE_MB").ok()
+                .and_then(|v| v.parse().ok()).unwrap_or(256);
+            let n_moe_layers = layers.iter().filter(|l| l.moe.is_some()).count().max(1);
+            // Slice-set bytes per expert = (stack bytes / n_expert) summed
+            // over gate+up+down (uniform stacks, exact divisibility).
+            let moe0 = layers.iter().find_map(|l| l.moe).unwrap();
+            let set_bytes: usize = [moe0.gate_exps, moe0.up_exps, moe0.down_exps].iter()
+                .map(|&ti| (m.tensors()[ti].size_bytes as usize) / n_expert.max(1))
+                .sum();
+            let per_layer_bytes = ((cache_mb * 1024 * 1024) as usize / n_moe_layers)
+                .max(set_bytes * 2);
+            let slots = (per_layer_bytes / set_bytes.max(1)).max(1);
+            let mut bufs = Vec::with_capacity(n_moe_layers);
+            let mut exps = Vec::with_capacity(n_moe_layers);
+            let mut ages = Vec::with_capacity(n_moe_layers);
+            for _ in 0..n_moe_layers {
+                bufs.push(stream.alloc_zeros::<u8>(slots * set_bytes)
+                    .map_err(|e| e.to_string())?);
+                exps.push(vec![None; slots]);
+                ages.push(vec![0u64; slots]);
+            }
+            eprintln!("squeeze: qwen3moe expert cache: {slots} experts/layer x {n_moe_layers} layers \
+                       ({:.1} MiB) in VRAM", (slots * set_bytes * n_moe_layers) as f64 / 1048576.0);
+            (bufs, exps, ages, slots * set_bytes * n_moe_layers)
+        } else {
+            (Vec::new(), Vec::new(), Vec::new(), 0)
+        };
         let hd_n = cfg.head_dim() as usize;
         let q_dim = cfg.head_count as usize * hd_n;
         let max_inter = ff_exp.max(shared_ff).max(dense_ff_max);
@@ -329,9 +418,16 @@ impl CudaQwen3Moe {
             capturing: false,
             dev_router_eager: std::env::var("SQUEEZE_MOE_DEVROUTER").map(|v| v != "0" && !v.is_empty()).unwrap_or(false),
             moe_parity: std::env::var("SQUEEZE_MOE_PARITY").map(|v| v != "0" && !v.is_empty()).unwrap_or(false),
-            exp_stream: std::env::var("SQUEEZE_MOE_STREAM").map(|v| v != "0" && !v.is_empty()).unwrap_or(false),
+            exp_stream,
             exp_stage: alloc_stream.alloc_zeros::<u8>(64 * 1024 * 1024).map_err(|e| e.to_string())?,
             exp_stage_bytes: 0,
+            exp_cache,
+            exp_cache_experts,
+            exp_cache_age,
+            exp_cache_tick: 0,
+            exp_cache_cap_bytes,
+            exp_stream_hits: 0,
+            exp_stream_misses: 0,
             logits: alloc(vocab)?,
             part_acc: alloc(q_dim * 16)?,
             part_m: alloc(q_dim / hd_n.max(1) * 16)?,
@@ -355,12 +451,113 @@ impl CudaQwen3Moe {
         Ok(elems / per as usize * bb as usize)
     }
 
-    fn gemv_expert(&mut self, ti: usize, expert: usize, rows: usize, cols: usize,
+    /// Map a global block index to its MoE-layer cache rank (None =
+    /// dense layer; streaming never touches it).
+    fn cache_rank(&self, li: usize) -> Option<usize> {
+        self.layers.iter().take(li + 1).filter(|l| l.moe.is_some()).count()
+            .checked_sub(1)
+    }
+
+    /// Ensure expert `expert` of layer `li` is device-resident in the
+    /// layer LRU cache (full gate+up+down slice-set). Returns the cache
+    /// slot index. On miss: pick the LRU slot (or an empty one) and H2D
+    /// the three slices back-to-back into it. Layout inside a slot:
+    /// [gate slice][up slice][down slice] in tensor-row order.
+    fn ensure_expert_cached(&mut self, li: usize, expert: usize) -> Res<usize> {
+        let rank = self.cache_rank(li)
+            .ok_or("expert streaming: layer is not MoE")?;
+        let moe = self.layers[li].moe.unwrap();
+        let embd = self.cfg.embedding_length as usize;
+        let ff = self.ff_exp;
+        let (gp, up, dp) = (self.expert_bytes(moe.gate_exps, ff, embd)?,
+                            self.expert_bytes(moe.up_exps, ff, embd)?,
+                            self.expert_bytes(moe.down_exps, embd, ff)?);
+        let set_bytes = gp + up + dp;
+        if set_bytes == 0 || rank >= self.exp_cache.len() {
+            return Err("expert streaming: cache not allocated for layer".into());
+        }
+        self.exp_cache_tick += 1;
+        let tick = self.exp_cache_tick;
+        let slots = &mut self.exp_cache_experts[rank];
+        if let Some(s) = slots.iter().position(|x| *x == Some(expert)) {
+            self.exp_cache_age[rank][s] = tick;
+            self.exp_stream_hits += 1;
+            return Ok(s);
+        }
+        self.exp_stream_misses += 1;
+        // LRU victim: empty slot first, else oldest tick.
+        let slot = slots.iter().position(|x| x.is_none())
+            .unwrap_or_else(|| {
+                self.exp_cache_age[rank].iter().enumerate()
+                    .min_by_key(|(_, a)| **a).map(|(i, _)| i).unwrap_or(0)
+            });
+        let base = slot * set_bytes;
+        // Stage gate, up, down slices in order (same stream: ordered).
+        // Views are cloned handles; the underlying allocation is shared.
+        let mut off = 0usize;
+        for (ti, per) in [(moe.gate_exps, gp), (moe.up_exps, up), (moe.down_exps, dp)] {
+            let t = &self.model.tensors()[ti];
+            let host_all = self.model.tensor_bytes(t);
+            let host = &host_all[expert * per..(expert + 1) * per];
+            let mut dst = self.exp_cache[rank].slice_mut(base + off..base + off + per);
+            self.common.stream.memcpy_htod(host, &mut dst).map_err(|e| e.to_string())?;
+            off += per;
+        }
+        self.exp_stage_bytes += set_bytes;
+        self.exp_cache_age[rank][slot] = tick;
+        self.exp_cache_experts[rank][slot] = Some(expert);
+        Ok(slot)
+    }
+
+    /// Byte offset of tensor `ti`'s slice within a cached expert set
+    /// (gate=0, up=gate_per, down=gate_per+up_per), or None if `ti` is
+    /// not one of the layer's expert stacks.
+    fn expert_set_offset(&self, li: usize, ti: usize) -> Option<usize> {
+        let moe = self.layers[li].moe?;
+        let embd = self.cfg.embedding_length as usize;
+        if ti == moe.gate_exps {
+            Some(0)
+        } else if ti == moe.up_exps {
+            Some(self.expert_bytes(moe.gate_exps, self.ff_exp, embd).ok()?)
+        } else if ti == moe.down_exps {
+            Some(self.expert_bytes(moe.gate_exps, self.ff_exp, embd).ok()?
+                + self.expert_bytes(moe.up_exps, self.ff_exp, embd).ok()?)
+        } else {
+            None
+        }
+    }
+
+    /// Full slice-set bytes (gate+up+down) for one expert of layer `li`.
+    fn expert_set_bytes(&self, li: usize) -> usize {
+        let Some(moe) = self.layers[li].moe else { return 0 };
+        let embd = self.cfg.embedding_length as usize;
+        let sum = |ti: usize, rows: usize, cols: usize| self.expert_bytes(ti, rows, cols).unwrap_or(0);
+        sum(moe.gate_exps, self.ff_exp, embd)
+            + sum(moe.up_exps, self.ff_exp, embd)
+            + sum(moe.down_exps, embd, self.ff_exp)
+    }
+
+    fn gemv_expert(&mut self, li: usize, ti: usize, expert: usize, rows: usize, cols: usize,
                    x: &CudaSlice<f32>, y: &CudaSlice<f32>) -> Res<()> {
         let per = self.expert_bytes(ti, rows, cols)?;
         if self.exp_stream {
-            // Stage this expert's slice from the host mmap into the
-            // device scratch (prototype: pageable H2D per slice).
+            // LRU-cached slice-set residency (miss = one H2D of the full
+            // gate+up+down set; the decode triple then hits).
+            let set_bytes = self.expert_set_bytes(li);
+            if set_bytes > self.exp_stage.len() && self.exp_cache_cap_bytes == 0 {
+                return Err(format!("expert streaming: slice-set {set_bytes}B exceeds stage buffer {}B", self.exp_stage.len()));
+            }
+            if self.exp_cache_cap_bytes > 0 {
+                let slot = self.ensure_expert_cached(li, expert)?;
+                let rank = self.cache_rank(li).unwrap();
+                let off = self.expert_set_offset(li, ti)
+                    .ok_or("expert streaming: tensor not in expert set")?;
+                let base = slot * set_bytes + off;
+                let buf = &self.exp_cache[rank];
+                return self.common.gemv_slice(buf, base..base + per,
+                                              self.common.ty_of(ti), x, y, rows, cols);
+            }
+            // No-cache fallback: per-slice staging into bound scratch.
             if per > self.exp_stage.len() {
                 return Err(format!("expert streaming: slice {per}B exceeds stage buffer {}B", self.exp_stage.len()));
             }
@@ -370,6 +567,7 @@ impl CudaQwen3Moe {
             let mut stage = self.exp_stage.slice_mut(..per);
             self.common.stream.memcpy_htod(host, &mut stage).map_err(|e| e.to_string())?;
             self.exp_stage_bytes += per;
+            self.exp_stream_misses += 1;
             return self.common.gemv_slice(&self.exp_stage, 0..per,
                                           self.common.ty_of(ti), x, y, rows, cols);
         }
@@ -397,6 +595,17 @@ impl CudaQwen3Moe {
                     codes: &CudaSlice<i8>, ascales: &CudaSlice<f32>, x: &CudaSlice<f32>,
                     y: &CudaSlice<f32>, idx_all: &CudaSlice<i32>,
                     rows: usize, cols: usize, tn_total: usize) -> Res<()> {
+        self.gemm_grouped_w(ti, expert, None, codes, ascales, x, y, idx_all, rows, cols, tn_total)
+    }
+
+    /// Grouped GEMM with an explicit weight slice override (expert
+    /// streaming: the expert's bytes live in the LRU cache buffer).
+    #[allow(clippy::too_many_arguments)]
+    fn gemm_grouped_w(&self, ti: usize, expert: Option<usize>,
+                    w_override: Option<cudarc::driver::CudaView<u8>>,
+                    codes: &CudaSlice<i8>, ascales: &CudaSlice<f32>, x: &CudaSlice<f32>,
+                    y: &CudaSlice<f32>, idx_all: &CudaSlice<i32>,
+                    rows: usize, cols: usize, tn_total: usize) -> Res<()> {
         let ty = self.common.ty_of(ti);
         let ty_i = ty as i32;
         let (per_b, bb, _) = crate::gguf::type_block(ty).unwrap();
@@ -410,22 +619,29 @@ impl CudaQwen3Moe {
             let tn_i = tn as i32;
             let idx = idx_all.slice(start..start + tn);
             let yv = y.slice(start * rows..(start + tn) * rows);
-            let w = match expert {
-                Some(e) => wfull.slice(e * per..(e + 1) * per),
-                None => wfull.slice(0..wfull.len()),
+            let w_owned;
+            let w: &cudarc::driver::CudaView<u8> = match &w_override {
+                Some(wo) => wo,
+                None => {
+                    w_owned = match expert {
+                        Some(e) => wfull.slice(e * per..(e + 1) * per),
+                        None => wfull.slice(0..wfull.len()),
+                    };
+                    &w_owned
+                }
             };
             if ty == 14 && cols % 256 == 0 && cols <= 8192 {
                 crate::launch!(self.common, "gemm_grouped_q6k_t8", (rows as u32, 1, 1), 32, 0,
-                        [&w, codes, ascales, &yv, &idx, &rows_i, &cols_i, &row_bytes, &tn_i]);
+                        [w, codes, ascales, &yv, &idx, &rows_i, &cols_i, &row_bytes, &tn_i]);
             } else if matches!(ty, 8 | 6 | 2) && cols % 32 == 0 && cols <= 8192 {
                 crate::launch!(self.common, "gemm_grouped_int8_t8", (rows as u32, 1, 1), 32, 0,
-                        [&w, codes, ascales, &yv, &idx, &rows_i, &cols_i, &ty_i, &row_bytes, &tn_i]);
+                        [w, codes, ascales, &yv, &idx, &rows_i, &cols_i, &ty_i, &row_bytes, &tn_i]);
             } else if ty == 12 && cols % 256 == 0 && cols <= 8192 {
                 crate::launch!(self.common, "gemm_grouped_q4k_t8", (rows as u32, 1, 1), 32, 0,
-                        [&w, codes, ascales, &yv, &idx, &rows_i, &cols_i, &row_bytes, &tn_i]);
+                        [w, codes, ascales, &yv, &idx, &rows_i, &cols_i, &row_bytes, &tn_i]);
             } else {
                 crate::launch!(self.common, "gemm_grouped_scalar_t8", (rows as u32, 1, 1), BLOCK, 0,
-                        [&w, x, &yv, &idx, &rows_i, &cols_i, &ty_i, &row_bytes, &tn_i]);
+                        [w, x, &yv, &idx, &rows_i, &cols_i, &ty_i, &row_bytes, &tn_i]);
             }
             start += tn;
         }
@@ -462,10 +678,10 @@ impl CudaQwen3Moe {
                     &self.h as *const CudaSlice<f32>, &self.e_gate as *const CudaSlice<f32>,
                     &self.e_up as *const CudaSlice<f32>, &self.e_mid as *const CudaSlice<f32>,
                     &self.tmp as *const CudaSlice<f32>, &self.acc as *const CudaSlice<f32>);
-                self.gemv_expert(moe.gate_exps, e, ff, embd, unsafe { &*hp }, unsafe { &mut *egp.cast_mut() })?;
-                self.gemv_expert(moe.up_exps, e, ff, embd, unsafe { &*hp }, unsafe { &mut *eup.cast_mut() })?;
+                self.gemv_expert(li, moe.gate_exps, e, ff, embd, unsafe { &*hp }, unsafe { &mut *egp.cast_mut() })?;
+                self.gemv_expert(li, moe.up_exps, e, ff, embd, unsafe { &*hp }, unsafe { &mut *eup.cast_mut() })?;
                 self.silu_mul(unsafe { &*egp }, unsafe { &*eup }, unsafe { &*emp }, ff)?;
-                self.gemv_expert(moe.down_exps, e, embd, ff, unsafe { &*emp }, unsafe { &mut *tmpp.cast_mut() })?;
+                self.gemv_expert(li, moe.down_exps, e, embd, ff, unsafe { &*emp }, unsafe { &mut *tmpp.cast_mut() })?;
                 self.axpy(unsafe { &*tmpp }, unsafe { &*accp }, w[j], embd)?;
             }
         } else if let Some((g, u, d)) = l.dense {
@@ -689,20 +905,53 @@ impl CudaQwen3Moe {
             for e in 0..self.n_expert {
                 let list = &per_expert[e];
                 if list.is_empty() { continue; }
+                // Streaming: stage this expert's slice-set into the
+                // layer LRU cache first, then run grouped GEMMs over
+                // the resident slot slices (offsets via expert_set_offset).
+                let staged: Option<(usize, usize)> = if self.exp_stream && self.exp_cache_cap_bytes > 0 {
+                    let slot = self.ensure_expert_cached(li, e)?;
+                    let rank = self.cache_rank(li).unwrap();
+                    Some((rank, slot))
+                } else { None };
                 let g = list.len();
                 let idx_vec: Vec<i32> = list.iter().map(|&(t, _)| t as i32).collect();
                 let sidx_vec: Vec<i32> = list.iter().map(|&(t, j)| (t * self.topk as u32 + j) as i32).collect();
                 let idx_dev = self.common.stream.clone_htod(&idx_vec[..]).map_err(|e| e.to_string())?;
                 let sidx_dev = self.common.stream.clone_htod(&sidx_vec[..]).map_err(|e| e.to_string())?;
-                self.gemm_grouped(moe.gate_exps, Some(e), &codes_h, &scales_h, hbuf, &gout,
-                                  &idx_dev, self.ff_exp, embd, g)?;
-                self.gemm_grouped(moe.up_exps, Some(e), &codes_h, &scales_h, hbuf, &uout,
-                                  &idx_dev, self.ff_exp, embd, g)?;
-                self.silu_mul(&gout, &uout, &mout, g * self.ff_exp)?;
-                self.quantize_batched(&mout, &mut codes_mid, &mut scales_mid, g, self.ff_exp)?;
-                // codes_mid is group-major: identity indices over group rows.
-                self.gemm_grouped(moe.down_exps, Some(e), &codes_mid, &scales_mid, &mout, &dout,
-                                  &idx_all, embd, self.ff_exp, g)?;
+                if let Some((rank, slot)) = staged {
+                    let set_bytes = self.expert_set_bytes(li);
+                    let base = slot * set_bytes;
+                    let slice_at = |ti: usize| -> Res<cudarc::driver::CudaView<u8>> {
+                        let off = self.expert_set_offset(li, ti)
+                            .ok_or("expert streaming: tensor not in expert set")?;
+                        let (rows, cols) = if ti == moe.down_exps {
+                            (embd, self.ff_exp)
+                        } else { (self.ff_exp, embd) };
+                        let per = self.expert_bytes(ti, rows, cols)?;
+                        Ok(self.exp_cache[rank].slice(base + off..base + off + per))
+                    };
+                    let wg = slice_at(moe.gate_exps)?;
+                    let wu = slice_at(moe.up_exps)?;
+                    let wd = slice_at(moe.down_exps)?;
+                    self.gemm_grouped_w(moe.gate_exps, Some(e), Some(wg), &codes_h, &scales_h, hbuf, &gout,
+                                        &idx_dev, self.ff_exp, embd, g)?;
+                    self.gemm_grouped_w(moe.up_exps, Some(e), Some(wu), &codes_h, &scales_h, hbuf, &uout,
+                                        &idx_dev, self.ff_exp, embd, g)?;
+                    self.silu_mul(&gout, &uout, &mout, g * self.ff_exp)?;
+                    self.quantize_batched(&mout, &mut codes_mid, &mut scales_mid, g, self.ff_exp)?;
+                    self.gemm_grouped_w(moe.down_exps, Some(e), Some(wd), &codes_mid, &scales_mid, &mout, &dout,
+                                        &idx_all, embd, self.ff_exp, g)?;
+                } else {
+                    self.gemm_grouped(moe.gate_exps, Some(e), &codes_h, &scales_h, hbuf, &gout,
+                                      &idx_dev, self.ff_exp, embd, g)?;
+                    self.gemm_grouped(moe.up_exps, Some(e), &codes_h, &scales_h, hbuf, &uout,
+                                      &idx_dev, self.ff_exp, embd, g)?;
+                    self.silu_mul(&gout, &uout, &mout, g * self.ff_exp)?;
+                    self.quantize_batched(&mout, &mut codes_mid, &mut scales_mid, g, self.ff_exp)?;
+                    // codes_mid is group-major: identity indices over group rows.
+                    self.gemm_grouped(moe.down_exps, Some(e), &codes_mid, &scales_mid, &mout, &dout,
+                                      &idx_all, embd, self.ff_exp, g)?;
+                }
                 let (embd_i, g_i) = (embd as i32, g as i32);
                 crate::launch!(self.common, "moe_scatter_copy_kernel", (((embd as u32) + 255) / 256, g as u32, 1), BLOCK, 0,
                         [&mut slotbuf, &dout, &sidx_dev, &embd_i, &g_i]);
@@ -986,24 +1235,9 @@ impl CudaQwen3Moe {
         self.forward_prompt_inner(ids, start_pos, true)
     }
     fn forward_prompt_inner(&mut self, ids: &[u32], start_pos: usize, all_logits: bool) -> Res<Vec<f32>> {
-        if self.exp_stream {
-            // Prototype fallback: token-loop prompt (correct, slow) so
-            // decode can be measured end-to-end. The grouped prefill
-            // path needs resident stacks (or per-token staging there too).
-            if all_logits {
-                let mut all = Vec::new();
-                for (i, &id) in ids.iter().enumerate() {
-                    let lg = self.forward_token(id, start_pos + i)?;
-                    all.extend_from_slice(&lg);
-                }
-                return Ok(all);
-            }
-            let mut last = Vec::new();
-            for (i, &id) in ids.iter().enumerate() {
-                last = self.forward_token(id, start_pos + i)?;
-            }
-            return Ok(last);
-        }
+        // Streaming (exp_stream): grouped prefill stages each routed
+        // expert's slice-set into the LRU cache on demand (see
+        // moe_grouped_ffn); no token-loop fallback needed.
         let t_count = ids.len();
         if t_count == 0 { return Err("empty prompt".into()); }
         if start_pos + t_count > self.kv_cap { return Err("kv cap exceeded".into()); }
@@ -1167,8 +1401,43 @@ fn sigmoid(x: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Expert-streaming value parity: forced streaming (budget 1MiB)
+    /// must match the CPU trunk argmax token-for-token (decode loop +
+    /// batched prompt), exercising LRU staging in both paths.
     #[test]
-    #[ignore = "needs GPU + tiny fixture: run with --ignored"]
+    #[ignore = "needs GPU + Franken-MoE model: run with --ignored"]
+    fn gpu_streaming_matches_cpu() {
+        let path = "/home/sk/inference-research/models/qwen3moe-4x0.6b-q4_k_m.gguf";
+        assert!(std::path::Path::new(path).exists(), "Franken-MoE missing at {path}");
+        let m = crate::gguf::Model::open(std::path::Path::new(path)).unwrap();
+        unsafe { std::env::set_var("SQUEEZE_MOE_STREAM_BUDGET_MB", "1") };
+        let cfg = crate::config::ArchConfig::from_model(&m).unwrap();
+        let cfg2 = cfg.clone();
+        let mut cpu = crate::arch::qwen3moe::Qwen3Moe::new(&m, cfg, 512).unwrap();
+        let mut gpu = CudaQwen3Moe::new(&m, cfg2, 512).unwrap();
+        assert!(gpu.exp_stream, "streaming must engage under forced budget");
+        let ids = [785u32, 6722, 315, 9625, 374, 279, 1879];
+        let mut pos = 0usize;
+        for &tok in &ids {
+            let lc = cpu.forward_token(tok, pos).unwrap().to_vec();
+            let lg = gpu.forward_token(tok, pos).unwrap();
+            assert_eq!(crate::sample::argmax(&lc), crate::sample::argmax(&lg),
+                       "streaming decode argmax diverge at pos {pos}");
+            pos += 1;
+        }
+        let cfg3 = crate::config::ArchConfig::from_model(&m).unwrap();
+        let cfg4 = cfg3.clone();
+        let mut cpu2 = crate::arch::qwen3moe::Qwen3Moe::new(&m, cfg3, 512).unwrap();
+        let mut gpu2 = CudaQwen3Moe::new(&m, cfg4, 512).unwrap();
+        let lc = cpu2.forward_prompt(&ids, 0).unwrap().to_vec();
+        let lg = gpu2.forward_prompt_cuda(&ids, 0).unwrap();
+        assert_eq!(crate::sample::argmax(&lc), crate::sample::argmax(&lg),
+                   "streaming prompt argmax diverge");
+        eprintln!("streaming hits={} misses={} (cache {}B)", gpu.exp_stream_hits, gpu.exp_stream_misses, gpu.exp_cache_cap_bytes);
+    }
+    #[test]
+    #[ignore = "needs GPU: run with --ignored"]
     fn gpu_matches_cpu_logits() {
         let path = "/home/sk/inference-research/test-fixtures/tiny-qwen3moe.gguf";
         let m = crate::gguf::Model::open(std::path::Path::new(path)).unwrap();

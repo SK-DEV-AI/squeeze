@@ -137,10 +137,23 @@ pub fn validate_cuda_tensor_types(m: &Model, layer_range: &Range<usize>, nl: usi
 pub fn upload_tensors(stream: &Arc<CudaStream>, m: &Model, layer_range: &Range<usize>, nl: usize)
     -> Res<Vec<CudaSlice<u8>>>
 {
+    upload_tensors_excluding(stream, m, layer_range, nl, &[])
+}
+
+/// Like `upload_tensors`, but tensors whose name satisfies `exclude` get
+/// zero-length device slices instead of an upload (expert streaming in
+/// cuda_qwen3moe keeps expert stacks host-side). Type validation still
+/// covers excluded tensors: they are consumed on-device via staging, so
+/// an unsupported type must stay loud.
+pub fn upload_tensors_excluding(stream: &Arc<CudaStream>, m: &Model, layer_range: &Range<usize>, nl: usize,
+                                exclude: &[&str])
+    -> Res<Vec<CudaSlice<u8>>>
+{
     validate_cuda_tensor_types(m, layer_range, nl)?;
     let mut tensors_dev = Vec::with_capacity(m.tensors().len());
     for t in m.tensors() {
-        let needed = tensor_needed(&t.name, layer_range, nl);
+        let needed = tensor_needed(&t.name, layer_range, nl)
+            && !exclude.iter().any(|x| x == &t.name);
         if needed {
             tensors_dev.push(stream.clone_htod(m.tensor_bytes(t)).map_err(|e| e.to_string())?);
         } else {
