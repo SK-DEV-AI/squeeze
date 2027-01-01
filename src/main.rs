@@ -164,8 +164,20 @@ fn run_transcribe(path: &std::path::Path, wav: &std::path::Path,
     if cfg.arch != "whisper" {
         return Err(format!("transcribe: arch {:?} is not whisper (legacy GGML whisper files only)", cfg.arch));
     }
-    let mut dec = squeeze::arch::make_decoder(squeeze::arch::Backend::Cpu, &m, cfg.clone(), 448, None)
-        .map_err(|e| format!("{e}"))?;
+    // Backend: SQUEEZE_CUDA=1 (or --cuda) selects the CUDA whisper
+    // backend; loud fallback to CPU when CUDA construction fails.
+    let want_cuda = std::env::var_os("SQUEEZE_CUDA").is_some_and(|v| v != "0");
+    let mut dec = match squeeze::arch::make_decoder(
+        if want_cuda { squeeze::arch::Backend::Cuda } else { squeeze::arch::Backend::Cpu },
+        &m, cfg.clone(), 448, None) {
+        Ok(d) => d,
+        Err(e) if want_cuda => {
+            eprintln!("warning: CUDA whisper unavailable ({e}); falling back to CPU");
+            squeeze::arch::make_decoder(squeeze::arch::Backend::Cpu, &m, cfg.clone(), 448, None)
+                .map_err(|e| format!("{e}"))?
+        }
+        Err(e) => return Err(e),
+    };
     let load_s = t0.elapsed().as_secs_f32();
     let samples = squeeze::arch::mel::read_wav_file(wav)?;
     let t1 = Instant::now();

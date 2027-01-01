@@ -33,6 +33,7 @@ pub mod cuda_gemma;
 pub mod cuda_gemma4;
 pub mod cuda_qwen35;
 pub mod cuda_qwen3moe;
+pub mod cuda_whisper;
 pub mod cuda_qwen2;
 pub mod gemma;
 pub mod gemma4;
@@ -158,7 +159,7 @@ pub fn make_decoder<'m>(
             match cfg.arch.as_str() {
                 // CPU encoder stub (embed-only serving; see CPU arm note).
                 "nomic-bert" | "bert" => Box::new(bert::BertEncoder::new(m, &cfg)?),
-                "whisper" => return Err("whisper: CPU-only in v1 (CUDA backend not implemented; load without --cuda / SQUEEZE_CUDA)".into()),
+                "whisper" => Box::new(cuda_whisper::CudaWhisper::new(m, cfg)?),
                 "gemma4" => Box::new(cuda_gemma4::CudaGemma4::new(m, cfg, kv_cap)?),
                 "qwen35" => Box::new(cuda_qwen35::CudaQwen35::new(m, cfg, kv_cap)?),
                 "gemma2" | "gemma3" => Box::new(cuda_gemma::CudaGemma::new(m, cfg, kv_cap)?),

@@ -1325,10 +1325,9 @@ fn load_model(model_file: &'static Model, kv_cap_req: usize, cuda: bool) -> Resu
     // concrete-type mapping itself lives in arch::make_decoder.
     let gpu_layers_env = crate::arch::gpu_layers_env();
     let nl = cfg.block_count as usize;
-    let use_cpu_only = !cuda || is_whisper || (gpu_layers_env == Some(0) && !is_gemma && !is_qwen35);
-    if is_whisper && cuda {
-        eprintln!("whisper model {model_name}: CPU-only in v1, ignoring CUDA request");
-    }
+    // Whisper: CUDA backend available (cuda_whisper); --cuda/SQUEEZE_CUDA
+    // selects it via make_decoder's arm, CPU otherwise.
+    let use_cpu_only = !cuda || (gpu_layers_env == Some(0) && !is_gemma && !is_qwen35);
     let backend = if use_cpu_only { crate::arch::Backend::Cpu } else { crate::arch::Backend::Cuda };
     if backend == crate::arch::Backend::Cuda && !is_gemma && !is_qwen35 && !is_qwen3moe
         && matches!(gpu_layers_env, Some(k) if k > 0 && k < nl) {
