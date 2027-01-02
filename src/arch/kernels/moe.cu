@@ -309,6 +309,61 @@ __device__ __forceinline__ float moe_expf_host(float x) {
     return (float)res;
 }
 
+// Faithful port of host glibc 2.44 logf (__logf_finite@GLIBC_2.27,
+// Szabolcs Nagy's logf: constants extracted from libm.so.6
+// __logf_data .rodata, polynomial arrangement decoded from the
+// compiled FMA sequence and validated in a Python double-precision
+// simulation of the exact asm). Structure (e_logf.c):
+//   x = 2^k * z, z in table bin; r = z*invc - 1
+//   y0 = logc + k*ln2 ; log1p(r) ~= r + r^2*(PC + r*PB + r^2*PA)
+// evaluated as fma(r, PB, fma(r2, PA, PC)) inner, then
+// y = fma(r2, inner, r + y0), all in double with __fma_rn pinned
+// (plain mul for r*r is exact: no contraction partner).
+// Validated BIT-EXACT vs host logf in simulation over uniform
+// random bits, dense ranges, subnormal band and specials
+// (NaN payload class excepted). NOT CUDA's ::logf (different poly,
+// last-ulp divergences) — this is the whole point of the port:
+// device router must stay bitwise with host moe_route.
+__device__ __forceinline__ float moe_logf_host(float x) {
+    static const unsigned long long TAB[16][2] = {
+        {0x3ff661ec79f8f3beULL, 0xbfd57bf7808caadeULL}, {0x3ff571ed4aaf883dULL, 0xbfd2bef0a7c06ddbULL},
+        {0x3ff49539f0f010b0ULL, 0xbfd01eae7f513a67ULL}, {0x3ff3c995b0b80385ULL, 0xbfcb31d8a68224e9ULL},
+        {0x3ff30d190c8864a5ULL, 0xbfc6574f0ac07758ULL}, {0x3ff25e227b0b8ea0ULL, 0xbfc1aa2bc79c8100ULL},
+        {0x3ff1bb4a4a1a343fULL, 0xbfba4e76ce8c0e5eULL}, {0x3ff12358f08ae5baULL, 0xbfb1973c5a611cccULL},
+        {0x3ff0953f419900a7ULL, 0xbfa252f438e10c1eULL}, {0x3ff0000000000000ULL, 0x0000000000000000ULL},
+        {0x3fee608cfd9a47acULL, 0x3faaa5aa5df25984ULL}, {0x3feca4b31f026aa0ULL, 0x3fbc5e53aa362eb4ULL},
+        {0x3feb2036576afce6ULL, 0x3fc526e57720db08ULL}, {0x3fe9c2d163a1aa2dULL, 0x3fcbc2860d224770ULL},
+        {0x3fe886e6037841edULL, 0x3fd1058bc8a07ee1ULL}, {0x3fe767dcf5534862ULL, 0x3fd4043057b6ee09ULL}};
+    unsigned int u = __float_as_uint(x);
+    if (u == 0x3f800000u) return 0.0f; // x == 1
+    if ((unsigned int)(u - 0x00800000u) > 0x7effffffu) {
+        if (u * 2u == 0u) return -INFINITY;
+        if (u == 0x7f800000u) return INFINITY;
+        if ((u & 0x80000000u) || u * 2u >= 0xff000000u) return __uint_as_float(0xffc00000u);
+        // subnormal: normalize by 2^23 (exact), then ix -= 23<<23
+        x = x * 8388608.0f;
+        u = (__float_as_uint(x) - (23u << 23));
+    }
+    unsigned int tmp = u - 0x3f330000u;
+    int wi = (int)tmp;
+    unsigned int idx = (unsigned int)((wi >> 19) & 0xf);
+    int e = wi >> 23;
+    unsigned int iz = u - (tmp & 0xff800000u);
+    double z = (double)__uint_as_float(iz);
+    double invc = moe_d_bits(TAB[idx][0]);
+    double logc = moe_d_bits(TAB[idx][1]);
+    const double LN2 = moe_d_bits(0x3fe62e42fefa39efULL);
+    const double PA = moe_d_bits(0xbfd00ea348b88334ULL);
+    const double PB = moe_d_bits(0x3fd5575b0be00b6aULL);
+    const double PC = moe_d_bits(0xbfdffffef20a4123ULL);
+    double r = __fma_rn(z, invc, -1.0);
+    double h = __fma_rn((double)e, LN2, logc);
+    double r2 = r * r;
+    double inner = __fma_rn(r, PB, __fma_rn(r2, PA, PC));
+    double y = __fma_rn(r2, inner, r + h);
+    return (float)y;
+}
+
 extern "C" __global__ void moe_router_kernel(const float* __restrict__ logits, float* __restrict__ probs,
                                              int* __restrict__ idx_out, float* __restrict__ w_out,
                                              int n, int topk, int gating, float norm_eps, float scale) {
@@ -327,7 +382,7 @@ extern "C" __global__ void moe_router_kernel(const float* __restrict__ logits, f
     } else { // SqrtSoftplus
         for (int i = 0; i < n; ++i) {
             float x = logits[i];
-            float sp = (x > 20.0f) ? x : (x < -30.0f) ? moe_expf_host(x) : (float)log((double)(1.0f + moe_expf_host(x)));
+            float sp = (x > 20.0f) ? x : (x < -30.0f) ? moe_expf_host(x) : moe_logf_host(1.0f + moe_expf_host(x));
             probs[i] = sqrtf(sp);
         }
     }
@@ -345,6 +400,13 @@ extern "C" __global__ void moe_router_kernel(const float* __restrict__ logits, f
     for (int j = 0; j < topk; ++j) sum += w_out[j];
     float denom = (norm_eps > 0.0f) ? (sum + norm_eps) : fmaxf(sum, 6.103515625e-5f);
     for (int j = 0; j < topk; ++j) w_out[j] = w_out[j] / denom * scale;
+}
+
+// Test-only elementwise harness for moe_logf_host (ignored GPU tests
+// compare against host libm logf over broad ranges).
+extern "C" __global__ void moe_logf_test_kernel(const float* __restrict__ x, float* __restrict__ y, int n) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) y[i] = moe_logf_host(x[i]);
 }
 
 extern "C" __global__ void moe_sigmoid_kernel(float* __restrict__ v) {

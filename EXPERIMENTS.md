@@ -48,7 +48,7 @@ and per-lane reports under `../` (private). Numbers are from this box
 |---|---|---|
 | MTP draft speculation (CPU+CUDA) | `SQUEEZE_MTP_N=2` | slower than plain decode on this box (see above) |
 | Fast GDN scan modes 1/2/4 | `SQUEEZE_GDN_VEC=1\|2\|4` | +36–45% CPU prefill but flips greedy tokens (numerics decision 2026-12-27: keep bit-exact mode 3 default) |
-| MoE SqrtSoftplus graphs | `SQUEEZE_MOE_GRAPHS=1` forces | logf not bit-ported; only used by 284B+ DeepSeek (no small model) |
+| MoE SqrtSoftplus graphs | default-on for all gatings (`SQUEEZE_MOE_GRAPHS=0` escapes) | **Closed 2026-12-31:** faithful glibc 2.44 `logf_finite` device port proven 0 mismatches over 500,027 cases vs host; no shipped small checkpoint uses gating 4 (284B+ DeepSeek class), so behavior is unchanged on current files |
 | BN256 / swizzle / persistent GEMM tiles | `SQUEEZE_MMA_CFG=64x256\|64x256w2`, `SQUEEZE_MMA_SWIZZLE`, `SQUEEZE_MMA_PERSIST` | measured ≤1.07× / slower |
 | Expanded-byte weight repack | `SQUEEZE_REPACK=1` | 0.968× |
 | Hugepages | `SQUEEZE_HUGEPAGE=1` | measured null |
