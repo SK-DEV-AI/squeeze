@@ -125,24 +125,27 @@ pub struct CudaQwen3Moe {
     kv_v_codes: CudaSlice<i8>, kv_v_scales: CudaSlice<f32>,
 }
 
-/// Graph rollout gate: SQUEEZE_MOE_GRAPHS=0 forces off, =1 forces on
-/// (any gating), unset follows MOE_GRAPHS_DEFAULT_ON filtered by
-/// gating. DECISION history: graphs first landed opt-in (2026-12-27)
-/// because the device router used a correctly-rounded double exp
-/// that missed host libm expf by 1 ulp on 1/3072 weights. The expf
-/// lane then ported glibc 2.44's __expf_finite faithfully
-/// (`moe_expf_host` in cuda_kernels.cu; same constants/table/FMA
-/// sequence, verified bit-exact vs host expf over 21.5M inputs) —
-/// with exp bitwise, the Softmax and Sigmoid router paths (only exp
-/// + exact-order renorm) are bitwise vs host `moe_route`, so graphs
-/// are DEFAULT ON for those gatings. SqrtSoftplus additionally needs
-/// host logf, which is not ported — it stays opt-in via env=1.
+/// Graph rollout gate: SQUEEZE_MOE_GRAPHS=0 forces off, unset/=1 on.
+/// DECISION history: graphs first landed opt-in (2026-12-27) because
+/// the device router used a correctly-rounded double exp that missed
+/// host libm expf by 1 ulp on 1/3072 weights. The expf lane then
+/// ported glibc 2.44's __expf_finite faithfully (`moe_expf_host`;
+/// verified bit-exact over 21.5M inputs), making Softmax/Sigmoid
+/// router paths bitwise vs host `moe_route` — DEFAULT ON. The logf
+/// lane (2027-01) ported glibc __logf_finite the same way
+/// (`moe_logf_host`; constants from libm .rodata __logf_data,
+/// polynomial arrangement decoded from the compiled FMA sequence,
+/// bit-exact in simulation over uniform bits + subnormals +
+/// specials), so SqrtSoftplus is DEFAULT ON too (no shipped
+/// checkpoint uses gating 4 — 284B+ DeepSeek class only — but the
+/// path is now proven, not opt-in).
 const MOE_GRAPHS_DEFAULT_ON: bool = true;
+#[allow(unused_variables)]
 fn moe_graphs_wanted(softplus_gating: bool) -> bool {
+    let _ = softplus_gating;
     match std::env::var("SQUEEZE_MOE_GRAPHS") {
         Ok(v) if v == "0" => false,
-        Ok(_) => true,
-        Err(_) => MOE_GRAPHS_DEFAULT_ON && !softplus_gating,
+        _ => MOE_GRAPHS_DEFAULT_ON,
     }
 }
 
@@ -223,7 +226,7 @@ impl CudaQwen3Moe {
             "moe_scatter_copy_kernel", "moe_combine_kernel",
             "copy_dequant_token_graph_kernel", "rope_kernel_graph",
             "quantize_q8_kv_graph_kernel", "attn_kernel_q8_graph", "attn_kernel_q8s128_graph",
-            "moe_router_kernel", "moe_sigmoid_kernel", "f32_axpy_dev_kernel",
+            "moe_router_kernel", "moe_sigmoid_kernel", "moe_logf_test_kernel", "f32_axpy_dev_kernel",
             "gemv_kernel_graph", "gemv_int8_kernel_graph", "gemv_q6k_int8_kernel_graph",
             "gemv_q4k_int8_kernel_graph"])?;
         // Upload all weights once (stacked experts included) — except
@@ -1401,6 +1404,68 @@ fn sigmoid(x: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Bitwise harness: moe_logf_host (device) vs host libm logf over
+    /// dense/random/subnormal/special inputs. NaN payloads compared by
+    /// class only (host returns hardware-default NaN; device returns
+    /// the ported 0xffc00000 — both quiet NaNs, values never compared).
+    #[test]
+    #[ignore = "needs GPU: run with --ignored"]
+    fn logf_device_bitwise_vs_host() {
+        let ctx = cudarc::driver::CudaContext::new(0).unwrap();
+        let stream = ctx.new_stream().unwrap();
+        let module = crate::arch::cuda_common::load_kernel_module(&ctx).unwrap();
+        let f = module.load_function("moe_logf_test_kernel").unwrap();
+        let pat = |seed: u32, i: usize| {
+            let mut s = seed.wrapping_add(i as u32 * 2654435761);
+            s ^= s >> 13; s = s.wrapping_mul(2246822519); s ^= s >> 15;
+            s
+        };
+        let mut cases: Vec<f32> = Vec::new();
+        // dense positive ranges + dyadic sweep
+        for i in 0..200_000u32 {
+            let v = (pat(3, i as usize) % 1_000_000) as f32 / 1000.0 + 0.001;
+            cases.push(v);
+        }
+        for i in 0..100_000u32 {
+            let e = -149 + (pat(5, i as usize) % 277) as i32;
+            cases.push(f32::from_bits((pat(7, i as usize) & 0x7fffff) | (((e + 127) as u32) << 23)));
+        }
+        // random finite bit patterns (positive; negatives/specials below)
+        for i in 0..200_000u32 {
+            let u = pat(11, i as usize) & 0x7f7fffff;
+            if u == 0 { continue; }
+            cases.push(f32::from_bits(u));
+        }
+        // subnormal band + specials
+        for u in [0u32, 1, 2, 3, 0x007fffff, 0x00800000, 0x80000000, 0x3f800000, 0x3f7fffff, 0x3f800001, 0x7f7fffff, 0x7f800000] {
+            cases.push(f32::from_bits(u));
+            cases.push(f32::from_bits(u | 0x80000000));
+        }
+        cases.push(f32::NAN); cases.push(-1.0); cases.push(-0.5);
+        let n = cases.len();
+        let xd = stream.clone_htod(&cases[..]).unwrap();
+        let mut yd = stream.alloc_zeros::<f32>(n).unwrap();
+        let n_i = n as i32;
+        let grid = (((n as u32) + 255) / 256).max(1);
+        let mut b = stream.launch_builder(&f);
+        b.arg(&xd); b.arg(&mut yd); b.arg(&n_i);
+        unsafe { b.launch(cudarc::driver::LaunchConfig { grid_dim: (grid, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 }) }.unwrap();
+        let got: Vec<f32> = stream.clone_dtoh(&yd).unwrap();
+        let mut bad = 0usize;
+        for (x, g) in cases.iter().zip(got.iter()) {
+            let h = x.ln();
+            if x.is_nan() && g.is_nan() { continue; }
+            if g.to_bits() != h.to_bits() {
+                bad += 1;
+                if bad <= 8 {
+                    eprintln!("logf mismatch x={x} dev={g} host={h} devbits={:#x} hostbits={:#x}", g.to_bits(), h.to_bits());
+                }
+            }
+        }
+        eprintln!("logf bitwise: {bad} mismatches over {n} cases");
+        assert_eq!(bad, 0, "device logf not bit-exact vs host");
+    }
 
     /// Expert-streaming value parity: forced streaming (budget 1MiB)
     /// must match the CPU trunk argmax token-for-token (decode loop +
