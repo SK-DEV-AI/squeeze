@@ -120,7 +120,7 @@ models only for agents.
   the lane actually read them (its report should cite doc sections); a
   lane that starts coding before reading gets stopped and sent back.
 
-Re-entry order: **this file → STATUS.md (audit) → README.md (milestone log) →
+Re-entry order: **this file → CONTINUATION.md (continuation ledger: what is built, opt-in, unbuilt, measured-rejected, blocked, or impossible; in-flight lanes and execution order) → STATUS.md (audit) → README.md (milestone log) →
 EXPERIMENTS.md (measured nulls + default-off inventory) → OPTIMIZATIONS.md
 (per-optimization × per-family transfer matrix; new-family lanes must
 disposition their column before merge)** →

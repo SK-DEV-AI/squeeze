@@ -34,7 +34,7 @@
 > measured numbers, and the debt ledger; `CODEMAP.md` for the architecture.
 
 **Re-entry after compaction: read `CODEMAP.md` first** (file map, invariants,
-gotcha ledger, exact commands), then `STATUS.md`, then this milestone log.
+gotcha ledger, exact commands), then `CONTINUATION.md`, `STATUS.md`, then this milestone log.
 
 Target: i5-12450H (AVX2/FMA/AVX-VNNI, no AVX-512/AMX) + RTX 2050 Laptop
 (GA107 SM86, 4 GiB, 55 W) + DDR4 (8 GiB single-channel now, 16 GiB dual-channel
