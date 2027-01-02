@@ -17,7 +17,7 @@ Legend: ✅ applied+measured · 🟡 partial/env-only · ✗ measured null/rejec
 | Optimization | qwen2/3 | gemma2/3 | qwen3.5 GDN | qwen3moe | gemma4 | llama | vision | embed |
 |---|---|---|---|---|---|---|---|---|
 | GGUF mmap loader + config resolution | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
-| Tokenizer dispatch (BPE/SPM per file; UGM ⬜ global gap) | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| Tokenizer dispatch (BPE/SPM/UGM/WordPiece per file) | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
 | CPU quant kernels (per type, incl. Q5_K/IQ4) | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | 🟡 Q8_0 measured, other quants ⬜ |
 | Phase-aware thread pool (12/12, measured) | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
 | CPU parallel-heads attention (pool job, default-on ≥512) | ✅ | ✅ | ✅ attn layers | ✅ (1.77–1.79×, bitwise) | ✅ | ✅ | ✗ already parallel in-tower (spawn share ≤0.14%, pool-ize below bar) | ✅ via trunk |
@@ -72,5 +72,5 @@ Legend: ✅ applied+measured · 🟡 partial/env-only · ✗ measured null/rejec
 - Cross-layer KV sharing (MiniCache / trained codec): ✗ measured dead on qwen3-1.7b + gemma3 (cosine ≈0.00).
 - Double-buffered MMA staging: measured worse (occupancy), reverted. B-ldmatrix.trans: failed empirical tests.
 - TurboQuant KV: measured no-go vs shipped windowed-K7 at equal bytes; revisit only on ≥32K-primary evidence.
-- SSD cold-tier spill: lossless file-backed K7/V5 rows when cold rows exceed `SQUEEZE_KV_SPILL_GPU_ROWS` (default 16384); synchronous pread cost measured, async prefetch follow-up.
+- SSD cold-tier spill: lossless file-backed K7/V5 rows when cold rows exceed `SQUEEZE_KV_SPILL_GPU_ROWS` (default 16384); async reader-thread prefetch default-on when spill engages (`SQUEEZE_KV_SPILL_PREFETCH=0` escapes); copy-stream H2D overlap and multi-reader parallelism remain measured follow-ups.
 - Continuous batching: opt-in slot scheduler for chat (`SQUEEZE_BATCHING=1`); shared-GEMM seq-masked kernels remain follow-up.
