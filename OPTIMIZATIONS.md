@@ -56,7 +56,7 @@ Legend: ✅ applied+measured · 🟡 partial/env-only · ✗ measured null/rejec
 | Embedding pooling (last-token ✅ measured / mean+CLS 🟡 unit-tested, ⬜ real-file) | embed.rs; RANK decoder head ✅ (Qwen3-Reranker) | BERT-family encoders (mean/CLS) = v2 candidate (nomic/minilm/bge) |
 | Bidirectional attention encoder | ✅ nomic-bert/bert CPU (src/arch/bert.rs, WordPiece, mean pooling; cosine ≥0.99935 vs llama.cpp on 8 texts) | CUDA BERT encoder not implemented; CUDA embedder remains Qwen-trunk only (default-on f32-KV) |
 | NoPE layers (rope-free every Nth) | SmolLM3-3B CPU (fork of qwen2 trunk) | CUDA via interleaved-rope kernel mode (trigger) |
-| Longrope (short/long factor switch by ctx) | Phi-4-mini CPU (new phi3.rs module; exact 64/64 @ctx4096+8192; attn-par ported 1.67–1.84× bitwise) | CUDA phi3 deferred (trigger) |
+| Longrope (short/long factor switch by ctx) | Phi-4-mini CPU+CUDA (phi3.rs + cuda_phi3.rs; exact 64/64 @ctx4096+8192; CUDA token-identical at both caps; attn-par ported 1.67–1.84× bitwise) | CUDA graphs/split-KV/FA2 not yet for phi3 |
 | Interleaved rope pairing (llama) | ✅ CPU (config-driven `rope_interleaved`) | CUDA llama arm still halves — wrong on CUDA llama files until kernel mode (STATUS debt) |
 | Recall@k harness (embeddings yardstick) | ✅ bench/recall.py (FiQA subset; default ≡ HF recall) | standing eval for any future embedder change |
 | Skip-logits trunk forward (embed waste) | ✅ −156 MB RSS, bitwise-identical outputs | generation path untouched (flag defaults off there) |

@@ -33,6 +33,7 @@ const SECTIONS: &[&str] = &[
     "gemma4.cu",
     "window.cu",
     "whisper.cu",
+    "phi3.cu",
 ];
 
 fn main() {

@@ -32,6 +32,7 @@ pub mod cuda_common;
 pub mod cuda_gemma;
 pub mod cuda_gemma4;
 pub mod cuda_qwen35;
+pub mod cuda_phi3;
 pub mod cuda_qwen3moe;
 pub mod cuda_whisper;
 pub mod cuda_qwen2;
@@ -151,7 +152,7 @@ pub fn make_decoder<'m>(
     // Unknown archs are a loud error in both arms — no silent dense
     // fallback (a new family must add its arm here deliberately).
     let unsupported = |arch: &str| -> String {
-        format!("unsupported arch '{arch}' (supported: qwen2, qwen3, llama, smollm3, phi3 [CPU], gemma2, gemma3, gemma4, qwen35, qwen3moe, whisper [CPU])")
+        format!("unsupported arch '{arch}' (supported: qwen2, qwen3, llama, smollm3, phi3, gemma2, gemma3, gemma4, qwen35, qwen3moe, whisper)")
     };
     Ok(match backend {
         Backend::Cpu => match cfg.arch.as_str() {
@@ -176,6 +177,7 @@ pub fn make_decoder<'m>(
             match cfg.arch.as_str() {
                 // CPU encoder stub (embed-only serving; see CPU arm note).
                 "nomic-bert" | "bert" => Box::new(bert::BertEncoder::new(m, &cfg)?),
+                "phi3" => Box::new(cuda_phi3::CudaPhi3::new(m, cfg, kv_cap)?),
                 "whisper" => Box::new(cuda_whisper::CudaWhisper::new(m, cfg)?),
                 "gemma4" => Box::new(cuda_gemma4::CudaGemma4::new(m, cfg, kv_cap)?),
                 "qwen35" => Box::new(cuda_qwen35::CudaQwen35::new(m, cfg, kv_cap)?),
