@@ -23,7 +23,8 @@ use std::fs::File;
 use std::io;
 use std::os::unix::fs::FileExt;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{Receiver, SyncSender};
 
 pub type Res<T> = Result<T, String>;
 
@@ -45,7 +46,124 @@ fn free_bytes(path: &std::path::Path) -> u64 {
 
 static SPILL_COUNTER: AtomicU64 = AtomicU64::new(0);
 
+struct PrefetchReq { seq: u64, layer: usize, row0: usize, n: usize }
+
+/// Background reader thread for the spill tier (async prefetch).
+/// Requests flow main→reader over an unbounded channel (tiny structs,
+/// never blocks the submitter); results flow back over a bounded
+/// channel (16 in flight ≈ ≤64MB host buffers) so memory stays capped
+/// and backpressure propagates to the reader. Single reader = strict
+/// FIFO order; `wait(seq)` discards stale results (seq < wanted) so an
+/// abandoned token's leftovers can never contaminate later waits.
+/// Cancellation: `stop` flag checked on timeouts (≤20ms) — Drop joins
+/// promptly even with a full queue.
+pub struct Prefetcher {
+    tx: Option<std::sync::mpsc::Sender<PrefetchReq>>,
+    rx: Option<Receiver<(u64, Res<(Vec<u8>, Vec<u8>)>)>>,
+    stop: std::sync::Arc<AtomicBool>,
+    handle: Option<std::thread::JoinHandle<()>>,
+    next_seq: AtomicU64,
+}
+
+/// Max prefetched results buffered host-side.
+const PREFETCH_INFLIGHT: usize = 16;
+
+impl Prefetcher {
+    fn spawn(k_file: File, v_file: File, cold_rows: usize, k_row_bytes: usize, v_row_bytes: usize) -> Self {
+        let (req_tx, req_rx) = std::sync::mpsc::channel::<PrefetchReq>();
+        let (res_tx, res_rx) = std::sync::mpsc::sync_channel::<(u64, Res<(Vec<u8>, Vec<u8>)>)>(PREFETCH_INFLIGHT);
+        let stop = std::sync::Arc::new(AtomicBool::new(false));
+        let stop_t = stop.clone();
+        let handle = std::thread::Builder::new().name("squeeze-kv-prefetch".into())
+            .spawn(move || {
+                let off = |layer: usize, row: usize, rb: usize| ((layer * cold_rows + row) * rb) as u64;
+                loop {
+                    if stop_t.load(Ordering::Relaxed) { break; }
+                    let req = match req_rx.recv_timeout(std::time::Duration::from_millis(20)) {
+                        Ok(r) => r,
+                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+                        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                    };
+                    let read_one = |f: &File, rowb: usize| -> Res<Vec<u8>> {
+                        let mut buf = vec![0u8; req.n * rowb];
+                        f.read_exact_at(&mut buf, off(req.layer, req.row0, rowb))
+                            .map_err(|e| format!("kv-spill prefetch read layer{} row{}: {e}", req.layer, req.row0))?;
+                        Ok(buf)
+                    };
+                    let item = (req.seq, read_one(&k_file, k_row_bytes).and_then(|k| {
+                        read_one(&v_file, v_row_bytes).map(|v| (k, v))
+                    }));
+                    // Bounded result channel: try_send retry loop so the
+                    // stop flag stays responsive (Drop must join fast).
+                    let mut item = Some(item);
+                    let mut dead = false;
+                    while let Some(it) = item.take() {
+                        match res_tx.try_send(it) {
+                            Ok(()) => {}
+                            Err(std::sync::mpsc::TrySendError::Full(it2)) => {
+                                if stop_t.load(Ordering::Relaxed) { dead = true; break; }
+                                std::thread::sleep(std::time::Duration::from_millis(2));
+                                item = Some(it2);
+                            }
+                            Err(std::sync::mpsc::TrySendError::Disconnected(_)) => { dead = true; break; }
+                        }
+                    }
+                    if dead { break; }
+                }
+            })
+            .expect("spawn kv-prefetch thread");
+        Prefetcher {
+            tx: Some(req_tx),
+            rx: Some(res_rx),
+            stop,
+            handle: Some(handle),
+            next_seq: AtomicU64::new(0),
+        }
+    }
+
+    /// Enqueue a read; returns its ticket. Never blocks (unbounded reqs).
+    pub fn submit(&self, layer: usize, row0: usize, n: usize) -> Res<u64> {
+        let seq = self.next_seq.fetch_add(1, Ordering::Relaxed);
+        let tx = self.tx.as_ref().ok_or("kv-spill prefetch: shutdown")?;
+        tx.send(PrefetchReq { seq, layer, row0, n })
+            .map_err(|_| "kv-spill prefetch: reader thread exited".to_string())?;
+        Ok(seq)
+    }
+
+    /// Wait for ticket `seq`, discarding any stale earlier results
+    /// (abandoned tokens). FIFO single producer ⇒ seqs arrive in order.
+    pub fn wait(&self, seq: u64) -> Res<(Vec<u8>, Vec<u8>)> {
+        let rx = self.rx.as_ref().ok_or("kv-spill prefetch: shutdown")?;
+        loop {
+            let (s, res) = rx.recv().map_err(|_| "kv-spill prefetch: reader thread exited".to_string())?;
+            if s == seq { return res; }
+            if s > seq {
+                return Err(format!("kv-spill prefetch: out-of-order result {s} waiting {seq}"));
+            }
+            // s < seq: stale (abandoned submit) — discard.
+        }
+    }
+
+    pub fn request_stop(&self) {
+        self.stop.store(true, Ordering::Relaxed);
+    }
+}
+
+impl Drop for Prefetcher {
+    fn drop(&mut self) {
+        self.request_stop();
+        self.tx.take();
+        self.rx.take();
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
 pub struct SpillTier {
+    /// Async reader (None when SQUEEZE_KV_SPILL_PREFETCH=0 or spawn
+    /// failed — sync read_rows path then applies, unchanged semantics).
+    prefetcher: Option<Prefetcher>,
     dir: PathBuf,
     k_file: File,
     v_file: File,
@@ -111,7 +229,23 @@ impl SpillTier {
         v_file.set_len(v_size).map_err(|e| format!("kv-spill: set_len v: {e}"))?;
         eprintln!("squeeze: kv-spill tier at {} ({} layers x {} cold rows, {:.2} GiB projected)",
             dir.display(), nl, cold_rows, projected as f64 / (1024.0 * 1024.0 * 1024.0));
-        Ok(SpillTier { dir, k_file, v_file, cold_rows, k_row_bytes, v_row_bytes, projected_bytes: projected })
+        // Async prefetcher (reader thread). Fail-open: cloning handles
+        // or spawning is best-effort — the sync path below stays correct.
+        let prefetch_off = std::env::var_os("SQUEEZE_KV_SPILL_PREFETCH")
+            .map(|v| v == "0").unwrap_or(false);
+        let prefetcher = if prefetch_off {
+            None
+        } else {
+            match (k_file.try_clone(), v_file.try_clone()) {
+                (Ok(kc), Ok(vc)) => Some(Prefetcher::spawn(kc, vc, cold_rows, k_row_bytes, v_row_bytes)),
+                (kres, vres) => {
+                    eprintln!("squeeze: kv-spill prefetch unavailable ({:?} / {:?}); synchronous fetch",
+                        kres.err(), vres.err());
+                    None
+                }
+            }
+        };
+        Ok(SpillTier { prefetcher, dir, k_file, v_file, cold_rows, k_row_bytes, v_row_bytes, projected_bytes: projected })
     }
 
     fn off(&self, layer: usize, row: usize, row_bytes: usize) -> u64 {
@@ -148,10 +282,35 @@ impl SpillTier {
     }
 
     pub fn dir(&self) -> &std::path::Path { &self.dir }
+
+    /// Is the async prefetcher running?
+    pub fn prefetch_enabled(&self) -> bool { self.prefetcher.is_some() }
+
+    /// Submit an async read of rows [row0, row0+n) for `layer`.
+    /// Returns the ticket to pass to `prefetch_wait`, or None when
+    /// prefetch is disabled (caller falls back to sync `read_rows`).
+    pub fn prefetch_submit(&self, layer: usize, row0: usize, n: usize) -> Res<Option<u64>> {
+        match &self.prefetcher {
+            None => Ok(None),
+            Some(p) => Ok(Some(p.submit(layer, row0, n)?)),
+        }
+    }
+
+    /// Wait for a submitted ticket's rows (discards stale earlier
+    /// results from abandoned submits — see Prefetcher::wait).
+    pub fn prefetch_wait(&self, seq: u64) -> Res<(Vec<u8>, Vec<u8>)> {
+        match &self.prefetcher {
+            None => Err("kv-spill prefetch: not enabled".into()),
+            Some(p) => p.wait(seq),
+        }
+    }
 }
 
 impl Drop for SpillTier {
     fn drop(&mut self) {
+        // Stop the reader first so no reads race the unlink; the
+        // Prefetcher's own Drop joins it promptly (≤~40ms worst case).
+        if let Some(p) = &self.prefetcher { p.request_stop(); }
         // Best-effort cleanup; files close with the handles. An orphaned
         // directory after a crash is harmless (fresh name next start).
         let _ = io::Error::last_os_error();
@@ -181,6 +340,53 @@ mod tests {
         let spill_dir = t.dir().to_path_buf();
         drop(t);
         assert!(!spill_dir.exists(), "drop must clean the spill dir");
+        unsafe { std::env::remove_var("SQUEEZE_KV_SPILL_DIR") };
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn prefetch_order_stale_skip_and_cancel() {
+        let dir = std::env::temp_dir().join(format!("squeeze-kvspill-pf-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        unsafe { std::env::set_var("SQUEEZE_KV_SPILL_DIR", &dir) };
+        unsafe { std::env::remove_var("SQUEEZE_KV_SPILL_PREFETCH") };
+        let t = SpillTier::create(2, 64, 30, 22).unwrap();
+        assert!(t.prefetch_enabled(), "prefetcher should default on");
+        // Seed known rows in both layers.
+        for layer in 0..2usize {
+            let k: Vec<u8> = (0..64 * 30).map(|i| (i % 251) as u8).collect();
+            let v: Vec<u8> = (0..64 * 22).map(|i| (255 - (i % 251)) as u8).collect();
+            t.write_rows(layer, 0, &k, &v).unwrap();
+        }
+        // In-order submits/waits match direct reads.
+        let mut tickets = Vec::new();
+        for i in 0..20usize {
+            let layer = i % 2;
+            let row0 = (i * 3) % 48;
+            tickets.push((layer, row0, t.prefetch_submit(layer, row0, 8).unwrap().unwrap()));
+        }
+        for (layer, row0, seq) in &tickets {
+            let (k, v) = t.prefetch_wait(*seq).unwrap();
+            let (ek, ev) = t.read_rows(*layer, *row0, 8).unwrap();
+            assert_eq!(k, ek, "prefetch k mismatch layer{layer} row{row0}");
+            assert_eq!(v, ev, "prefetch v mismatch layer{layer} row{row0}");
+        }
+        // Stale-skip: submit 3, wait only the last.
+        let s0 = t.prefetch_submit(0, 0, 4).unwrap().unwrap();
+        let s1 = t.prefetch_submit(1, 4, 4).unwrap().unwrap();
+        let s2 = t.prefetch_submit(0, 8, 4).unwrap().unwrap();
+        assert!(s0 < s1 && s1 < s2);
+        let (k, _) = t.prefetch_wait(s2).unwrap();
+        let (ek, _) = t.read_rows(0, 8, 4).unwrap();
+        assert_eq!(k, ek, "wait-to-seq must skip stale results and land on the right ticket");
+        // Cancellation: flood submits, never wait, drop must join promptly
+        // (test completion is the assertion — a hang fails the suite).
+        for _ in 0..200 {
+            let _ = t.prefetch_submit(0, 0, 16).unwrap();
+        }
+        let tdir = t.dir().to_path_buf();
+        drop(t);
+        assert!(!tdir.exists());
         unsafe { std::env::remove_var("SQUEEZE_KV_SPILL_DIR") };
         let _ = std::fs::remove_dir_all(&dir);
     }

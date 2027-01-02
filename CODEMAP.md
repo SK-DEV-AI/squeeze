@@ -144,7 +144,7 @@ banner is first-person experimental/single-machine — keep it.
 
 ```sh
 cd /home/sk/inference-research/engine
-cargo test --release                                  # 128 pass + 2 integration; 22 ignored (GPU parity incl. kv-window KL tests + benches). Fixtures persisted under ../test-fixtures/ with loud asserts (silent-skip era fixed 2026-12-27; see STATUS debt ledger)
+cargo test --release                                  # 139 pass + 2 integration; 28 ignored (GPU parity incl. kv-window KL tests + benches). Fixtures persisted under ../test-fixtures/ with loud asserts (silent-skip era fixed 2026-12-27; see STATUS debt ledger)
 cargo test --release gpu_matches_cpu_logits -- --ignored --nocapture   # GPU parity (needs GPU+models)
 cargo build --release                                 # target-cpu=native via .cargo/config.toml
 ./target/release/squeeze inspect <model.gguf>         # arch/tensors/tokenizer, parse ms
@@ -159,14 +159,14 @@ SQUEEZE_MMA_BF16ACT=0 | SQUEEZE_MMA_SWIZZLE=8|16 | SQUEEZE_MMA_PERSIST | SQUEEZE
 SQUEEZE_GDN_VEC=0..4 (default 3 bit-exact) | SQUEEZE_MOE_GRAPHS=0(off)|1(force) | SQUEEZE_MOE_DEVROUTER=1 | SQUEEZE_MOE_PARITY=1
 SQUEEZE_MTP_PROFILE=1 | SQUEEZE_MTP_GRAPH=1 | SQUEEZE_MTP_N=k | SQUEEZE_NO_DP4A_VERIFY=1 | SQUEEZE_Q35_SCAN2 / SQUEEZE_NO_Q35_SCAN2
 SQUEEZE_REPACK=expanded | SQUEEZE_HUGEPAGE=1 (opt-in, measured null) | SQUEEZE_NO_GROUPED_MOE=1 | SQUEEZE_MAX_MODELS=k
-SQUEEZE_KV_WINDOW=N (1=2048, min 512; windowed low-bit KV, qwen2 CUDA hd128/64, DEFAULT ON 2048/K7 since 2026-12-30, =0 escapes; graphs cover pre-window segment only) | SQUEEZE_KV_KBITS=7 (K7 cold tier default; 6 via =6)
+SQUEEZE_KV_WINDOW=N (1=2048, min 512; windowed low-bit KV, qwen2 CUDA hd128/64, DEFAULT ON 2048/K7 since 2026-12-30, =0 escapes; graphs cover pre-window segment only) | SQUEEZE_KV_KBITS=7 (K7 cold tier default; 6 via =6) | SQUEEZE_KV_SPILL_GPU_ROWS=N (SSD cold-tier threshold; default 16384, 0=always spill) | SQUEEZE_KV_SPILL_PREFETCH=0 (escape async spill prefetch)
 SQUEEZE_EMBED_F32=1 (exact f32 embed token loop) | SQUEEZE_EMBED_F32KV=1 (f32 KV with F32) | SQUEEZE_EMBED_Q8KV=1 (v1 Q8-KV embed) | SQUEEZE_EMBED_INT8ACT=1 | SQUEEZE_EMBED_TOKENLOOP=1 | SQUEEZE_EMBED_NO_EOS=1
 SQUEEZE_MMPROJ=<path> (--image fallback) | SQUEEZE_NO_HUGEPAGE=1 (escape) | SQUEEZE_NO_NFKC=1 (SPM identity normalize) | SQUEEZE_PERSIST_BLOCKS=k
 SQUEEZE_CPU_ATTN_PAR=0 (escape parallel CPU attention; default ON ≥512 pos) | SQUEEZE_CLI_PREFILL_CHUNK=<tokens> (CLI chunked-prefill override) | SQUEEZE_KV_DIRECT_ATTN=1 (window-prefill direct-kernel A/B escape) | SQUEEZE_Q35_GATED_BF16=1 (opt-in qwen35 gated-norm fusion) | SQUEEZE_CLOCK_LOCK_SM=<MHz> + SQUEEZE_CLOCK_LOCK_HELPER=<path> (opt-in NVML clock lock; helper also reads SQUEEZE_CLOCK_LOCK_ALLOW=1 internally)
 debug/test-only: SQUEEZE_REPACK_DEBUG=1 | SQUEEZE_VISION_PROFILE=1 | SQUEEZE_VISION_DEBUG=1 | SQUEEZE_VISION_DUMP[_STAGES|_LAYERS]=<dir> | SQUEEZE_VISION_GELU_TABLE=1 (table GELU; default exact formula) | SQUEEZE_KVWIN_SKIP_CPU=1 (kv-window KL test)
 ```
 
-Models on disk (`../models/`, 21 GGUFs): qwen2.5-0.5b-instruct-q4_k_m (469 MB) + q8_0,
+Models on disk (`../models/`, 22 GGUF/legacy files): qwen2.5-0.5b-instruct-q4_k_m (469 MB) + q8_0,
 qwen3-1.7b-q4_k_m (1.1 GB), gemma-3-1b-it-q4_k_m (769 MB, ggml-org),
 gemma-3-4b-it-Q4_K_M + mmproj-f16, gemma-2-2b-it-q4_k_m (bartowski),
 gemma-4-E2B-it-Q4_0 (2.84 GB) + mmproj-gemma-4-E2B-it-Q8_0, gemma-4-E4B-it-Q4_0 (4.59 GB),

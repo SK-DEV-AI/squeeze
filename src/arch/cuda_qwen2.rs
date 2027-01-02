@@ -84,6 +84,23 @@ pub struct CudaQwen2 {
     graphs_enabled: bool,
 }
 
+/// Decode cold/hot attention segmentation for one layer (see
+/// `decode_cold_plan`): cold range [start0, cold_end) in cold_splits
+/// slices of slice_len rows; hot ring segments seg1/seg2 with hs1/hs2
+/// splits.
+struct ColdPlan {
+    start0: i32,
+    cold_len: usize,
+    cold_splits: i32,
+    slice_len: usize,
+    s0: usize,
+    seg1_len: usize,
+    seg2_len: usize,
+    hs1: i32,
+    hs2: i32,
+    hot_splits: i32,
+}
+
 impl CudaQwen2 {
     pub fn new(m: &Model, cfg: ArchConfig, kv_cap: usize) -> Res<Self> {
         let nl = cfg.block_count as usize;
@@ -409,6 +426,37 @@ impl CudaQwen2 {
         Ok(())
     }
 
+    /// Decode cold/hot segmentation for one layer at `pos` (shared by the
+    /// prefetch submitter and the attention branch so ticket order can
+    /// never diverge from consumption order). Formulas copied verbatim
+    /// from the branch that previously computed them inline.
+    fn decode_cold_plan(&self, li: usize, pos: usize, cold_end: i32) -> ColdPlan {
+        let ring = self.kv_window;
+        let start0 = match self.cfg.layer_window(li) {
+            Some(w) => (pos + 1).saturating_sub(w as usize),
+            None => 0,
+        } as i32;
+        let cold_len = cold_end.saturating_sub(start0).max(0) as usize;
+        let hot_start = cold_end.max(start0);
+        let hot_len = (pos as i32 - hot_start + 1).max(0) as usize;
+        let seg_splits = |len: usize| -> i32 {
+            if len == 0 { 0 } else { (((len + 511) / 512).clamp(1, 4)) as i32 }
+        };
+        let s0 = (hot_start.max(0) as usize) % ring;
+        let seg1_len = hot_len.min(ring - s0);
+        let seg2_len = hot_len - seg1_len;
+        let hs1 = seg_splits(seg1_len);
+        let hs2 = seg_splits(seg2_len);
+        let hot_splits = hs1 + hs2;
+        let cold_splits = if cold_len == 0 { 0 } else {
+            ((((cold_len + 1023) / 1024).clamp(1, 16)) as i32).min(16 - hot_splits).max(1)
+        };
+        let slice_len = if cold_splits > 0 {
+            (cold_len + cold_splits as usize - 1) / cold_splits as usize
+        } else { 0 };
+        ColdPlan { start0, cold_len, cold_splits, slice_len, s0, seg1_len, seg2_len, hs1, hs2, hot_splits }
+    }
+
     /// Windowed-KV demote: requantize Q8_0 KV rows [from, to) of layer
     /// `li` into the packed K6/V5 cold tier. Idempotent (same source
     /// rows → same packed bytes), so re-demotion after an error or a
@@ -558,6 +606,35 @@ impl CudaQwen2 {
             return Err("kv-window: position rewind unsupported with ring KV (would read overwritten slots); restart the session with SQUEEZE_KV_WINDOW=0".into());
         }
         if pos + 1 > self.kv_max_pos { self.kv_max_pos = pos + 1; }
+        // SSD async prefetch (decode): submit every cold-split segment
+        // except each layer's LAST split (its final row is demoted by
+        // this very token below — fetched synchronously in the branch).
+        // Tickets are consumed FIFO in layer/split order during the
+        // layer loop; segmentation comes from decode_cold_plan, the same
+        // helper the branch uses, so order cannot diverge.
+        let mut pf_tickets: Vec<u64> = Vec::new();
+        if kvwin_active {
+            if let Some(sp) = &self.spill {
+                if sp.prefetch_enabled() {
+                    for li in range.clone() {
+                        let plan = self.decode_cold_plan(li, pos, win_target as i32);
+                        if plan.cold_splits <= 1 { continue; }
+                        for s in 0..plan.cold_splits as usize - 1 {
+                            let seg_a = plan.start0 as usize + s * plan.slice_len;
+                            let seg_b = (seg_a + plan.slice_len).min(win_target);
+                            if seg_b > seg_a {
+                                match sp.prefetch_submit(li, seg_a, seg_b - seg_a) {
+                                    Ok(Some(seq)) => pf_tickets.push(seq),
+                                    Ok(None) => {}
+                                    Err(e) => return Err(e),
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let mut pf_cursor = 0usize;
         // embedding (skipped for split suffix: hidden state preset by caller)
         if embed {
             let ty = self.common.ty_of(self.tok_embd) as i32;
@@ -696,21 +773,10 @@ impl CudaQwen2 {
                 let cold_end = win_target as i32;
                 if kvwin_active {
                     let ring = self.kv_window;
-                    let cold_len = cold_end.saturating_sub(start0).max(0) as usize;
-                    let hot_start = cold_end.max(start0);
-                    let hot_len = (pos as i32 - hot_start + 1).max(0) as usize;
-                    let seg_splits = |len: usize| -> i32 { if len == 0 { 0 } else { (((len + 511) / 512).clamp(1, 4)) as i32 } };
-                    let s0 = (hot_start.max(0) as usize) % ring;
-                    let seg1_len = hot_len.min(ring - s0);
-                    let seg2_len = hot_len - seg1_len;
-                    let hs1 = seg_splits(seg1_len);
-                    let hs2 = seg_splits(seg2_len);
-                    let hot_splits = hs1 + hs2;
-                    // ~1024-position cold slices (matches Q8-split
-                    // parallelism; occupancy-bound below that).
-                    let cold_splits = if cold_len == 0 { 0 } else {
-                        ((((cold_len + 1023) / 1024).clamp(1, 16)) as i32).min(16 - hot_splits).max(1)
-                    };
+                    let plan = self.decode_cold_plan(li, pos, cold_end);
+                    let (cold_len, cold_splits, hot_splits, s0, seg1_len, seg2_len, hs1, hs2) =
+                        (plan.cold_len, plan.cold_splits, plan.hot_splits, plan.s0,
+                         plan.seg1_len, plan.seg2_len, plan.hs1, plan.hs2);
                     let total_splits = cold_splits + hot_splits;
                     let (k_row, v_row) = ((kv_dim / 32 * if self.kv_kbits == 7 { 30 } else { 26 }) as i32, (kv_dim / 32 * 22) as i32);
                     let mut slot_base = 0i32;
@@ -728,13 +794,24 @@ impl CudaQwen2 {
                             (_, 7) => "attn_split_lo7_kernel_q8_64",
                             _ => "attn_split_lo_kernel_q8_64",
                         };
-                        let slice_len = (cold_len + cold_splits as usize - 1) / cold_splits as usize;
+                        let slice_len = plan.slice_len;
                         for s in 0..cold_splits as usize {
                             let seg_a = start0 as usize + s * slice_len;
                             let seg_b = (seg_a + slice_len).min(cold_end as usize);
                             let seg_len = seg_b - seg_a;
                             if seg_len == 0 { continue; }
-                            let (kb, vb) = self.spill.as_ref().unwrap().read_rows(li, seg_a, seg_len)?;
+                            // Async path: all but the last split were
+                            // submitted upfront (before this token's
+                            // demote); the last split contains the row
+                            // demoted by this token — sync-read it now
+                            // (demote already ran in the store section).
+                            let (kb, vb) = if s + 1 < cold_splits as usize && pf_cursor < pf_tickets.len() {
+                                let seq = pf_tickets[pf_cursor];
+                                pf_cursor += 1;
+                                self.spill.as_ref().unwrap().prefetch_wait(seq)?
+                            } else {
+                                self.spill.as_ref().unwrap().read_rows(li, seg_a, seg_len)?
+                            };
                             {
                                 let mut kd = self.spill_stage_k.slice_mut(0..kb.len());
                                 self.common.stream.memcpy_htod(&kb, &mut kd).map_err(|e| e.to_string())?;
@@ -969,6 +1046,18 @@ impl CudaQwen2 {
                 let l = self.layers[li];
                 let use_swa_rope = self.cfg.rope_freq_base_swa.is_some() && self.cfg.is_swa(li);
                 let attn_f = if use_swa_rope { self.attn_swa } else { self.attn_main };
+                // SSD prefetch (prefill): submit the already-demoted cold
+                // range [0, d_from) now so the reader overlaps this
+                // layer's QKV GEMMs; rows [d_from, fetch_n) are demoted
+                // later this chunk (before attention) and read sync at
+                // the attention point. Disjoint ranges — no race.
+                let pf_d_from = cpos.saturating_sub(ring);
+                let pf_ticket: Option<u64> = if cpos + ct > ring && pf_d_from > 0 {
+                    match &self.spill {
+                        Some(sp) if sp.prefetch_enabled() => sp.prefetch_submit(li, 0, pf_d_from)?,
+                        _ => None,
+                    }
+                } else { None };
                 {
                     let ty = self.common.ty_of(l.attn_norm) as i32;
                     let ni = embd as i32;
@@ -1117,11 +1206,34 @@ impl CudaQwen2 {
                         // layout preserved for the window kernels).
                         let (klo, vlo) = if self.spill.is_some() {
                             let fetch_n = chunk_end.saturating_sub(ring);
-                            let (kb, vb) = self.spill.as_ref().unwrap().read_rows(li, 0, fetch_n)?;
-                            let mut kd = self.spill_stage_k.slice_mut(0..fetch_n * k_row as usize);
-                            self.common.stream.memcpy_htod(&kb, &mut kd).map_err(|e| e.to_string())?;
-                            let mut vd = self.spill_stage_v.slice_mut(0..fetch_n * v_row as usize);
-                            self.common.stream.memcpy_htod(&vb, &mut vd).map_err(|e| e.to_string())?;
+                            if let Some(seq) = pf_ticket {
+                                // Prefetched head [0, pf_d_from) waited here;
+                                // tail [pf_d_from, fetch_n) sync-read (those
+                                // rows were demoted after the submit point).
+                                let (kb, vb) = self.spill.as_ref().unwrap().prefetch_wait(seq)?;
+                                {
+                                    let mut kd = self.spill_stage_k.slice_mut(0..kb.len());
+                                    self.common.stream.memcpy_htod(&kb, &mut kd).map_err(|e| e.to_string())?;
+                                    let mut vd = self.spill_stage_v.slice_mut(0..vb.len());
+                                    self.common.stream.memcpy_htod(&vb, &mut vd).map_err(|e| e.to_string())?;
+                                }
+                                if fetch_n > pf_d_from {
+                                    let (kb2, vb2) = self.spill.as_ref().unwrap()
+                                        .read_rows(li, pf_d_from, fetch_n - pf_d_from)?;
+                                    let mut kd = self.spill_stage_k.slice_mut(
+                                        pf_d_from * k_row as usize..fetch_n * k_row as usize);
+                                    self.common.stream.memcpy_htod(&kb2, &mut kd).map_err(|e| e.to_string())?;
+                                    let mut vd = self.spill_stage_v.slice_mut(
+                                        pf_d_from * v_row as usize..fetch_n * v_row as usize);
+                                    self.common.stream.memcpy_htod(&vb2, &mut vd).map_err(|e| e.to_string())?;
+                                }
+                            } else {
+                                let (kb, vb) = self.spill.as_ref().unwrap().read_rows(li, 0, fetch_n)?;
+                                let mut kd = self.spill_stage_k.slice_mut(0..fetch_n * k_row as usize);
+                                self.common.stream.memcpy_htod(&kb, &mut kd).map_err(|e| e.to_string())?;
+                                let mut vd = self.spill_stage_v.slice_mut(0..fetch_n * v_row as usize);
+                                self.common.stream.memcpy_htod(&vb, &mut vd).map_err(|e| e.to_string())?;
+                            }
                             (self.spill_stage_k.slice(..), self.spill_stage_v.slice(..))
                         } else {
                             (self.kv_k_lo.as_ref().unwrap().slice(li * cold_rows * (k_row as usize)..(li + 1) * cold_rows * (k_row as usize)),
