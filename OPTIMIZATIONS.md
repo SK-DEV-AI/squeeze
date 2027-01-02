@@ -25,7 +25,7 @@ Legend: ✅ applied+measured · 🟡 partial/env-only · ✗ measured null/rejec
 | Prefix-KV reuse (server) | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | — |
 | Prompt-lookup speculation (greedy, JSON-guarded) | ✅ | ✅ | 🟡 hybrids excluded by design | ✅ | ⬜ | ✅ | — | — |
 | Safetensors→GGUF converter | ✅ | ✅ | ⬜ | ✅ | ⬜ | ✅ | 🟡 text-only (gemma3) | ⬜ |
-| Q8_0 KV (CPU f16-scales / CUDA f32-scales) | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | 🟡 CPU f32-KV batched default (0.999-class); CUDA embedder f32-KV default-on when CUDA requested (0.999621 mean / 0.999363 min vs CPU on FiQA 192; `SQUEEZE_EMBED_CUDA=0` escapes) |
+| Q8_0 KV (CPU f16-scales / CUDA f32-scales) | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | 🟡 CPU f32-KV batched default (0.999-class); CUDA embedder f32-KV default-on when CUDA requested (0.999621 mean / 0.999363 min vs CPU on FiQA 192; FA2-f32 query-blocked path at T≥512 measured 5–12.5x long-doc speedups at cosine ≥0.99999 vs direct; `SQUEEZE_EMBED_CUDA=0` / `SQUEEZE_NO_FA2F32=1` escape) |
 
 ## Per-family CUDA (port + measure each time — never assume transfer)
 

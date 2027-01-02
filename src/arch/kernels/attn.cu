@@ -1012,3 +1012,150 @@ extern "C" __global__ void attn_batched_f32_kernel(const float* __restrict__ q, 
         if (jj1 < hd) orow[jj1] = accs[(jb >> 8) * 2 + 1] * inv;
     }
 }
+
+// ---- Embed-only FA2-style query-blocked f32 attention (feat/embed-fa2f32) ----
+// Same tiling/online-softmax structure as attn_fa2_impl (Q8) with exact
+// f32 K/V tiles staged in shared memory: block (128 threads) handles 16
+// query tokens of one head; each KT-position KV tile is read from global
+// memory ONCE and reused across all 16 queries (vs the direct f32
+// kernel's per-query re-reads — at long T the direct kernel is traffic
+// bound: sum(pos) row reads per head). Local coordinates only: buffers
+// hold exactly this call's [0,T) rows (host contract start_pos=0).
+// KT sized to the 48KB static shared limit at f32 (KT=64 @HD128,
+// KT=32 @HD256: ~33KB tile + scores). Embed trunk only; generation
+// paths never launch this kernel.
+template <int HD, int KT>
+__device__ __forceinline__ void attn_fa2_f32_impl(
+        const float* __restrict__ q, const float* __restrict__ k,
+        const float* __restrict__ v, float* __restrict__ out,
+        int t_count, int group, int kv_dim, float scale, float softcap,
+        int swa_window, int qstride) {
+    const int DPTH = HD / 32;
+    __shared__ float tile[KT][HD + 4];
+    __shared__ float scores[16][KT];
+    int tid = threadIdx.x;
+    int warp = tid / 32, lane = tid % 32;
+    int head = blockIdx.x;
+    int t0 = blockIdx.y * 16;
+    int kvh = (head / group) * HD;
+    int pos_max = min(t_count, t0 + 16) - 1;
+    if (pos_max < t0) return;
+    int start0 = 0;
+    if (swa_window > 0) {
+        int s = t0 - swa_window + 1;
+        start0 = s > 0 ? s : 0;
+    }
+    float qcache[4][DPTH];
+    float acc[4][DPTH];
+    float m_st[4], l_st[4];
+    #pragma unroll
+    for (int qi = 0; qi < 4; ++qi) {
+        int gt = t0 + warp + 4 * qi;
+        const float* qr = q + (size_t)gt * qstride + head * HD + lane * DPTH;
+        #pragma unroll
+        for (int d = 0; d < DPTH; ++d) qcache[qi][d] = (gt < t_count) ? qr[d] : 0.0f;
+        #pragma unroll
+        for (int d = 0; d < DPTH; ++d) acc[qi][d] = 0.0f;
+        m_st[qi] = -1e30f;
+        l_st[qi] = 0.0f;
+    }
+    for (int base = start0; base <= pos_max; base += KT) {
+        // stage K tile (coalesced cooperative load)
+        for (int idx = tid; idx < KT * HD; idx += 128) {
+            int tl = idx / HD, j = idx % HD;
+            int tt = base + tl;
+            tile[tl][j] = (tt <= pos_max) ? k[(size_t)tt * kv_dim + kvh + j] : 0.0f;
+        }
+        __syncthreads();
+        #pragma unroll
+        for (int qi = 0; qi < 4; ++qi) {
+            int gt = t0 + warp + 4 * qi;
+            if (gt >= t_count) continue;
+            int start_q = (swa_window > 0 && gt - swa_window + 1 > 0) ? gt - swa_window + 1 : 0;
+            float tile_max = -1e30f;
+            for (int kt = 0; kt < KT; ++kt) {
+                int tt = base + kt;
+                float s = 0.0f;
+                if (tt <= gt && tt >= start_q) {
+                    #pragma unroll
+                    for (int d = 0; d < DPTH; ++d) {
+                        int loc = lane * DPTH + d;
+                        s += qcache[qi][d] * tile[kt][loc];
+                    }
+                    for (int o = 16; o > 0; o >>= 1) s += __shfl_down_sync(0xffffffffu, s, o);
+                    s = __shfl_sync(0xffffffffu, s, 0);
+                    float ss = s * scale;
+                    if (softcap > 0.0f) ss = softcap * tanhf(ss / softcap);
+                    if (lane == 0) {
+                        scores[warp * 4 + qi][kt] = ss;
+                        if (ss > tile_max) tile_max = ss;
+                    }
+                } else if (lane == 0) {
+                    scores[warp * 4 + qi][kt] = -1e30f;
+                }
+            }
+            float tmax = __shfl_sync(0xffffffffu, tile_max, 0);
+            float newm = fmaxf(m_st[qi], tmax);
+            if (newm > -1e29f) {
+                float alpha = (m_st[qi] <= -1e29f) ? 0.0f : expf(m_st[qi] - newm);
+                #pragma unroll
+                for (int d = 0; d < DPTH; ++d) acc[qi][d] *= alpha;
+                l_st[qi] *= alpha;
+                m_st[qi] = newm;
+                float psum = 0.0f;
+                for (int idx = lane; idx < KT; idx += 32) {
+                    float p = expf(scores[warp * 4 + qi][idx] - newm);
+                    scores[warp * 4 + qi][idx] = p;
+                    psum += p;
+                }
+                for (int o = 16; o > 0; o >>= 1) psum += __shfl_down_sync(0xffffffffu, psum, o);
+                l_st[qi] += __shfl_sync(0xffffffffu, psum, 0);
+            }
+        }
+        __syncthreads();
+        // stage V tile into the same buffer
+        for (int idx = tid; idx < KT * HD; idx += 128) {
+            int tl = idx / HD, j = idx % HD;
+            int tt = base + tl;
+            tile[tl][j] = (tt <= pos_max) ? v[(size_t)tt * kv_dim + kvh + j] : 0.0f;
+        }
+        __syncthreads();
+        #pragma unroll
+        for (int qi = 0; qi < 4; ++qi) {
+            int gt = t0 + warp + 4 * qi;
+            if (gt >= t_count) continue;
+            for (int kt = 0; kt < KT; ++kt) {
+                float p = scores[warp * 4 + qi][kt];
+                if (p == 0.0f) continue;
+                #pragma unroll
+                for (int d = 0; d < DPTH; ++d) {
+                    int loc = lane * DPTH + d;
+                    acc[qi][d] += p * tile[kt][loc];
+                }
+            }
+        }
+        __syncthreads();
+    }
+    #pragma unroll
+    for (int qi = 0; qi < 4; ++qi) {
+        int gt = t0 + warp + 4 * qi;
+        if (gt >= t_count) continue;
+        float inv = (l_st[qi] > 0.0f) ? 1.0f / l_st[qi] : 0.0f;
+        float* orow = out + (size_t)gt * qstride + head * HD + lane * DPTH;
+        #pragma unroll
+        for (int d = 0; d < DPTH; ++d) orow[d] = acc[qi][d] * inv;
+    }
+}
+
+extern "C" __global__ void attn_fa2_f32_kernel_128(const float* __restrict__ q, const float* __restrict__ k,
+                                                   const float* __restrict__ v, float* __restrict__ out,
+                                                   int t_count, int group, int kv_dim,
+                                                   float scale, float softcap, int swa_window, int qstride) {
+    attn_fa2_f32_impl<128, 64>(q, k, v, out, t_count, group, kv_dim, scale, softcap, swa_window, qstride);
+}
+extern "C" __global__ void attn_fa2_f32_kernel_256(const float* __restrict__ q, const float* __restrict__ k,
+                                                   const float* __restrict__ v, float* __restrict__ out,
+                                                   int t_count, int group, int kv_dim,
+                                                   float scale, float softcap, int swa_window, int qstride) {
+    attn_fa2_f32_impl<256, 32>(q, k, v, out, t_count, group, kv_dim, scale, softcap, swa_window, qstride);
+}
