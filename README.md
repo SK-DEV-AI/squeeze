@@ -480,9 +480,9 @@ CUDA (decode 1.05×, prefill 0.89× @8701 unlocked, VRAM −26.1% @32K;
 Gemma4 vision tower landed (dyn-res bicubic, ClippableLinear projector,
 CPU encode + CUDA embd hook; audio tower deferred). Cheap families:
 llama CPU interleaved-rope fix (real Llama-3.2-1B exact 64/64 vs
-llama.cpp), SmolLM3 CPU (qwen2 fork + NoPE), Phi-4-mini CPU (new phi3
-module, longrope; exact 64/64 at both factor sets) — CUDA arms for
-llama/smollm3/phi3 deferred loud (STATUS.md debt). Final-pass server
+llama.cpp), SmolLM3 CPU (qwen2 fork + NoPE), Phi-4-mini CPU+CUDA (new
+phi3 modules, longrope; exact at both factor sets; CUDA arms for
+llama/smollm3 landed with interleaved rope, Phi-3 CUDA followed). Final-pass server
 (stop sequences, presence/frequency penalties, loud-400 validation) and
 audit3 fix waves F1/F2/F3 also landed in this window.
 

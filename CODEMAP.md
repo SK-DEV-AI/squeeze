@@ -196,7 +196,7 @@ HF tokenizer json: `../qwen-tokenizer.json`.
 | `arch/cuda_qwen3moe.rs` | CUDA qwen3moe forward (embeds `CudaCommon`) | `CudaQwen3Moe::new`, `forward_token` (device router + graphs default-on + split-KV), grouped-by-expert prefill (`moe_grouped_ffn`) |
 | `arch/gemma4.rs` | CPU gemma4 forward (text-only; per-layer-type hd, shared-KV, PLE, batched prefill bitwise vs token loop) | `Gemma4::new`, `forward_token`, `forward_prompt[_all]` |
 | `arch/cuda_gemma4.rs` | CUDA gemma4 forward (embeds `CudaCommon`; hd512 FA2-512/split-512 + graph bypass) | `CudaGemma4::new`, `forward_token`, `forward_prompt_cuda[_all]` |
-| `arch/phi3.rs` | CPU Phi-3/Phi-4-mini forward (fused qkv/gate-up, partial rope, longrope short/long factors) | `Phi3::new`, `forward_token`, `forward_prompt[_all]` |
+| `arch/phi3.rs` + `arch/cuda_phi3.rs` | Phi-3/Phi-4-mini forward CPU+CUDA (fused qkv/gate-up, partial rope, longrope short/long factors) | `Phi3::new`, `CudaPhi3::new`, `forward_token`, `forward_prompt[_all]` |
 | `arch/gemma4vision.rs` | Gemma4 vision tower CPU (dyn-res bicubic preprocessing, ClippableLinear projector; text tower may be CUDA via embd-override hook) | `Gemma4VisionTower::new`, `encode_image`, `expand_gemma4_spans` |
 | `arch/embed.rs` | CPU embeddings/reranker trunk (pooling from GGUF; f32-KV batched default) | `Embedder`, `embed`, `rerank` paths in server/CLI |
 | `arch/multimodal.rs` | Gemma3-4B vision tower CPU (+ CUDA embd override hook in cuda_gemma) | `VisionTower::encode_image`, `Decoder::forward_prompt_embd` seam |
