@@ -549,9 +549,7 @@ impl CudaCommon {
             if self.bf16act && bf16act_enabled() {
                 let n = t_count * cols;
                 if n > self.act_bf16_cap {
-                    self.stream.synchronize().map_err(|e| e.to_string())?;
-                    self.act_bf16 = unsafe { self.stream.alloc::<u16>(n) }.map_err(|e| e.to_string())?;
-                    self.act_bf16_cap = n;
+                    return Err(format!("gemm_batched_slice: bf16 act scratch {n} > cap {} (pre-grow at construction)", self.act_bf16_cap));
                 }
                 let n_i = n as i32;
                 let n4 = (n / 4) as u32;
@@ -581,6 +579,56 @@ impl CudaCommon {
         let grid = (((rows as u32) + 31) / 32, ((t_count as u32) + 31) / 32, 1);
         crate::launch!(self, "gemm_tiled_kernel", grid, BLOCK, 0,
                 [&self.tensors_dev[ti], x, y, &rows_i, &cols_i, &ty, &row_bytes, &t_i]);
+        Ok(())
+    }
+
+    /// GEMM over a byte-range view of an uploaded tensor (fused
+    /// attn_qkv / gate_up row slices — phi3), the batched analogue of
+    /// `gemv_slice`. Dispatch (bf16act/MMA/tiled) is identical to
+    /// `gemm_batched`; only the weight pointer differs (a view, never
+    /// a copy). `w` must hold `rows` rows of `cols` elements of type
+    /// `ty` starting at its first byte.
+    #[allow(clippy::too_many_arguments)]
+    pub fn gemm_batched_slice(&self, w_full: &CudaSlice<u8>, range: std::ops::Range<usize>, ty: u32, x: &CudaSlice<f32>,
+                              y: &CudaSlice<f32>, rows: usize, cols: usize, t_count: usize) -> Res<()> {
+        if cols % 32 != 0 { return Err("gemm_batched_slice: cols%32!=0".into()); }
+        let w = w_full.slice(range);
+        let ty = ty as i32;
+        let (per, bb, _) = crate::gguf::type_block(ty as u32).unwrap();
+        let row_bytes = (cols / per as usize * bb as usize) as i32;
+        let (rows_i, cols_i, t_i) = (rows as i32, cols as i32, t_count as i32);
+        if cols % 32 == 0 && std::env::var_os("SQUEEZE_NO_MMA").is_none() {
+            if self.bf16act && bf16act_enabled() {
+                let n = t_count * cols;
+                if n > self.act_bf16_cap {
+                    return Err(format!("gemm_batched_slice: bf16 act scratch {n} > cap {} (pre-grow at construction)", self.act_bf16_cap));
+                }
+                let n_i = n as i32;
+                let n4 = (n / 4) as u32;
+                let cgrid = (((n4 + BLOCK - 1) / BLOCK).clamp(1, 2048), 1, 1);
+                crate::launch!(self, "f32_to_bf16_kernel", cgrid, BLOCK, 0,
+                        [x, &self.act_bf16, &n_i]);
+                let (name, bm, bn) = self.bf16x_tile;
+                let grid = (((rows as u32) + bm - 1) / bm, ((t_count as u32) + bn - 1) / bn, 1);
+                crate::launch!(self, name, grid, BLOCK, 0,
+                        [&w, &self.act_bf16, y, &rows_i, &cols_i, &ty, &row_bytes, &t_i]);
+                return Ok(());
+            }
+            let (name, bm, bn): (&str, u32, u32) = match std::env::var("SQUEEZE_MMA_CFG").ok().as_deref() {
+                Some("128x64") => ("gemm_mma_128x64", 128, 64),
+                Some("64x128") => ("gemm_mma_64x128", 64, 128),
+                Some("128x128") => ("gemm_mma_128x128", 128, 128),
+                Some("64x64") => ("gemm_mma_kernel", 64, 64),
+                _ => ("gemm_mma_64x128", 64, 128),
+            };
+            let grid = (((rows as u32) + bm - 1) / bm, ((t_count as u32) + bn - 1) / bn, 1);
+            crate::launch!(self, name, grid, BLOCK, 0,
+                    [&w, x, y, &rows_i, &cols_i, &ty, &row_bytes, &t_i]);
+            return Ok(());
+        }
+        let grid = (((rows as u32) + 31) / 32, ((t_count as u32) + 31) / 32, 1);
+        crate::launch!(self, "gemm_tiled_kernel", grid, BLOCK, 0,
+                [&w, x, y, &rows_i, &cols_i, &ty, &row_bytes, &t_i]);
         Ok(())
     }
 
