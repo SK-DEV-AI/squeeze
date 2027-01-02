@@ -19,6 +19,7 @@ and per-lane reports under `../` (private). Numbers are from this box
 | Persistent-static tile scheduling | 0.89–0.97× (destroys HW-scheduler L2 locality) | env-only (`SQUEEZE_MMA_PERSIST`) |
 | Expanded-byte weight repack (Q4_K→u8 codes) | 0.968×@541, +1435MiB VRAM | env-only (`SQUEEZE_REPACK`) |
 | Marlin-style permuted Q4_K block repack | interleaved vs stock: +≈4% @541, +≈2% @2161 (below ≥5% adoption bar); +645MiB VRAM duplicate upload, ~0.3s load; greedy/bitwise proven | env-gated opt-in (`SQUEEZE_REPACK_MARLIN=1`), default OFF |
+| Remaining quant-type gaps (2027-01-02 census) | grid ternaries IQ1_S/IQ2_XXS/IQ2_XS/IQ3_XXS/IQ3_S/IQ2_S/IQ1_M have no vecdot precedent worth porting without a target file; TQ1_0 has no implementation (TQ2_0 scalar exists, no fast path); MXFP4/NVFP4 need the separate kernel lane (CPU scalar absent too); Q8_K/Q1_0/Q2_0/F8_E4M3 have no exercised file on disk | loud-reject retained; reopen per type only with a fitting checkpoint/workload + full-block oracle tests |
 | Hugepages (MADV_HUGEPAGE) decode | 12.86 vs 12.77–12.99 tok/s (noise) | opt-in (`SQUEEZE_HUGEPAGE=1`) |
 | Release-profile variants (thin-LTO, opt2/z/s, ICF, static-reloc, PGO) | all failed guards; current profile optimal | recorded in Cargo.toml |
 | Size-adaptive thread defaults | ±noise (≤3% unprovable under desktop load) | flat 12/12 stands |
