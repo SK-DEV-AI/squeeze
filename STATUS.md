@@ -1,6 +1,6 @@
 # squeeze — status & optimisation audit (2026-12-24)
 
-> **CURRENT STATE SNAPSHOT (2026-12-28, for post-compaction re-entry):**
+> **CURRENT STATE SNAPSHOT (2026-12-28, updated 2027-01-02; read CONTINUATION.md after CODEMAP.md for the current built/opt-in/unbuilt/blocked/impossible ledger):**
 > Base engine functionally complete per the Base Completion Checklist below
 > (only user-side items + trigger-deferred items remain open). HEAD speeds:
 > 1.7B CUDA prefill ~1450 tok/s @541 (bf16act), decode ~81 short-ctx;
