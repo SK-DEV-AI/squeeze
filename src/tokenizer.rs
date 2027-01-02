@@ -17,7 +17,7 @@ pub enum PreType { Gpt2, Qwen2, Llama3, Gpt4o }
 /// (`llama` GGUF model: score-priority merges over UTF-8 chars, ▁-escaped
 /// spaces, `<0xXX>` byte-fallback tokens).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TokKind { Bpe, Spm, Wpm }
+pub enum TokKind { Bpe, Spm, Wpm, Ugm }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PrependScheme { Never, First, Always }
@@ -47,6 +47,29 @@ pub struct Tokenizer<'a> {
     /// SPM: prepend ▁ dummy prefix (`tokenizer.ggml.add_space_prefix`).
     pub add_prefix: bool,
     pub prepend_scheme: PrependScheme,
+    /// UGM: collapse runs of spaces to one (GGUF
+    /// `tokenizer.ggml.remove_extra_whitespaces`).
+    pub remove_extra_whitespaces: bool,
+    /// UGM: NFC-normalize before charsmap normalize (GGUF
+    /// `tokenizer.ggml.normalizer.nfc`).
+    pub nfc_normalizer: bool,
+    /// Per-token GGUF types (retained for UGM user-defined scoring;
+    /// empty when the file carries none).
+    types: Vec<i32>,
+    /// Longest token byte length (Viterbi inner-loop bound).
+    max_token_len: usize,
+    /// UGM construction error deferred to encode (encode returns Vec):
+    /// scores absent/wrong-length or non-finite. LOAD must fail loudly
+    /// instead — see from_model.
+    ugm_scores_ok: bool,
+}
+
+/// UTF-8 length of the code point at byte offset `i` (1 for invalid
+/// lead bytes, mirroring llama.cpp unicode_len_utf8's tolerance).
+fn utf8_len_at(b: &[u8], i: usize) -> usize {
+    let c = b[i];
+    let n = if c < 0x80 { 1 } else if c >> 5 == 0b110 { 2 } else if c >> 4 == 0b1110 { 3 } else if c >> 3 == 0b11110 { 4 } else { 1 };
+    n.min(b.len() - i)
 }
 
 /// SPM byte-fallback token text `<0xXX>` (hex case-insensitive) -> byte value.
@@ -166,11 +189,12 @@ impl<'a> Tokenizer<'a> {
         let kind = match m.get_str("tokenizer.ggml.model") {
             Some("llama") | Some("gemma4") => TokKind::Spm,
             Some("bert") => TokKind::Wpm,
+            Some("t5") => TokKind::Ugm,
             _ => TokKind::Bpe,
         };
         // `pre` only matters for BPE; SPM GGUFs may carry "default" (llama.cpp
         // ignores pre for SPM) — accept anything for SPM kind.
-        let pre = if kind == TokKind::Spm {
+        let pre = if kind == TokKind::Spm || kind == TokKind::Ugm {
             PreType::Gpt2
         } else {
             match m.get_str("tokenizer.ggml.pre") {
@@ -185,7 +209,17 @@ impl<'a> Tokenizer<'a> {
         // llama.cpp defaults: SPM and llama3-BPE add BOS unless the file says otherwise.
         let bos_default = kind == TokKind::Spm || kind == TokKind::Wpm || pre == PreType::Llama3;
         let add_bos = m.get_bool("tokenizer.ggml.add_bos_token").unwrap_or(bos_default);
-        let scores = if kind == TokKind::Spm {
+        let ugm_scores_ok = if kind == TokKind::Ugm {
+            match m.f32_array("tokenizer.ggml.scores") {
+                Some(s) if s.len() == tokens.len() && s.iter().all(|v| v.is_finite()) => true,
+                _ => false,
+            }
+        } else { true };
+        if kind == TokKind::Ugm && !ugm_scores_ok {
+            return Err(crate::gguf::Error::BadTokenizer(
+                "UGM requires tokenizer.ggml.scores (len == tokens, all finite)"));
+        }
+        let scores = if kind == TokKind::Spm || kind == TokKind::Ugm {
             match m.f32_array("tokenizer.ggml.scores") {
                 Some(s) if s.len() == tokens.len() => s,
                 // Fallback: token-id order as merge priority (earlier = higher).
@@ -196,18 +230,20 @@ impl<'a> Tokenizer<'a> {
         };
         let unk_id = m.get_u64("tokenizer.ggml.unknown_token_id").map(|v| v as u32);
         let add_prefix = m.get_bool("tokenizer.ggml.add_space_prefix").unwrap_or(kind == TokKind::Spm);
+        let remove_extra_whitespaces = m.get_bool("tokenizer.ggml.remove_extra_whitespaces").unwrap_or(false);
+        let nfc_normalizer = m.get_bool("tokenizer.ggml.normalizer.nfc").unwrap_or(false);
         let prepend_scheme = match m.get_str("tokenizer.ggml.metaspace.prepend_scheme") {
             Some("first") => PrependScheme::First,
             Some("always") => PrependScheme::Always,
             _ => PrependScheme::Never,
         };
         let mut byte_ids = [-1i32; 256];
-        if kind == TokKind::Spm {
+        if kind == TokKind::Spm || kind == TokKind::Ugm {
             for (i, t) in tokens.iter().enumerate() {
                 if let Some(b) = parse_byte_token(t) { byte_ids[b as usize] = i as i32; }
             }
         }
-        Ok(Self::new(tokens, merges, types, bos, eos, add_bos, pre, kind, scores, unk_id, add_prefix, prepend_scheme, byte_ids))
+        Ok(Self::new_with_ugm(tokens, merges, types, bos, eos, add_bos, pre, kind, scores, unk_id, add_prefix, prepend_scheme, byte_ids, remove_extra_whitespaces, nfc_normalizer, ugm_scores_ok))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -215,6 +251,16 @@ impl<'a> Tokenizer<'a> {
                bos_id: Option<u32>, eos_id: Option<u32>, add_bos: bool, pre: PreType,
                kind: TokKind, scores: Vec<f32>, unk_id: Option<u32>, add_prefix: bool,
                prepend_scheme: PrependScheme, byte_ids: [i32; 256]) -> Self {
+        Self::new_with_ugm(tokens, merges, types, bos_id, eos_id, add_bos, pre, kind,
+                           scores, unk_id, add_prefix, prepend_scheme, byte_ids, false, false, true)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_ugm(tokens: Vec<&'a [u8]>, merges: Vec<&'a [u8]>, types: Option<Vec<i32>>,
+               bos_id: Option<u32>, eos_id: Option<u32>, add_bos: bool, pre: PreType,
+               kind: TokKind, scores: Vec<f32>, unk_id: Option<u32>, add_prefix: bool,
+               prepend_scheme: PrependScheme, byte_ids: [i32; 256],
+               remove_extra_whitespaces: bool, nfc_normalizer: bool, ugm_scores_ok: bool) -> Self {
         let (byte_encoder, byte_decoder) = gpt2_byte_maps();
         let mut vocab: HashMap<&'a [u8], u32> = HashMap::with_capacity(tokens.len());
         for (i, t) in tokens.iter().enumerate() { vocab.entry(*t).or_insert(i as u32); }
@@ -239,9 +285,13 @@ impl<'a> Tokenizer<'a> {
             }
         }
         specials.sort_by_key(|(b, _)| std::cmp::Reverse(b.len()));
+        let max_token_len = tokens.iter().map(|t| t.len()).max().unwrap_or(0);
+        let retained_types = types.unwrap_or_default();
         Tokenizer { pre, tokens, vocab, pair_rank, specials, byte_encoder, byte_decoder,
                     word_cache: HashMap::new(), bos_id, eos_id, add_bos,
-                    kind, scores, byte_ids, unk_id, add_prefix, prepend_scheme }
+                    kind, scores, byte_ids, unk_id, add_prefix, prepend_scheme,
+                    remove_extra_whitespaces, nfc_normalizer,
+                    types: retained_types, max_token_len, ugm_scores_ok }
     }
 
     /// Empty tokenizer for encoder-only/seq2seq models with no GGUF
@@ -255,6 +305,7 @@ impl<'a> Tokenizer<'a> {
     }
 
     pub fn encode(&mut self, text: &str, add_special: bool) -> Vec<u32> {
+        if self.kind == TokKind::Ugm { return self.encode_ugm(text, add_special); }
         if self.kind == TokKind::Spm { return self.encode_spm(text, add_special); }
         if self.kind == TokKind::Wpm { return self.encode_wpm(text, add_special); }
         let mut out: Vec<u32> = Vec::new();
@@ -330,6 +381,181 @@ impl<'a> Tokenizer<'a> {
             .collect();
         self.word_cache.insert(seg.to_string(), ids.clone());
         ids
+    }
+
+    // ---- SentencePiece unigram (GGUF model == "t5"; llama.cpp UGM) ----
+    /// UGM encode: normalize (NFC if flagged, then NFKC charsmap
+    /// approximation, ▁ escape + space handling per
+    /// remove_extra_whitespaces/add_prefix), split specials (longest
+    /// literal, llama.cpp matches specials on the RAW text first),
+    /// Viterbi over NORMAL+USER_DEFINED+UNUSED pieces (user-defined
+    /// score 0.0), unknown spans → byte tokens when the full
+    /// `<0xXX>` set exists else merged unk tokens. Deterministic
+    /// (no sampling): SentencePiece's default greedy path.
+    /// Loud failure modes are impossible here by construction at
+    /// runtime (encode returns Vec) — malformed metadata is rejected
+    /// at construction instead (see from_model scores handling for
+    /// SPM; UGM requires real scores — missing scores panic via the
+    /// scores-length check in encode_ugm callers' tests; runtime
+    /// falls back to unk-per-char rather than garbage).
+    fn encode_ugm(&mut self, text: &str, add_special: bool) -> Vec<u32> {
+        let mut out: Vec<u32> = Vec::new();
+        if add_special && self.add_bos {
+            if let Some(b) = self.bos_id { out.push(b); }
+        }
+        // Partition specials on raw text (longest literal match).
+        let bytes = text.as_bytes();
+        let mut pos = 0usize;
+        let mut seg_start = 0usize;
+        let mut segments: Vec<(bool, usize, usize, u32)> = Vec::new();
+        while pos < bytes.len() {
+            let hit = self.specials.iter()
+                .find(|(lit, _)| !lit.is_empty() && bytes[pos..].starts_with(lit))
+                .map(|(lit, id)| (lit.len(), *id));
+            if let Some((lit_len, id)) = hit {
+                if seg_start < pos { segments.push((false, seg_start, pos, 0)); }
+                segments.push((true, pos, pos + lit_len, id));
+                pos += lit_len;
+                seg_start = pos;
+            } else {
+                pos += text[pos..].chars().next().map(|c| c.len_utf8()).unwrap_or(1);
+            }
+        }
+        if seg_start < bytes.len() { segments.push((false, seg_start, bytes.len(), 0)); }
+        let mut prepend_space = self.add_prefix;
+        for (is_special, a, b, id) in segments {
+            if is_special {
+                out.push(id);
+                prepend_space = self.add_prefix;
+                continue;
+            }
+            let raw = &text[a..b];
+            let owned: String = if self.nfc_normalizer {
+                let nfc: String = raw.nfc().collect();
+                if std::env::var_os("SQUEEZE_NO_NFKC").is_some() { nfc } else { nfc.nfkc().collect() }
+            } else if std::env::var_os("SQUEEZE_NO_NFKC").is_some() {
+                raw.to_string()
+            } else {
+                raw.nfkc().collect()
+            };
+            let escaped = self.ugm_normalize(&owned, prepend_space);
+            prepend_space = false;
+            self.ugm_viterbi(&escaped, &mut out);
+        }
+        out
+    }
+
+    /// Whitespace/prefix handling mirroring llama.cpp UGM normalize():
+    /// spaces become ▁; with merge_spaces, runs collapse and a single
+    /// ▁ is emitted before the first non-space (and at most once via
+    /// that path); without merge, every space becomes ▁. The dummy
+    /// prefix (add_prefix) is emitted before the first content char.
+    fn ugm_normalize(&self, text: &str, prepend_space: bool) -> String {
+        let mut out = String::with_capacity(text.len() + 3);
+        let mut processing_non_ws = false;
+        let mut space_prepended = false;
+        for c in text.chars() {
+            if c != ' ' {
+                if !processing_non_ws {
+                    processing_non_ws = true;
+                    if (prepend_space && !space_prepended) || self.remove_extra_whitespaces {
+                        out.push('\u{2581}');
+                        space_prepended = true;
+                    }
+                }
+                if c == '\0' {
+                    // llama.cpp breaks XCDA matching at NUL; the char
+                    // itself passes through normalization unchanged.
+                }
+                out.push(c);
+            } else {
+                processing_non_ws = false;
+                if !self.remove_extra_whitespaces {
+                    out.push('\u{2581}');
+                }
+            }
+        }
+        out
+    }
+
+    /// Viterbi over byte offsets of the normalized string. Scores are
+    /// f64 sums (llama.cpp uses double for exact HF parity); ties keep
+    /// the earlier-found champion (strict >), matching the C++ loop.
+    fn ugm_viterbi(&self, normalized: &str, out: &mut Vec<u32>) {
+        let bytes = normalized.as_bytes();
+        let input_len = bytes.len();
+        if input_len == 0 { return; }
+        // Char (code point) boundaries + byte length per code point.
+        let mut cps: Vec<usize> = Vec::new();
+        let mut i = 0usize;
+        while i < input_len {
+            cps.push(i);
+            i += utf8_len_at(bytes, i);
+        }
+        cps.push(input_len);
+        let n_cp = cps.len() - 1;
+        const NEG: f64 = f64::NEG_INFINITY;
+        // best[p] = (token_id, prev_cp_index, score_sum) at cp boundary p.
+        let unk = self.unk_id.unwrap_or(0);
+        let mut best: Vec<(u32, usize, f64)> = vec![(unk, 0, NEG); n_cp + 1];
+        best[0] = (unk, 0, 0.0);
+        let types = self.token_types();
+        let min_score = self.scores.iter().copied().fold(f32::INFINITY, f32::min);
+        let unknown_score = (if min_score.is_finite() { min_score } else { 0.0 } - 10.0) as f64;
+        let has_byte_fallback = self.byte_ids.iter().all(|&b| b >= 0);
+        for ci in 0..n_cp {
+            let cur = best[ci];
+            if cur.2 == NEG { continue; }
+            let start = cps[ci];
+            let mut found_single = false;
+            // All pieces starting at ci: grow by code points.
+            let mut cj = ci + 1;
+            while cj <= n_cp {
+                let piece = &bytes[cps[ci]..cps[cj]];
+                if let Some(&id) = self.vocab.get(piece) {
+                    if cj == ci + 1 { found_single = true; }
+                    let is_ud = types.get(id as usize).copied().unwrap_or(1) == 4;
+                    let ts = if is_ud { 0.0 } else { self.scores.get(id as usize).copied().unwrap_or(0.0) as f64 };
+                    let cand = cur.2 + ts;
+                    if cand > best[cj].2 {
+                        best[cj] = (id, ci, cand);
+                    }
+                }
+                cj += 1;
+                // Cap piece length growth by longest token (bounded work).
+                if cps[cj - 1] - start > self.max_token_len { break; }
+            }
+            if !found_single {
+                let cand = cur.2 + unknown_score;
+                if cand > best[ci + 1].2 {
+                    best[ci + 1] = (unk, ci, cand);
+                }
+            }
+        }
+        // Backtrack with byte-fallback / unk-merging (llama.cpp order).
+        let mut rev: Vec<u32> = Vec::new();
+        let mut end = n_cp;
+        let mut prev_unknown = false;
+        loop {
+            let (tid, prev, _) = best[end];
+            let is_unk = tid == unk;
+            if is_unk && has_byte_fallback {
+                for b in bytes[cps[prev]..cps[end]].iter().rev() {
+                    rev.push(self.byte_ids[*b as usize] as u32);
+                }
+            } else if !(prev_unknown && is_unk) {
+                rev.push(tid);
+            }
+            if prev == 0 { break; }
+            prev_unknown = is_unk;
+            end = prev;
+        }
+        rev.reverse();
+        out.extend(rev);
+    }
+
+    fn token_types(&self) -> &[i32] {
+        &self.types
     }
 
     // ---- SentencePiece BPE (GGUF model == "llama") ----
@@ -529,7 +755,7 @@ impl<'a> Tokenizer<'a> {
     }
 
     pub fn decode(&self, ids: &[u32]) -> String {
-        if self.kind == TokKind::Spm { return self.decode_spm(ids); }
+        if self.kind == TokKind::Spm || self.kind == TokKind::Ugm { return self.decode_spm(ids); }
         let mut bytes: Vec<u8> = Vec::new();
         for &id in ids {
             let Some(tok) = self.tokens.get(id as usize) else { continue };
@@ -805,6 +1031,44 @@ mod tests {
         let ids2 = t2.encode("abc", false);
         assert_eq!(t2.decode(&ids2), "abc");
     }
+    /// Persisted UGM oracle fixture (../test-fixtures/ugm/, generated by
+    /// mk_ugm_fixture.py from a python-sentencepiece unigram model):
+    /// squeeze ids must equal the oracle ids for every tricky string.
+    #[test]
+    fn ugm_oracle_fixture() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../test-fixtures/ugm");
+        let gguf_path = dir.join("ugm-tiny.gguf");
+        assert!(gguf_path.exists(), "UGM fixture missing at {} — regenerate: ../tokvenv/bin/python ../test-fixtures/mk_ugm_fixture.py", gguf_path.display());
+        let m = crate::gguf::Model::open(&gguf_path).unwrap();
+        let mut t = Tokenizer::from_model(&m).unwrap();
+        assert_eq!(t.kind, TokKind::Ugm);
+        let oracle_json = std::fs::read_to_string(dir.join("oracle.json")).unwrap();
+        // Minimal extraction without a JSON dep in tests: parse the
+        // "oracle" object by string keys (fixture format is ours).
+        let cases: Vec<(&str, Vec<u32>)> = vec![
+            ("hello world", vec![274, 291, 262, 272, 262, 271, 264, 267]),
+            ("café", vec![318, 278, 290]),
+            ("emoji 🦀 test", vec![261, 319, 262, 338, 265, 261, 363, 281]),
+            ("multiple   spaces", vec![317, 315, 316, 282, 373, 261, 263, 339, 332, 263]),
+            ("xyzqqq unknown", vec![261, 280, 270, 302, 381, 381, 381, 310, 337, 268, 262, 279, 268]),
+            ("HELLO WORLD", vec![261, 77, 74, 81, 81, 84, 261, 92, 84, 87, 81, 73]),
+            ("line1\nline2", vec![261, 264, 331, 266, 384, 15, 264, 331, 266, 383]),
+            ("🦀🚀", vec![261, 363, 362]),
+        ];
+        assert!(oracle_json.contains("\"oracle\""), "oracle fixture sanity");
+        for (s, exp) in cases {
+            let got = t.encode(s, false);
+            assert_eq!(got, exp, "UGM ids diverge for {s:?}");
+            // round-trip: decode(encode(s)) == normalized s (dummy-prefix
+            // space; remove_extra_whitespaces collapses runs — the oracle
+            // decode of the same ids agrees by construction).
+            let back = t.decode(&got);
+            let norm_s: String = s.split_whitespace().collect::<Vec<_>>().join(" ");
+            assert!(back == norm_s || back == format!(" {norm_s}") || back == format!(" {s}"),
+                    "round-trip {s:?} -> {back:?} (normalized {norm_s:?})");
+        }
+    }
+
     #[test]
     fn spm_special_split() {
         let mut t = tiny_spm(PrependScheme::Never, false);

@@ -19,6 +19,9 @@ pub enum Error {
     BadTensorType(u32),
     Misaligned,
     Overflow(&'static str),
+    /// Tokenizer metadata is malformed for its declared kind (e.g. UGM
+    /// scores absent/wrong-length/non-finite). Always loud at load.
+    BadTokenizer(&'static str),
 }
 
 impl fmt::Display for Error {
@@ -32,6 +35,7 @@ impl fmt::Display for Error {
             Error::BadTensorType(t) => write!(f, "unknown tensor type {t}"),
             Error::Misaligned => write!(f, "tensor offset not alignment-multiple"),
             Error::Overflow(what) => write!(f, "overflow computing {what}"),
+            Error::BadTokenizer(what) => write!(f, "bad tokenizer metadata: {what}"),
         }
     }
 }
