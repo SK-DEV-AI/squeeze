@@ -197,6 +197,11 @@ pub fn dequant_row(ty: u32, bytes: &[u8], out: &mut [f32]) -> Result<(), &'stati
         }
         20 => { // iq4_nl: blocks of 32, [f16 d][nibbles*16], NL codebook
             if bytes.len() < out.len() / 32 * 18 { return Err("short iq4_nl row"); }
+            #[cfg(target_arch = "x86_64")]
+            if isa_level() != Isa::Scalar && out.len() % 32 == 0 {
+                unsafe { avx::dequant_iq4nl_avx2(bytes, out) };
+                return Ok(());
+            }
             for (blk, chunk) in out.chunks_mut(32).enumerate() {
                 let base = blk * 18;
                 let d = half_at(bytes, base);
@@ -209,6 +214,11 @@ pub fn dequant_row(ty: u32, bytes: &[u8], out: &mut [f32]) -> Result<(), &'stati
         }
         23 => { // iq4_xs: blocks of 256, [f16 d][u16 scales_h][scales_l*4][nibbles*128]
             if bytes.len() < out.len() / 256 * 136 { return Err("short iq4_xs row"); }
+            #[cfg(target_arch = "x86_64")]
+            if isa_level() != Isa::Scalar && out.len() % 256 == 0 {
+                unsafe { avx::dequant_iq4xs_avx2(bytes, out) };
+                return Ok(());
+            }
             for (blk, chunk) in out.chunks_mut(256).enumerate() {
                 let base = blk * 136;
                 let d = half_at(bytes, base);
@@ -240,7 +250,16 @@ pub fn dequant_row(ty: u32, bytes: &[u8], out: &mut [f32]) -> Result<(), &'stati
         10 => dequant_q2_k(bytes, out)?,
         11 => dequant_q3_k(bytes, out)?,
         12 => dequant_q4_k(bytes, out)?,
-        13 => dequant_q5_k(bytes, out)?,
+        13 => {
+            #[cfg(target_arch = "x86_64")]
+            if isa_level() != Isa::Scalar && out.len() % 256 == 0 && bytes.len() >= out.len() / 256 * 176 {
+                unsafe { avx::dequant_q5k_avx2(bytes, out) };
+            } else {
+                dequant_q5_k(bytes, out)?;
+            }
+            #[cfg(not(target_arch = "x86_64"))]
+            dequant_q5_k(bytes, out)?;
+        }
         14 => dequant_q6_k(bytes, out)?,
         35 => dequant_tq2_0(bytes, out)?,
         _ => return Err(ERR),
@@ -631,6 +650,263 @@ mod avx {
         hsum_ps(acc)
     }
 
+    /// IQ4_NL codebook as epi8, duplicated into both 128-bit lanes for
+    /// pshufb lookup (values are i8 in -127..113, bit patterns exact).
+    #[target_feature(enable = "avx2,fma")]
+    pub unsafe fn iq4nl_table256() -> __m256i {
+        let t = _mm_set_epi8(113, 89, 69, 53, 38, 25, 13, 1, -10, -22, -35, -49, -65, -83, -104, -127);
+        _mm256_set_m128i(t, t)
+    }
+    #[target_feature(enable = "avx2,fma")]
+    pub unsafe fn lookup_iq4nl(nib: __m256i) -> __m256i {
+        _mm256_shuffle_epi8(iq4nl_table256(), nib)
+    }
+    /// Signed epi8 chunk (8 elems) -> f32. Counterpart of epi8_chunk_to_ps
+    /// for signed lookup results (IQ4_NL values are negative-capable).
+    #[target_feature(enable = "avx2,fma")]
+    pub unsafe fn epi8s_chunk_to_ps(v: __m256i, chunk: usize) -> __m256 {
+        let lo = _mm256_castsi256_si128(v);
+        let hi = _mm256_extracti128_si256(v, 1);
+        let src = match chunk {
+            0 => lo,
+            1 => _mm_srli_si128(lo, 8),
+            2 => hi,
+            _ => _mm_srli_si128(hi, 8),
+        };
+        _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(src))
+    }
+
+    // IQ4_NL row dot vs Q8_0 activations (ggml vec_dot_iq4_nl shape):
+    // pshufb codebook lookup -> maddubs/vpdpbusd int dot -> per-block
+    // f32 scale d*ascale. Integer-exact dot; scale expression mirrors
+    // dot_row_avx2 (half_at * ascale, FMA accumulate).
+    #[target_feature(enable = "avx2,fma")]
+    pub unsafe fn dot_row_iq4nl_avx2(row: &[u8], aq: &[i8], ascales: &[f32], cols: usize) -> f32 {
+        let mut acc = _mm256_setzero_ps();
+        for blk in 0..cols / 32 {
+            let base = blk * 18;
+            let d = _mm256_set1_ps(half_at(row, base) * ascales[blk]);
+            let qy = _mm256_loadu_si256(aq.as_ptr().add(blk * 32) as *const __m256i);
+            let nib = bytes_from_nibbles_32(row.as_ptr().add(base + 2));
+            let qx = lookup_iq4nl(nib);
+            acc = _mm256_fmadd_ps(d, mul_sum_i8_pairs_float_avx2(qx, qy), acc);
+        }
+        hsum_ps(acc)
+    }
+    #[target_feature(enable = "avx2,avxvnni,fma")]
+    pub unsafe fn dot_row_iq4nl_vnni(row: &[u8], aq: &[i8], ascales: &[f32], cols: usize) -> f32 {
+        let mut acc = _mm256_setzero_ps();
+        for blk in 0..cols / 32 {
+            let base = blk * 18;
+            let d = _mm256_set1_ps(half_at(row, base) * ascales[blk]);
+            let qy = _mm256_loadu_si256(aq.as_ptr().add(blk * 32) as *const __m256i);
+            let nib = bytes_from_nibbles_32(row.as_ptr().add(base + 2));
+            let qx = lookup_iq4nl(nib);
+            acc = _mm256_fmadd_ps(d, mul_sum_i8_pairs_float_vnni(qx, qy), acc);
+        }
+        hsum_ps(acc)
+    }
+    // IQ4_XS row dot: per-32-group scale dl = d*(ls-32) (ls from
+    // scales_l nibbles + scales_h 2-bit fields), codebook lookup as above.
+    #[target_feature(enable = "avx2,fma")]
+    pub unsafe fn dot_row_iq4xs_avx2(row: &[u8], aq: &[i8], ascales: &[f32], cols: usize) -> f32 {
+        let mut acc = _mm256_setzero_ps();
+        for blk in 0..cols / 256 {
+            let base = blk * 136;
+            let d = half_at(row, base);
+            let sh = u16::from_le_bytes([row[base + 2], row[base + 3]]);
+            for ib in 0..8usize {
+                let ls = (((row[base + 4 + ib / 2] >> (4 * (ib % 2))) & 0x0f) as i32)
+                    | ((((sh >> (2 * ib)) & 3) << 4) as i32);
+                let dl = d * (ls - 32) as f32;
+                let g = blk * 8 + ib;
+                let dd = _mm256_set1_ps(dl * ascales[g]);
+                let qy = _mm256_loadu_si256(aq.as_ptr().add(g * 32) as *const __m256i);
+                let nib = bytes_from_nibbles_32(row.as_ptr().add(base + 8 + ib * 16));
+                let qx = lookup_iq4nl(nib);
+                acc = _mm256_fmadd_ps(dd, mul_sum_i8_pairs_float_avx2(qx, qy), acc);
+            }
+        }
+        hsum_ps(acc)
+    }
+    #[target_feature(enable = "avx2,avxvnni,fma")]
+    pub unsafe fn dot_row_iq4xs_vnni(row: &[u8], aq: &[i8], ascales: &[f32], cols: usize) -> f32 {
+        let mut acc = _mm256_setzero_ps();
+        for blk in 0..cols / 256 {
+            let base = blk * 136;
+            let d = half_at(row, base);
+            let sh = u16::from_le_bytes([row[base + 2], row[base + 3]]);
+            for ib in 0..8usize {
+                let ls = (((row[base + 4 + ib / 2] >> (4 * (ib % 2))) & 0x0f) as i32)
+                    | ((((sh >> (2 * ib)) & 3) << 4) as i32);
+                let dl = d * (ls - 32) as f32;
+                let g = blk * 8 + ib;
+                let dd = _mm256_set1_ps(dl * ascales[g]);
+                let qy = _mm256_loadu_si256(aq.as_ptr().add(g * 32) as *const __m256i);
+                let nib = bytes_from_nibbles_32(row.as_ptr().add(base + 8 + ib * 16));
+                let qx = lookup_iq4nl(nib);
+                acc = _mm256_fmadd_ps(dd, mul_sum_i8_pairs_float_vnni(qx, qy), acc);
+            }
+        }
+        hsum_ps(acc)
+    }
+    /// Q5_K 64-group nibble vectors: qs holds 32 bytes; lo subgroup =
+    /// lo nibbles of all 32 bytes, hi subgroup = hi nibbles (K-quant
+    /// layout, unlike the 32-block types). Returns (lo_vec, hi_vec).
+    #[target_feature(enable = "avx2,fma")]
+    pub unsafe fn q5k_nibbles_64(qs32: *const u8) -> (__m256i, __m256i) {
+        let n1 = bytes_from_nibbles_32(qs32);
+        let n2 = bytes_from_nibbles_32(qs32.add(16));
+        let lo = _mm256_set_m128i(_mm256_castsi256_si128(n2), _mm256_castsi256_si128(n1));
+        let hi = _mm256_set_m128i(_mm256_extracti128_si256(n2, 1), _mm256_extracti128_si256(n1, 1));
+        (lo, hi)
+    }
+    #[target_feature(enable = "avx2,fma")]
+    pub unsafe fn q5k_hi_bits<const SG: i32>(qh: __m256i) -> __m256i {
+        _mm256_slli_epi16(_mm256_and_si256(_mm256_srli_epi16::<SG>(qh), _mm256_set1_epi8(1)), 4)
+    }
+    // Q5_K row dot vs Q8_0 activations, q4k-algebra (dw*nib - mm with
+    // per-block aq-sum correction): nibbles carry the qh high bit via an
+    // epi16 shift+mask per 32-subgroup (bit sg of qh byte j for element
+    // j of the subgroup — the ggml rotating-mask trick in vector form).
+    #[target_feature(enable = "avx2,fma")]
+    pub unsafe fn dot_row_q5k_avx2(row: &[u8], aq: &[i8], ascales: &[f32], cols: usize) -> f32 {
+        let mut acc = _mm256_setzero_ps();
+        let mut corr = 0f32;
+        let ones = _mm256_set1_epi8(1);
+        for blk in 0..cols / 256 {
+            let base = blk * 176;
+            let d = half_at(row, base);
+            let min = half_at(row, base + 2);
+            let scales_b = &row[base + 4..base + 16];
+            let qh = _mm256_loadu_si256(row.as_ptr().add(base + 16) as *const __m256i);
+            for c in 0..4usize {
+                let (lo_vec, hi_vec) = q5k_nibbles_64(row.as_ptr().add(base + 48 + c * 32));
+                for half in 0..2usize {
+                    let sg = 2 * c + half;
+                    let (sc, m) = super::scale_min_k4(sg, scales_b);
+                    let dw = d * sc as f32;
+                    let mm = min * m as f32;
+                    let g = blk * 8 + sg;
+                    let qy = _mm256_loadu_si256(aq.as_ptr().add(g * 32) as *const __m256i);
+                    let nib = if half == 0 { lo_vec } else { hi_vec };
+                    let hi = match sg {
+                        0 => q5k_hi_bits::<0>(qh), 1 => q5k_hi_bits::<1>(qh),
+                        2 => q5k_hi_bits::<2>(qh), 3 => q5k_hi_bits::<3>(qh),
+                        4 => q5k_hi_bits::<4>(qh), 5 => q5k_hi_bits::<5>(qh),
+                        6 => q5k_hi_bits::<6>(qh), _ => q5k_hi_bits::<7>(qh),
+                    };
+                    let qx = _mm256_or_si256(nib, hi);
+                    acc = _mm256_fmadd_ps(_mm256_set1_ps(ascales[g] * dw), mul_sum_i8_pairs_float_avx2(qx, qy), acc);
+                    corr += ascales[g] * mm * hsum_ps(mul_sum_i8_pairs_float_avx2(qy, ones));
+                }
+            }
+        }
+        hsum_ps(acc) - corr
+    }
+    #[target_feature(enable = "avx2,avxvnni,fma")]
+    pub unsafe fn dot_row_q5k_vnni(row: &[u8], aq: &[i8], ascales: &[f32], cols: usize) -> f32 {
+        let mut acc = _mm256_setzero_ps();
+        let mut corr = 0f32;
+        let ones = _mm256_set1_epi8(1);
+        for blk in 0..cols / 256 {
+            let base = blk * 176;
+            let d = half_at(row, base);
+            let min = half_at(row, base + 2);
+            let scales_b = &row[base + 4..base + 16];
+            let qh = _mm256_loadu_si256(row.as_ptr().add(base + 16) as *const __m256i);
+            for c in 0..4usize {
+                let (lo_vec, hi_vec) = q5k_nibbles_64(row.as_ptr().add(base + 48 + c * 32));
+                for half in 0..2usize {
+                    let sg = 2 * c + half;
+                    let (sc, m) = super::scale_min_k4(sg, scales_b);
+                    let dw = d * sc as f32;
+                    let mm = min * m as f32;
+                    let g = blk * 8 + sg;
+                    let qy = _mm256_loadu_si256(aq.as_ptr().add(g * 32) as *const __m256i);
+                    let nib = if half == 0 { lo_vec } else { hi_vec };
+                    let hi = match sg {
+                        0 => q5k_hi_bits::<0>(qh), 1 => q5k_hi_bits::<1>(qh),
+                        2 => q5k_hi_bits::<2>(qh), 3 => q5k_hi_bits::<3>(qh),
+                        4 => q5k_hi_bits::<4>(qh), 5 => q5k_hi_bits::<5>(qh),
+                        6 => q5k_hi_bits::<6>(qh), _ => q5k_hi_bits::<7>(qh),
+                    };
+                    let qx = _mm256_or_si256(nib, hi);
+                    acc = _mm256_fmadd_ps(_mm256_set1_ps(ascales[g] * dw), mul_sum_i8_pairs_float_vnni(qx, qy), acc);
+                    corr += ascales[g] * mm * hsum_ps(mul_sum_i8_pairs_float_vnni(qy, ones));
+                }
+            }
+        }
+        hsum_ps(acc) - corr
+    }
+
+    // AVX2 dequantisation (byte-identical to the scalar arms: integer
+    // lookup/unpack is exact, and the final mul/sub expressions mirror
+    // the scalar forms element-for-element).
+    #[target_feature(enable = "avx2,fma")]
+    pub unsafe fn dequant_iq4nl_avx2(bytes: &[u8], out: &mut [f32]) {
+        for blk in 0..out.len() / 32 {
+            let base = blk * 18;
+            let d = _mm256_set1_ps(half_at(bytes, base));
+            let nib = bytes_from_nibbles_32(bytes.as_ptr().add(base + 2));
+            let vals = lookup_iq4nl(nib);
+            for sub in 0..4 {
+                let v = _mm256_mul_ps(epi8s_chunk_to_ps(vals, sub), d);
+                _mm256_storeu_ps(out.as_mut_ptr().add(blk * 32 + sub * 8), v);
+            }
+        }
+    }
+    #[target_feature(enable = "avx2,fma")]
+    pub unsafe fn dequant_iq4xs_avx2(bytes: &[u8], out: &mut [f32]) {
+        for blk in 0..out.len() / 256 {
+            let base = blk * 136;
+            let d = half_at(bytes, base);
+            let sh = u16::from_le_bytes([bytes[base + 2], bytes[base + 3]]);
+            for ib in 0..8usize {
+                let ls = (((bytes[base + 4 + ib / 2] >> (4 * (ib % 2))) & 0x0f) as i32)
+                    | ((((sh >> (2 * ib)) & 3) << 4) as i32);
+                let dl = _mm256_set1_ps(d * (ls - 32) as f32);
+                let nib = bytes_from_nibbles_32(bytes.as_ptr().add(base + 8 + ib * 16));
+                let vals = lookup_iq4nl(nib);
+                for sub in 0..4 {
+                    let v = _mm256_mul_ps(epi8s_chunk_to_ps(vals, sub), dl);
+                    _mm256_storeu_ps(out.as_mut_ptr().add(blk * 256 + ib * 32 + sub * 8), v);
+                }
+            }
+        }
+    }
+    #[target_feature(enable = "avx2,fma")]
+    pub unsafe fn dequant_q5k_avx2(bytes: &[u8], out: &mut [f32]) {
+        for blk in 0..out.len() / 256 {
+            let base = blk * 176;
+            let d = half_at(bytes, base);
+            let min = half_at(bytes, base + 2);
+            let scales_b = &bytes[base + 4..base + 16];
+            let qh = _mm256_loadu_si256(bytes.as_ptr().add(base + 16) as *const __m256i);
+            for c in 0..4usize {
+                let (lo_vec, hi_vec) = q5k_nibbles_64(bytes.as_ptr().add(base + 48 + c * 32));
+                for half in 0..2usize {
+                    let sg = 2 * c + half;
+                    let (sc, m) = super::scale_min_k4(sg, scales_b);
+                    let dw = _mm256_set1_ps(d * sc as f32);
+                    let mm = _mm256_set1_ps(min * m as f32);
+                    let nib = if half == 0 { lo_vec } else { hi_vec };
+                    let hi = match sg {
+                        0 => q5k_hi_bits::<0>(qh), 1 => q5k_hi_bits::<1>(qh),
+                        2 => q5k_hi_bits::<2>(qh), 3 => q5k_hi_bits::<3>(qh),
+                        4 => q5k_hi_bits::<4>(qh), 5 => q5k_hi_bits::<5>(qh),
+                        6 => q5k_hi_bits::<6>(qh), _ => q5k_hi_bits::<7>(qh),
+                    };
+                    let full = _mm256_or_si256(nib, hi);
+                    for sub in 0..4 {
+                        let v = _mm256_sub_ps(_mm256_mul_ps(epi8_chunk_to_ps(full, sub, 0), dw), mm);
+                        _mm256_storeu_ps(out.as_mut_ptr().add(blk * 256 + sg * 32 + sub * 8), v);
+                    }
+                }
+            }
+        }
+    }
+
     macro_rules! dot_tile_row {
         ($name:ident, $mul:ident, $feat:literal) => {
             #[target_feature(enable = $feat)]
@@ -858,6 +1134,28 @@ pub(crate) fn matvec_scalar(ty: u32, weight: &[u8], rows: usize, cols: usize, x:
         }
         return Ok(());
     }
+    // IQ4_NL/IQ4_XS/Q5_K integer-dot path (AVX2 maddubs / AVX-VNNI):
+    // activations quantised once like the 8|6|2 path; weights unpacked
+    // on the fly (pshufb codebook lookup for IQ4, dw/mm correction for
+    // Q5_K). Falls back to the scalar dequant loop below when cols are
+    // not block-aligned or exceed the activation-scratch bound.
+    #[cfg(target_arch = "x86_64")]
+    if matches!(ty, 13 | 20 | 23) && cols % 32 == 0 && cols <= 8192 && isa_level() != Isa::Scalar
+        && (ty == 20 || cols % 256 == 0) {
+        ws.quantize_activation(x)?;
+        for r in 0..rows {
+            let row = &weight[r * row_bytes..(r + 1) * row_bytes];
+            y[r] = unsafe { match (ty, isa_level()) {
+                (13, Isa::AvxVnni) => avx::dot_row_q5k_vnni(row, &ws.aq, &ws.ascales, cols),
+                (13, _) => avx::dot_row_q5k_avx2(row, &ws.aq, &ws.ascales, cols),
+                (20, Isa::AvxVnni) => avx::dot_row_iq4nl_vnni(row, &ws.aq, &ws.ascales, cols),
+                (20, _) => avx::dot_row_iq4nl_avx2(row, &ws.aq, &ws.ascales, cols),
+                (_, Isa::AvxVnni) => avx::dot_row_iq4xs_vnni(row, &ws.aq, &ws.ascales, cols),
+                _ => avx::dot_row_iq4xs_avx2(row, &ws.aq, &ws.ascales, cols),
+            }};
+        }
+        return Ok(());
+    }
     let acc_row = &mut ws.scratch;
     for r in 0..rows {
         let row = &weight[r * row_bytes..(r + 1) * row_bytes];
@@ -1065,6 +1363,69 @@ fn unpack_q4k_row(row: &[u8], cols: usize, out: &mut [i8], scales: &mut [f32], m
     }
 }
 
+/// Unpack an IQ4_NL row to signed codebook values (i8) + per-32 scales
+/// (tile materialisation for the integer-tile matmat path; values are the
+/// exact IQ4NL_VALUES entries, dot mirrors ggml vec_dot_iq4_nl).
+fn unpack_iq4nl_row(row: &[u8], cols: usize, out: &mut [i8], scales: &mut [f32]) {
+    for blk in 0..cols / 32 {
+        let base = blk * 18;
+        scales[blk] = half_at(row, base);
+        for j in 0..16 {
+            let q = row[base + 2 + j];
+            out[blk * 32 + j] = IQ4NL_VALUES[(q & 0x0f) as usize] as i8;
+            out[blk * 32 + 16 + j] = IQ4NL_VALUES[(q >> 4) as usize] as i8;
+        }
+    }
+}
+
+/// Unpack an IQ4_XS row likewise (per-32 sub-block scales dl = d*(ls-32)).
+fn unpack_iq4xs_row(row: &[u8], cols: usize, out: &mut [i8], scales: &mut [f32]) {
+    for blk in 0..cols / 256 {
+        let base = blk * 136;
+        let d = half_at(row, base);
+        let sh = u16::from_le_bytes([row[base + 2], row[base + 3]]);
+        for ib in 0..8usize {
+            let ls = (((row[base + 4 + ib / 2] >> (4 * (ib % 2))) & 0x0f) as i32)
+                | ((((sh >> (2 * ib)) & 3) << 4) as i32);
+            scales[blk * 8 + ib] = d * (ls - 32) as f32;
+            for j in 0..16 {
+                let q = row[base + 8 + ib * 16 + j];
+                out[blk * 256 + ib * 32 + j] = IQ4NL_VALUES[(q & 0x0f) as usize] as i8;
+                out[blk * 256 + ib * 32 + 16 + j] = IQ4NL_VALUES[(q >> 4) as usize] as i8;
+            }
+        }
+    }
+}
+
+/// Unpack a Q5_K row to unsigned nibbles (0..31, incl. qh high bit) as i8
+/// + per-32 dw/mm (tile materialisation; mirrors unpack_q4k_row layout so
+/// the q4k tile dot with bsums correction applies unchanged).
+fn unpack_q5k_row(row: &[u8], cols: usize, out: &mut [i8], scales: &mut [f32], mins: &mut [f32]) {
+    for blk in 0..cols / 256 {
+        let base = blk * 176;
+        let d = half_at(row, base);
+        let dmin = half_at(row, base + 2);
+        let scb = &row[base + 4..base + 16];
+        let qh = &row[base + 16..base + 48];
+        let qs = &row[base + 48..base + 176];
+        for sg in 0..8usize {
+            let (sc, m) = scale_min_k4(sg, scb);
+            let g = blk * 8 + sg;
+            scales[g] = d * sc as f32;
+            mins[g] = dmin * m as f32;
+            let qoff = (sg / 2) * 32;
+            let y = blk * 256 + sg * 32;
+            for l in 0..32 {
+                // 64-group layout: subgroup elements take the lo (even sg)
+                // or hi (odd sg) nibble of 32 consecutive qs bytes.
+                let nib = if sg % 2 == 0 { qs[qoff + l] & 0x0f } else { qs[qoff + l] >> 4 };
+                let hi = if (qh[l] >> sg) & 1 == 1 { 16 } else { 0 };
+                out[y + l] = (nib + hi) as i8;
+            }
+        }
+    }
+}
+
 fn dot_deq(a: &[f32], b: &[f32]) -> f32 {
     #[cfg(target_arch = "x86_64")]
     if isa_level() != Isa::Scalar {
@@ -1149,7 +1510,7 @@ pub(crate) fn matmat_inner(ty: u32, weight: *const u8, rows: usize, cols: usize,
         // Q4_K integer-tile path: unpack tile rows to nibbles once; per-group
         // dw/mm correction via precomputed per-token block sums of aq codes.
         #[cfg(target_arch = "x86_64")]
-        if ty == 12 && cols % 256 == 0 && cols <= 8192 && isa_level() != Isa::Scalar {
+        if matches!(ty, 12 | 13) && cols % 256 == 0 && cols <= 8192 && isa_level() != Isa::Scalar {
             let nb = cols / 32;
             ws.aq_all.resize(t_count * cols, 0);
             ws.ascales_all.resize(t_count * nb, 0.0);
@@ -1173,10 +1534,17 @@ pub(crate) fn matmat_inner(ty: u32, weight: *const u8, rows: usize, cols: usize,
                 let tile_rows = TILE_ROWS.min(row_start + row_count - rb);
                 for r in rb..rb + tile_rows {
                     let row: &[u8] = unsafe { std::slice::from_raw_parts(weight.add(r * row_bytes), row_bytes) };
-                    unpack_q4k_row(row, cols,
-                        &mut ws.tile_i8[(r - rb) * cols..(r - rb + 1) * cols],
-                        &mut ws.tile_scales[(r - rb) * nb..(r - rb + 1) * nb],
-                        &mut ws.tile_mins[(r - rb) * nb..(r - rb + 1) * nb]);
+                    if ty == 13 {
+                        unpack_q5k_row(row, cols,
+                            &mut ws.tile_i8[(r - rb) * cols..(r - rb + 1) * cols],
+                            &mut ws.tile_scales[(r - rb) * nb..(r - rb + 1) * nb],
+                            &mut ws.tile_mins[(r - rb) * nb..(r - rb + 1) * nb]);
+                    } else {
+                        unpack_q4k_row(row, cols,
+                            &mut ws.tile_i8[(r - rb) * cols..(r - rb + 1) * cols],
+                            &mut ws.tile_scales[(r - rb) * nb..(r - rb + 1) * nb],
+                            &mut ws.tile_mins[(r - rb) * nb..(r - rb + 1) * nb]);
+                    }
                 }
                 for t in 0..t_count {
                     let aq = &ws.aq_all[t * cols..(t + 1) * cols];
@@ -1203,7 +1571,7 @@ pub(crate) fn matmat_inner(ty: u32, weight: *const u8, rows: usize, cols: usize,
         // Integer-tile path for q8_0/q5_0/q4_0 on AVX2/VNNI: unpack tile rows
         // to i8 once, VNNI-dot per token (32 elems/instr vs FMA's 8).
         #[cfg(target_arch = "x86_64")]
-        if matches!(ty, 8 | 6 | 2) && cols % 32 == 0 && cols <= 8192 && isa_level() != Isa::Scalar {
+        if matches!(ty, 8 | 6 | 2 | 20 | 23) && cols % 32 == 0 && cols <= 8192 && isa_level() != Isa::Scalar {
             let nb = cols / 32;
             ws.aq_all.resize(t_count * cols, 0);
             ws.ascales_all.resize(t_count * nb, 0.0);
@@ -1220,9 +1588,17 @@ pub(crate) fn matmat_inner(ty: u32, weight: *const u8, rows: usize, cols: usize,
                 let tile_rows = TILE_ROWS.min(row_start + row_count - rb);
                 for r in rb..rb + tile_rows {
                     let row: &[u8] = unsafe { std::slice::from_raw_parts(weight.add(r * row_bytes), row_bytes) };
-                    unpack_row_i8(ty, row, cols,
-                        &mut ws.tile_i8[(r - rb) * cols..(r - rb + 1) * cols],
-                        &mut ws.tile_scales[(r - rb) * nb..(r - rb + 1) * nb])?;
+                    match ty {
+                        20 => unpack_iq4nl_row(row, cols,
+                            &mut ws.tile_i8[(r - rb) * cols..(r - rb + 1) * cols],
+                            &mut ws.tile_scales[(r - rb) * nb..(r - rb + 1) * nb]),
+                        23 => unpack_iq4xs_row(row, cols,
+                            &mut ws.tile_i8[(r - rb) * cols..(r - rb + 1) * cols],
+                            &mut ws.tile_scales[(r - rb) * nb..(r - rb + 1) * nb]),
+                        _ => unpack_row_i8(ty, row, cols,
+                            &mut ws.tile_i8[(r - rb) * cols..(r - rb + 1) * cols],
+                            &mut ws.tile_scales[(r - rb) * nb..(r - rb + 1) * nb])?,
+                    }
                 }
                 for t in 0..t_count {
                     let aq = &ws.aq_all[t * cols..(t + 1) * cols];
@@ -1976,6 +2352,193 @@ mod tests {
                 assert!((y[t * 3 + r] - expect).abs() < 0.01 * expect.abs().max(1.0) + 0.01,
                     "t{t} r{r}: {} vs {expect}", y[t * 3 + r]);
             }
+        }
+    }
+
+    // ---- IQ4_NL / IQ4_XS / Q5_K AVX fast paths (feat/avx-iq-q5k) ----
+    // Independent scalar references (format formulas written out in the
+    // test, not via dequant_row) so AVX dequant must match bit-for-bit.
+    fn expect_iq4nl(bytes: &[u8], out: &mut [f32]) {
+        for (blk, chunk) in out.chunks_mut(32).enumerate() {
+            let base = blk * 18;
+            let d = half_at(bytes, base);
+            for j in 0..16 {
+                let q = bytes[base + 2 + j];
+                chunk[j] = d * IQ4NL_VALUES[(q & 0x0f) as usize] as f32;
+                chunk[j + 16] = d * IQ4NL_VALUES[(q >> 4) as usize] as f32;
+            }
+        }
+    }
+    fn expect_iq4xs(bytes: &[u8], out: &mut [f32]) {
+        for (blk, chunk) in out.chunks_mut(256).enumerate() {
+            let base = blk * 136;
+            let d = half_at(bytes, base);
+            let sh = u16::from_le_bytes([bytes[base + 2], bytes[base + 3]]);
+            for ib in 0..8 {
+                let ls = (((bytes[base + 4 + ib / 2] >> (4 * (ib % 2))) & 0x0f) as i32)
+                    | ((((sh >> (2 * ib)) & 3) << 4) as i32);
+                let dl = d * (ls - 32) as f32;
+                for j in 0..16 {
+                    chunk[ib * 32 + j] = dl * IQ4NL_VALUES[(bytes[base + 8 + ib * 16 + j] & 0x0f) as usize] as f32;
+                    chunk[ib * 32 + 16 + j] = dl * IQ4NL_VALUES[(bytes[base + 8 + ib * 16 + j] >> 4) as usize] as f32;
+                }
+            }
+        }
+    }
+    fn expect_q5k(bytes: &[u8], out: &mut [f32]) {
+        for (blk, chunk) in out.chunks_mut(256).enumerate() {
+            let base = blk * 176;
+            let d = half_at(bytes, base);
+            let min = half_at(bytes, base + 2);
+            let scb = &bytes[base + 4..base + 16];
+            let qh = &bytes[base + 16..base + 48];
+            let qs = &bytes[base + 48..base + 176];
+            let mut is = 0usize;
+            let (mut u1, mut u2) = (1u8, 2u8);
+            for c in 0..4 {
+                let (sc, m) = scale_min_k4(is, scb);
+                let (d1, m1) = (d * sc as f32, min * m as f32);
+                let (sc, m) = scale_min_k4(is + 1, scb);
+                let (d2, m2) = (d * sc as f32, min * m as f32);
+                for l in 0..32 {
+                    let h1 = if qh[l] & u1 != 0 { 16 } else { 0 };
+                    let h2 = if qh[l] & u2 != 0 { 16 } else { 0 };
+                    chunk[c * 64 + l] = d1 * ((qs[c * 32 + l] & 0x0f) as u32 + h1) as f32 - m1;
+                    chunk[c * 64 + 32 + l] = d2 * ((qs[c * 32 + l] >> 4) as u32 + h2) as f32 - m2;
+                }
+                is += 2;
+                u1 <<= 2;
+                u2 <<= 2;
+            }
+        }
+    }
+    fn assert_bits_eq(a: &[f32], b: &[f32], what: &str) {
+        assert_eq!(a.len(), b.len(), "{what}");
+        for (i, (x, y)) in a.iter().zip(b).enumerate() {
+            assert_eq!(x.to_bits(), y.to_bits(), "{what} elem {i}: {x} vs {y}");
+        }
+    }
+    #[test]
+    fn dequant_iq4_q5k_avx_matches_scalar_bits() {
+        // Adversarial patterns: random bytes, all-ones qh, zero scales,
+        // subnormal/max f16 scales, alternating nibbles.
+        let mut cases: Vec<(u32, Vec<u8>, usize)> = Vec::new();
+        for seed in [1u32, 777, 31337] {
+            let mut w20 = lcg_bytes(18 * 4, seed);
+            let mut w23 = lcg_bytes(136 * 2, seed + 5);
+            let mut w13 = lcg_bytes(176 * 2, seed + 9);
+            for blk in 0..4 { w20[blk * 18..blk * 18 + 2].copy_from_slice(&f16_bits(0.5).to_le_bytes()); }
+            w20[0..2].copy_from_slice(&f16_bits(1.0).to_le_bytes());
+            w20[18..20].copy_from_slice(&[0x01, 0x00]); // subnormal d
+            w20[36..38].copy_from_slice(&[0xff, 0x7b]); // near-max f16 d
+            w20[54..56].copy_from_slice(&[0x00, 0x00]); // d = 0 block
+            w23[0..2].copy_from_slice(&f16_bits(1.0).to_le_bytes());
+            for s in &mut w23[2..8] { *s = 0xff; } // all scales max
+            w13[16..48].iter_mut().for_each(|b| *b = 0xff); // qh all ones (2 blocks: second set below)
+            w13[176 + 16..176 + 48].iter_mut().for_each(|b| *b = 0x00); // qh all zero
+            w13[0..2].copy_from_slice(&f16_bits(1.0).to_le_bytes());
+            w13[176..178].copy_from_slice(&f16_bits(2.0).to_le_bytes());
+            cases.push((20, w20, 128));
+            cases.push((23, w23, 512));
+            cases.push((13, w13, 512));
+        }
+        for (ty, w, n) in &cases {
+            let mut expect = vec![0f32; *n];
+            match ty {
+                20 => expect_iq4nl(&w, &mut expect),
+                23 => expect_iq4xs(&w, &mut expect),
+                _ => expect_q5k(&w, &mut expect),
+            }
+            let mut got = vec![0f32; *n];
+            dequant_row(*ty, &w, &mut got).unwrap();
+            assert_bits_eq(&got, &expect, &format!("ty{ty} dequant"));
+        }
+    }
+    #[test]
+    fn matvec_matmat_iq4_q5k_vs_scalar() {
+        // matvec (int-dot fast paths) + matmat T=8 tile vs scalar_dot,
+        // existing tolerance class for integer-dot paths.
+        let x: Vec<f32> = (0..1024).map(|i| ((i % 13) as f32) * 0.07 - 0.4).collect();
+        let mut ws = Workspace::new();
+        for (ty, (per, bb, _)) in [(20u32, crate::gguf::type_block(20).unwrap()),
+                                   (23, crate::gguf::type_block(23).unwrap()),
+                                   (13, crate::gguf::type_block(13).unwrap())] {
+            let rb = 1024 / per as usize * bb as usize;
+            let mut w = lcg_bytes(3 * rb, 9000 + ty);
+            // sane scales: set d/dmin-like fields per block where applicable
+            for r in 0..3 {
+                let row = &mut w[r * rb..(r + 1) * rb];
+                match ty {
+                    20 => for blk in 0..1024 / 32 { row[blk * 18..blk * 18 + 2].copy_from_slice(&f16_bits(1.0).to_le_bytes()); },
+                    23 => for blk in 0..4 { row[blk * 136..blk * 136 + 2].copy_from_slice(&f16_bits(1.0).to_le_bytes()); },
+                    _ => for blk in 0..4 {
+                        row[blk * 176..blk * 176 + 2].copy_from_slice(&f16_bits(1.0).to_le_bytes());
+                        row[blk * 176 + 2..blk * 176 + 4].copy_from_slice(&f16_bits(0.5).to_le_bytes());
+                        for s in &mut row[blk * 176 + 4..blk * 176 + 16] { *s &= 63; }
+                    },
+                }
+            }
+            let mut y = [0f32; 3];
+            matvec(ty, &w, 3, 1024, &x, &mut y, &mut ws).unwrap();
+            for r in 0..3 {
+                let expect = scalar_dot(ty, &w[r * rb..(r + 1) * rb], &x);
+                let mut deqr = vec![0f32; 1024];
+                dequant_row(ty, &w[r * rb..(r + 1) * rb], &mut deqr).unwrap();
+                let mag: f32 = deqr.iter().zip(&x).map(|(a, b)| (a * b).abs()).sum();
+                assert!((y[r] - expect).abs() < 0.02 * mag + 0.01,
+                    "matvec ty{ty} r{r}: {} vs {expect} (mag {mag})", y[r]);
+            }
+            // matmat T=8 (tile path) and T=3 (generic small path)
+            for t_count in [8usize, 3] {
+                let xt: Vec<f32> = (0..t_count * 1024).map(|i| ((i % 11) as f32) * 0.05 - 0.25).collect();
+                let mut ym = vec![0f32; t_count * 3];
+                matmat(ty, &w, 3, 1024, &xt, t_count, &mut ym, &mut ws).unwrap();
+                for t in 0..t_count {
+                    for r in 0..3 {
+                        let expect = scalar_dot(ty, &w[r * rb..(r + 1) * rb], &xt[t * 1024..(t + 1) * 1024]);
+                        let mut deqr = vec![0f32; 1024];
+                        dequant_row(ty, &w[r * rb..(r + 1) * rb], &mut deqr).unwrap();
+                        let mag: f32 = deqr.iter().zip(&xt[t * 1024..(t + 1) * 1024]).map(|(a, b)| (a * b).abs()).sum();
+                        assert!((ym[t * 3 + r] - expect).abs() < 0.02 * mag + 0.01,
+                            "matmat ty{ty} T{t_count} t{t} r{r}: {} vs {expect} (mag {mag})", ym[t * 3 + r]);
+                    }
+                }
+            }
+        }
+    }
+    #[test]
+    #[ignore = "bench: run with --ignored --nocapture (synthetic patterned weights; times printed, not asserted)"]
+    fn iq_q5k_bench() {
+        // Synthetic throughput: matvec 2048x2048 (single row-batch call,
+        // pooled) + matmat T=32 tile, per type. Values irrelevant.
+        let (rows, cols) = (2048usize, 2048usize);
+        let x: Vec<f32> = (0..cols).map(|i| ((i % 29) as f32) * 0.03 - 0.4).collect();
+        let xt: Vec<f32> = (0..32 * cols).map(|i| ((i % 29) as f32) * 0.03 - 0.4).collect();
+        let mut ws = Workspace::new();
+        for ty in [13u32, 20, 23] {
+            let (per, bb, _) = crate::gguf::type_block(ty).unwrap();
+            let rb = cols / per as usize * bb as usize;
+            let w = lcg_bytes(rows * rb, 5150 + ty);
+            let mut y = vec![0f32; rows];
+            let iters = 3;
+            let t0 = std::time::Instant::now();
+            for _ in 0..iters { matvec(ty, &w, rows, cols, &x, &mut y, &mut ws).unwrap(); }
+            let mv_ms = t0.elapsed().as_secs_f64() * 1000.0 / iters as f64;
+            let mut ym = vec![0f32; 32 * rows];
+            let t0 = std::time::Instant::now();
+            for _ in 0..iters { matmat(ty, &w, rows, cols, &xt, 32, &mut ym, &mut ws).unwrap(); }
+            let mm_ms = t0.elapsed().as_secs_f64() * 1000.0 / iters as f64;
+            // Scalar-reference matvec timing (dequant + sequential dot per
+            // row; dequant itself is AVX now, so this UNDERSTATES the old
+            // scalar-vs-AVX gap — conservative bound).
+            let t0 = std::time::Instant::now();
+            let mut acc = 0f32;
+            for _ in 0..iters {
+                for r in 0..rows { acc += scalar_dot(ty, &w[r * rb..(r + 1) * rb], &x); }
+            }
+            let sc_ms = t0.elapsed().as_secs_f64() * 1000.0 / iters as f64;
+            std::hint::black_box(acc);
+            eprintln!("ty={ty} matvec2048={mv_ms:.2}ms scalar_ref={sc_ms:.2}ms ({:.1}x) matmatT32={mm_ms:.2}ms (synthetic)", sc_ms / mv_ms);
         }
     }
 }
