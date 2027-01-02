@@ -17,7 +17,7 @@
 //! (cuda_kernels.cu) is a faithful port of host glibc expf, verified
 //! bit-exact over 21.5M inputs, making the device router bitwise vs
 //! host `moe_route` (SQUEEZE_MOE_PARITY=1 checker in `moe_block_dev`).
-//! SqrtSoftplus needs host logf (not ported) and stays opt-in via
+//! SqrtSoftplus uses the bit-exact device logf port (default-on graphs)
 //! SQUEEZE_MOE_GRAPHS=1; SQUEEZE_MOE_GRAPHS=0 disables graphs.
 //! Prompt path: batched attention (MMA GEMM) + grouped-by-expert FFN
 //! with host routing (one dtoh per layer amortised over T tokens;

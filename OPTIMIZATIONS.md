@@ -49,7 +49,7 @@ Legend: ✅ applied+measured · 🟡 partial/env-only · ✗ measured null/rejec
 | GDN scan2 warp-shard + bit-exact AVX scan | qwen3.5 only | re-measure if another GDN/hybrid family lands |
 | MTP draft/verify (default-OFF, DRAM-bound) | qwen3.5 MTP head only | only families shipping MTP heads; measured slower everywhere tried |
 | Grouped-by-expert prefill | qwen3moe only | any future MoE family: port + measure |
-| Device router + faithful glibc expf port | qwen3moe only | Softmax/Sigmoid only; SqrtSoftplus opt-in (dropped trigger) |
+| Device router + faithful glibc expf/logf ports | qwen3moe only | All gatings default-on (`SQUEEZE_MOE_GRAPHS=0` escapes); device logf proven 0 mismatches over 500,027 cases vs host glibc 2.44 |
 | Gemma softcap / sandwich-norm / shared-KV / PLE paths | gemma2/3/4 modules | per-Gemma-generation; verify per checkpoint |
 | Vision SigLIP+projector (CPU encode ~42s post-hardening; CUDA embd hook landed — override rows via copy_rows_dequant launches, server CUDA answer byte-identical to CPU) | gemma3-4b only | new VLM = new tower research; remaining: token-prefix parity is inherent class (STATUS multimodal bullet) |
 | Gemma4 vision tower (dyn-res bicubic, ClippableLinear projector; encode 2.6s; CPU+CUDA hooks) | gemma4 E2B (E4B untested — no mmproj on disk) | audio tower = separate streaming-conformer lane (design in finalready) |
