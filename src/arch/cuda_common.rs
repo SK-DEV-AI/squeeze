@@ -549,7 +549,12 @@ impl CudaCommon {
             if self.bf16act && bf16act_enabled() {
                 let n = t_count * cols;
                 if n > self.act_bf16_cap {
-                    return Err(format!("gemm_batched_slice: bf16 act scratch {n} > cap {} (pre-grow at construction)", self.act_bf16_cap));
+                    // Grow-on-demand (whole-tensor path is &mut self;
+                    // the &self slice helper below keeps the
+                    // pre-grow-by-construction contract instead).
+                    self.stream.synchronize().map_err(|e| e.to_string())?;
+                    self.act_bf16 = unsafe { self.stream.alloc::<u16>(n) }.map_err(|e| e.to_string())?;
+                    self.act_bf16_cap = n;
                 }
                 let n_i = n as i32;
                 let n4 = (n / 4) as u32;

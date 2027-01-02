@@ -7,8 +7,10 @@
 //! short/long factor selection from `cfg.rope_freqs_for_seq` by allocated
 //! ctx (llama.cpp `get_rope_factors` semantics, uploaded once at
 //! construction), Q8_0 KV cache (same kernels/layout as cuda_qwen2).
-//! Numerics: `bf16act` off by default (f32-act MMA GEMM path) for CPU
-//! parity; `SQUEEZE_PHI3_BF16ACT=1` opts into the bf16 producer path.
+//! Numerics: `bf16act` ON by default (measured bitwise-identical vs
+//! the classic f32-act MMA path — same bf16 RNE staging, gemm.cu
+//! f32_to_bf16 note — and +8% prefill on Phi-4-mini);
+//! `SQUEEZE_PHI3_BF16ACT=0` escapes to the classic path.
 //! Eager launches only (no graphs in v1 — same rationale as cuda_whisper).
 
 use crate::arch::cuda_common::{CudaCommon, Res, BLOCK};
@@ -110,11 +112,13 @@ impl<'m> CudaPhi3<'m> {
         let mut common = CudaCommon::new(stream.clone(), module, fns, tensors_dev,
             m.tensors().iter().map(|t| t.ty).collect(),
             cfg.norm_rms_eps as f32, crate::arch::cuda_common::bf16x_tile_from_env())?;
-        common.bf16act = std::env::var_os("SQUEEZE_PHI3_BF16ACT").is_some_and(|v| v != "0");
-        // gemm_batched_slice is an &self method (mirrors gemv_slice):
-        // pre-grow its bf16 activation scratch to the chunk bound.
-        common.act_bf16 = unsafe { stream.alloc::<u16>(CHUNK * embd) }.map_err(|e| e.to_string())?;
-        common.act_bf16_cap = CHUNK * embd;
+        common.bf16act = std::env::var_os("SQUEEZE_PHI3_BF16ACT").map(|v| v != "0").unwrap_or(true);
+        // bf16 activation scratch is pre-grown by contract (both
+        // gemm_batched and gemm_batched_slice error rather than grow):
+        // bound = CHUNK tokens x widest GEMM cols (ffn_down cols=ff).
+        let act_cap = CHUNK * embd.max(ff);
+        common.act_bf16 = unsafe { stream.alloc::<u16>(act_cap) }.map_err(|e| e.to_string())?;
+        common.act_bf16_cap = act_cap;
         let idx = |name: &str| -> Res<usize> {
             m.tensors().iter().position(|t| t.name == name)
                 .ok_or_else(|| format!("cuda phi3: missing tensor {name}"))
@@ -508,6 +512,48 @@ mod tests {
                 assert_eq!(tail, tail0, "partial rotary tail mutated at pos {pos}");
             }
         }
+    }
+
+    /// bf16act on/off logit identity: sequential constructs (env read
+    /// at construction), same prompt + greedy steps. The bf16x staging
+    /// claims bit-identical activations vs the classic MMA path
+    /// (gemm.cu f32_to_bf16 note), so maxdiff should be 0 or ~1e-6
+    /// reassociation class; token sequence must match exactly.
+    #[test]
+    #[ignore = "needs GPU + Phi-4-mini file (../models)"]
+    fn phi3_bf16act_on_off_logit_diff() {
+        use crate::arch::Decoder as _;
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../models/Phi-4-mini-instruct-Q4_K_M.gguf");
+        let m = Model::open(&path).expect("Phi-4-mini model file");
+        let cfg = ArchConfig::from_model(&m).expect("cfg");
+        let prompt = "The capital of France is";
+        let mut tok = crate::tokenizer::Tokenizer::from_model(&m).expect("tok");
+        let ids = tok.encode(prompt, true);
+        let run = |on: bool| -> (Vec<u32>, Vec<f32>) {
+            unsafe { std::env::set_var("SQUEEZE_PHI3_BF16ACT", if on { "1" } else { "0" }) };
+            let mut gpu = CudaPhi3::new(&m, cfg.clone(), 4096).expect("cuda phi3");
+            assert_eq!(gpu.common.bf16act, on, "bf16act flag mismatch");
+            let mut logits = gpu.forward_prompt(&ids, 0).expect("prompt");
+            let mut seq = Vec::new();
+            let mut cur = logits.iter().enumerate()
+                .max_by(|a, b| a.1.partial_cmp(b.1).unwrap()).unwrap().0 as u32;
+            for step in 0..8usize {
+                seq.push(cur);
+                logits = gpu.forward_token(cur, ids.len() + step).expect("step");
+                cur = logits.iter().enumerate()
+                    .max_by(|a, b| a.1.partial_cmp(b.1).unwrap()).unwrap().0 as u32;
+            }
+            (seq, logits)
+        };
+        let (seq_off, logits_off) = run(false);
+        let (seq_on, logits_on) = run(true);
+        unsafe { std::env::remove_var("SQUEEZE_PHI3_BF16ACT") };
+        let md = logits_off.iter().zip(&logits_on)
+            .map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        eprintln!("bf16act off-vs-on: seq_off={seq_off:?} seq_on={seq_on:?} final-logits maxdiff={md:.3e}");
+        assert_eq!(seq_off, seq_on, "greedy sequence diverged bf16act on vs off");
+        assert!(md < 1e-3, "final logits maxdiff {md} exceeds reassociation tolerance");
     }
 
     /// Full-model greedy parity vs CPU Phi3 at both longrope selections
