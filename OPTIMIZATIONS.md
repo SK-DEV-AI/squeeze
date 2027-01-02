@@ -31,16 +31,16 @@ Legend: ✅ applied+measured · 🟡 partial/env-only · ✗ measured null/rejec
 
 | Optimization | qwen2/3 | gemma2/3 | qwen3.5 GDN | qwen3moe | gemma4 | llama | vision | embed |
 |---|---|---|---|---|---|---|---|---|
-| dp4a GEMV decode | ✅ | ✅ | ✅ | ✅ | ✅ | 🟡 reachable via CudaQwen2 (rope caveat ↓) | ✅ via text-tower CUDA (embd hook landed) | ⬜ |
-| BF16 MMA prefill | ✅ | ✅ | ✅ | ✅ grouped experts | ✅ | 🟡 reachable via CudaQwen2 (rope caveat ↓) | ✅ via text tower | ⬜ |
-| bf16act staging (default-on) | ✅ +34% | ✅ +24% | ✅ +20% | ✗ 1.002× excluded | ✅ +16% | 🟡 (via qwen2 module; rope caveat ↓) | ✅ via text tower | ⬜ |
-| FA2 prefill attention | ✅ | ✅ | ✅ (was stale ⬜; 2039 vs 1219 tok/s) | 🟡 implemented, ~1.00× expert-bound | ✅ hd256+512 (FA2-512 built) | 🟡 reachable via CudaQwen2 (rope caveat ↓) | ✅ via text tower | ⬜ |
-| CUDA graphs decode | ✅ | ✅ | ✅ | ✅ Softmax/Sigmoid default-on | ✅ +1.5% | 🟡 reachable via CudaQwen2 (rope caveat ↓) | ✅ via text tower | ⬜ |
-| Split-KV decode (≥4096 pos) | ✅ | ✅ measured 52.9 vs 33.0 tok/s @5587 (1.60×), byte-identical | ✅ | ✅ | ✅ +hd512 built | 🟡 reachable via CudaQwen2 (rope caveat ↓) | ✅ via text tower (gemma cell) | — |
+| dp4a GEMV decode | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ via CudaQwen2 + interleaved-rope kernels | ✅ via text-tower CUDA (embd hook landed) | ⬜ |
+| BF16 MMA prefill | ✅ | ✅ | ✅ | ✅ grouped experts | ✅ | ✅ via CudaQwen2 + interleaved-rope kernels | ✅ via text tower | ⬜ |
+| bf16act staging (default-on) | ✅ +34% | ✅ +24% | ✅ +20% | ✗ 1.002× excluded | ✅ +16% | ✅ (via qwen2 module) | ✅ via text tower | ⬜ |
+| FA2 prefill attention | ✅ | ✅ | ✅ (was stale ⬜; 2039 vs 1219 tok/s) | 🟡 implemented, ~1.00× expert-bound | ✅ hd256+512 (FA2-512 built) | ✅ via CudaQwen2 + interleaved-rope kernels | ✅ via text tower | ⬜ |
+| CUDA graphs decode | ✅ | ✅ | ✅ | ✅ Softmax/Sigmoid default-on | ✅ +1.5% | ✅ via CudaQwen2 + interleaved-rope kernels | ✅ via text tower | ⬜ |
+| Split-KV decode (≥4096 pos) | ✅ | ✅ measured 52.9 vs 33.0 tok/s @5587 (1.60×), byte-identical | ✅ | ✅ | ✅ +hd512 built | ✅ via CudaQwen2 + interleaved-rope kernels | ✅ via text tower (gemma cell) | — |
 | Windowed low-bit KV (K6/K7 cold) | ✅ DEFAULT ON (2048/K7; =0 escapes): decode 1.05×, prefill 0.89× @8701 unlocked, VRAM −26.1% @32K realized; graphs cover the pre-window segment only (pos < window) | ⬜ (+V-outlier caution) | ⬜ | ⬜ | ⬜ | ⬜ | — | — |
 | SWA clamp (config-driven) | ✅ | ✅ | — | ✅ | ✅ per-layer-type | ✅ | ✅ via text tower | 🟡 code-present, unexercised (use_sliding_window=false) |
 
-**llama CUDA caveat:** the llama column's CUDA cells are reachable through CudaQwen2, but the CUDA rope kernels (`rope_kernel`/`rope_batched_kernel`/`rope_kernel_graph` in `src/arch/kernels/`) use halves pairing only — real llama GGUFs store Q/K interleaved, so CUDA llama output is WRONG on those files until an interleaved kernel mode lands (STATUS debt bullet "CUDA llama-family interleaved rope"). CPU llama is exact (config-driven `rope_interleaved`).
+**llama CUDA rope:** fixed 2026-12-30 — `_il` interleaved kernel variants are dispatched from config `rope_interleaved`; Llama-3.2-1B CUDA greedy is byte-identical to CPU.
 
 ## Arch-specific (exist only where the architecture has the structure)
 
@@ -55,9 +55,9 @@ Legend: ✅ applied+measured · 🟡 partial/env-only · ✗ measured null/rejec
 | Gemma4 vision tower (dyn-res bicubic, ClippableLinear projector; encode 2.6s; CPU+CUDA hooks) | gemma4 E2B (E4B untested — no mmproj on disk) | audio tower = separate streaming-conformer lane (design in finalready) |
 | Embedding pooling (last-token ✅ measured / mean+CLS 🟡 unit-tested, ⬜ real-file) | embed.rs; RANK decoder head ✅ (Qwen3-Reranker) | BERT-family encoders (mean/CLS) = v2 candidate (nomic/minilm/bge) |
 | Bidirectional attention encoder | ✅ nomic-bert/bert CPU (src/arch/bert.rs, WordPiece, mean pooling; cosine ≥0.99935 vs llama.cpp on 8 texts) | CUDA BERT encoder not implemented; CUDA embedder remains Qwen-trunk only (default-on f32-KV) |
-| NoPE layers (rope-free every Nth) | SmolLM3-3B CPU (fork of qwen2 trunk) | CUDA via interleaved-rope kernel mode (trigger) |
+| NoPE layers (rope-free every Nth) | SmolLM3-3B CPU+CUDA (qwen2 trunk fork + NoPE dispatch in interleaved kernels) | CUDA graphs/split-KV remain measured follow-ups if profiles justify them |
 | Longrope (short/long factor switch by ctx) | Phi-4-mini CPU+CUDA (phi3.rs + cuda_phi3.rs; exact 64/64 @ctx4096+8192; CUDA token-identical at both caps; attn-par ported 1.67–1.84× bitwise) | CUDA graphs/split-KV/FA2 not yet for phi3 |
-| Interleaved rope pairing (llama) | ✅ CPU (config-driven `rope_interleaved`) | CUDA llama arm still halves — wrong on CUDA llama files until kernel mode (STATUS debt) |
+| Interleaved rope pairing (llama) | ✅ CPU+CUDA (config-driven `rope_interleaved`, `_il` kernels) | SmolLM3 CUDA arm enabled; Phi-3 uses its own partial-rotary kernels |
 | Recall@k harness (embeddings yardstick) | ✅ bench/recall.py (FiQA subset; default ≡ HF recall) | standing eval for any future embedder change |
 | Skip-logits trunk forward (embed waste) | ✅ −156 MB RSS, bitwise-identical outputs | generation path untouched (flag defaults off there) |
 | Cross-text batching (embed throughput) | ✗ measured null here (batch24≡single24 interleaved) | revisit trigger: many-short-doc indexing demand |
