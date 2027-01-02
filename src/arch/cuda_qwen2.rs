@@ -128,7 +128,7 @@ impl CudaQwen2 {
         let fns = crate::arch::cuda_common::load_fns(&module, &[
             "gemv_kernel", "copy_dequant_kernel", "rmsnorm_kernel", "add_bias_kernel",
             "add_inplace_kernel", "silu_mul_kernel", "copy_f32_kernel", "rope_kernel", "rope_kernel_il",
-            "attn_kernel_q8", "attn_batched_kernel_q8", "attn_fa2_kernel_q8_128", "attn_fa2_kernel_q8_256", "attn_split_kernel_q8_128", "attn_split_kernel_q8_256", "attn_split_combine_kernel", "attn_kernel_q8s128", "quantize_q8_batched_kernel", "quantize_q8_kernel", "gemv_int8_kernel", "gemv_q6k_int8_kernel", "attn_batched_f32_kernel",
+            "attn_kernel_q8", "attn_batched_kernel_q8", "attn_fa2_kernel_q8_128", "attn_fa2_kernel_q8_256", "attn_split_kernel_q8_128", "attn_split_kernel_q8_256", "attn_split_combine_kernel", "attn_kernel_q8s128", "quantize_q8_batched_kernel", "quantize_q8_kernel", "gemv_int8_kernel", "gemv_q6k_int8_kernel", "attn_batched_f32_kernel", "attn_fa2_f32_kernel_128", "attn_fa2_f32_kernel_256",
             "kv_demote_ring_k6_kernel", "kv_demote_ring_v5_kernel", "attn_split_lo_kernel_q8_128", "attn_split_q8off_kernel_q8_128", "attn_split_lo_kernel_q8_64", "attn_split_q8off_kernel_q8_64",
             "kv_demote_ring_k7_kernel", "attn_split_lo7_kernel_q8_128", "attn_split_lo7_kernel_q8_64",
             "kv_store_ring_k6_kernel", "kv_store_ring_k7_kernel", "kv_store_ring_v5_kernel",
@@ -1408,7 +1408,11 @@ impl CudaQwen2 {
         // is both correct and sufficient here.
         let t_count = ids.len();
         if t_count == 0 { return Err("empty prompt".into()); }
-        if start_pos + t_count > self.kv_cap { return Err("kv cap exceeded".into()); }
+        // The Q8-capacity check guards the persistent Q8 KV buffers; the
+        // embed f32-KV path never writes them (single-shot buffers sized
+        // by t_count), and its length is already bounded host-side by
+        // Embedder::check_len against the user ctx.
+        if !f32_kv && start_pos + t_count > self.kv_cap { return Err("kv cap exceeded".into()); }
         let embd = self.cfg.embedding_length as usize;
         let ff = self.cfg.feed_forward_length as usize;
         let hd = self.cfg.head_dim() as usize;
@@ -1535,8 +1539,21 @@ impl CudaQwen2 {
                 if f32_kv {
                     // Embed-only exact-f32 attention over this call's
                     // kbuf/vbuf (start_pos=0 enforced by the entry point).
-                    crate::launch!(self.common, "attn_batched_f32_kernel", (heads as u32, t_count as u32, 1), 128, 0,
-                            [&qbuf, &kbuf, &vbuf, &mut abuf, &pos_i, &hd_i, &group, &kvd_i, &scale, &embd_i, &swin, &softcap0]);
+                    // Query-blocked FA2-f32 above the length threshold
+                    // (KV tiles staged once per 16-query block); escape
+                    // hatch SQUEEZE_NO_FA2F32=1 forces the direct kernel.
+                    let fa2f32_ok = (hd == 128 || hd == 256) && t_count >= 512
+                        && std::env::var_os("SQUEEZE_NO_FA2F32").is_none();
+                    if fa2f32_ok {
+                        let fa2name = if hd == 128 { "attn_fa2_f32_kernel_128" } else { "attn_fa2_f32_kernel_256" };
+                        let t_i = t_count as i32;
+                        let grid_y = ((t_count as u32) + 15) / 16;
+                        crate::launch!(self.common, fa2name, (heads as u32, grid_y, 1), 128, 0,
+                                [&qbuf, &kbuf, &vbuf, &mut abuf, &t_i, &group, &kvd_i, &scale, &softcap0, &swin, &embd_i]);
+                    } else {
+                        crate::launch!(self.common, "attn_batched_f32_kernel", (heads as u32, t_count as u32, 1), 128, 0,
+                                [&qbuf, &kbuf, &vbuf, &mut abuf, &pos_i, &hd_i, &group, &kvd_i, &scale, &embd_i, &swin, &softcap0]);
+                    }
                 } else if fa2_ok {
                     let t_i = t_count as i32;
                     // Query-block variant (SQUEEZE_FA2_QB=32|48, hd128 only):

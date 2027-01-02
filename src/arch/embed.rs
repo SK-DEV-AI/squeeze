@@ -820,7 +820,12 @@ impl<'m> Embedder<'m> {
                 // SAFETY: embed calls are serialized (server model mutex /
                 // single-threaded CLI); no other thread reads the env here.
                 unsafe { std::env::set_var("SQUEEZE_KV_WINDOW", "0"); }
-                let gpu_new = crate::arch::cuda_qwen2::CudaQwen2::new(self.model, cfg2, self.kv_cap);
+                // Cap the trunk's kv_cap at 4096: the f32-KV embed path
+                // never touches the Q8 buffers (fresh single-shot KV), so
+                // sizing them by the user ctx (up to 32768) wastes >1.5GB
+                // VRAM and OOMs long-doc embeds. Length enforcement stays
+                // host-side (check_len vs self.kv_cap).
+                let gpu_new = crate::arch::cuda_qwen2::CudaQwen2::new(self.model, cfg2, self.kv_cap.min(4096));
                 unsafe {
                     match prev_win {
                         Some(v) => std::env::set_var("SQUEEZE_KV_WINDOW", v),
